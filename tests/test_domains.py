@@ -1,8 +1,11 @@
 """Team base-domain policy and global Host() namespace checks (domains.py)."""
 
+from types import SimpleNamespace
+
 import pytest
 
 from oduflow import production_registry
+from oduflow.docker_ops import client as docker_client
 from oduflow.domains import (
     NameIndex,
     assert_public_hostname_free,
@@ -224,6 +227,27 @@ class TestLiveHostnamesAreClaimed:
                 index=index,
             )
             == ""
+        )
+
+    def test_excluded_env_does_not_hide_another_live_owner(self, settings, monkeypatch):
+        fqdn = "erp.demo.example.com"
+        containers = [
+            SimpleNamespace(
+                labels={
+                    settings.team_label: "1",
+                    settings.branch_label: name,
+                    f"traefik.http.routers.{name}.rule": f"Host(`{fqdn}`)",
+                }
+            )
+            for name in ("source", "other")
+        ]
+        client = SimpleNamespace(
+            containers=SimpleNamespace(list=lambda **kwargs: containers)
+        )
+        monkeypatch.setattr(docker_client, "get_client", lambda: client)
+
+        assert "environment 'other'" in find_owner(
+            settings, fqdn, own_team="1", exclude_env="source"
         )
 
     def test_exclusion_does_not_leak_across_kinds(self, settings):

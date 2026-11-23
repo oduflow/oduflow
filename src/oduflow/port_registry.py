@@ -6,7 +6,9 @@ import logging
 import os
 import tempfile
 import threading
+from collections.abc import Callable
 from contextlib import contextmanager
+from dataclasses import dataclass
 from typing import Iterator
 
 logger = logging.getLogger("oduflow")
@@ -92,59 +94,107 @@ def allocate_port(
     *,
     preferred_port: int | None = None,
 ) -> int:
-    """Allocate a stable port for an environment.
+    """Allocate a stable port for an environment."""
+    reservation = reserve_port(
+        registry_path,
+        env_name,
+        port_range_start,
+        port_range_end,
+        used_ports,
+        preferred_port=preferred_port,
+    )
+    assert reservation.port is not None
+    return reservation.port
 
-    If the environment already has a port in the registry AND it's not used by another
-    container (checked via used_ports), reuse it. Otherwise allocate the next free port.
 
-    Args:
-        registry_path: Path to ports.json
-        env_name: Environment to allocate port for
-        port_range_start: Start of port range (inclusive)
-        port_range_end: End of port range (exclusive)
-        used_ports: Set of ports currently in use by OTHER environments' Docker containers.
-                    If None, no conflict checking against Docker is done.
-        preferred_port: Current Docker binding to adopt when its registry entry is missing.
+@dataclass(frozen=True)
+class PortReservation:
+    port: int | None
+    previous_port: int | None
 
-    Returns:
-        The allocated port number.
 
-    Raises:
-        FlowError if no free ports available.
+def reserve_port(
+    registry_path: str,
+    env_name: str,
+    port_range_start: int,
+    port_range_end: int,
+    used_ports: set[int] | None = None,
+    *,
+    preferred_port: int | None = None,
+    probe: Callable[[int], bool] | None = None,
+) -> PortReservation:
+    """Select and record a port, capturing its previous assignment under the lock.
+
+    With a host probe, an existing in-range reservation or configured binding
+    is fixed. Only an unassigned environment can skip occupied candidates.
     """
-    from oduflow.errors import FlowError
+    from oduflow.errors import ConflictError, FlowError
 
-    if used_ports is None:
-        used_ports = set()
-
+    used_ports = used_ports or set()
+    candidates = range(port_range_start, port_range_end)
     with _registry_lock(registry_path):
         registry = _load_registry(registry_path)
-
-        if env_name in registry:
-            existing_port = registry[env_name]
-            if (
-                port_range_start <= existing_port < port_range_end
-                and existing_port not in used_ports
-            ):
-                return existing_port
-
-        occupied = set(registry.values()) | used_ports
-
-        candidates = range(port_range_start, port_range_end)
-        if preferred_port in candidates and preferred_port not in occupied:
-            port = preferred_port
+        previous = registry.get(env_name)
+        other_ports = {port for name, port in registry.items() if name != env_name}
+        port: int | None
+        if probe is not None:
+            fixed = (
+                preferred_port
+                if preferred_port is not None
+                else (previous if previous in candidates else None)
+            )
+            if fixed is not None:
+                if fixed in other_ports or fixed in used_ports or not probe(fixed):
+                    raise ConflictError(
+                        f"Loopback port {fixed} for environment '{env_name}' is in use."
+                    )
+                port = fixed
+            else:
+                port = next(
+                    (
+                        p
+                        for p in candidates
+                        if p not in other_ports and p not in used_ports and probe(p)
+                    ),
+                    None,
+                )
+        elif previous in candidates and previous not in used_ports:
+            return PortReservation(previous, previous)
         else:
-            port = next((p for p in candidates if p not in occupied), None)
+            occupied = set(registry.values()) | used_ports
+            if preferred_port in candidates and preferred_port not in occupied:
+                port = preferred_port
+            else:
+                port = next((p for p in candidates if p not in occupied), None)
+
         if port is not None:
-            registry[env_name] = port
-            _save_registry(registry_path, registry)
-            logger.info("Allocated port %d for environment '%s'", port, env_name)
-            return port
+            if port != previous:
+                registry[env_name] = port
+                _save_registry(registry_path, registry)
+                logger.info("Allocated port %d for environment '%s'", port, env_name)
+            return PortReservation(port, previous)
 
     raise FlowError(
         f"No free ports in range {port_range_start}-{port_range_end}. "
         f"Delete unused environments to free ports."
     )
+
+
+def rollback_port(
+    registry_path: str, env_name: str, reservation: PortReservation
+) -> None:
+    """Undo this reservation at the environment's current key, if still owned."""
+    if reservation.port == reservation.previous_port:
+        return
+    with _registry_lock(registry_path):
+        registry = _load_registry(registry_path)
+        if registry.get(env_name) != reservation.port:
+            return
+        if reservation.previous_port is None:
+            del registry[env_name]
+        else:
+            registry[env_name] = reservation.previous_port
+        _save_registry(registry_path, registry)
 
 
 def release_port(registry_path: str, env_name: str) -> None:

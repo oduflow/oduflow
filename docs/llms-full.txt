@@ -11057,10 +11057,13 @@ For production-like access with HTTPS, Oduflow can deploy a **Traefik** reverse 
 
 ## Access from the Docker host
 
-Each development environment in Traefik mode also publishes Odoo's HTTP port on
-the Docker host's IPv4 loopback interface. An agent running on that host can
-create an environment over MCP, then use its local URL for HTTP requests or
-browser tests even when the public tunnel is offline.
+With Docker Engine 28.0.0 or later and the default bridge network isolation,
+Traefik development environments also publish Odoo's HTTP port on the Docker
+host's IPv4 loopback interface. An agent running on that host can use the local
+URL for HTTP requests or browser tests even when the public tunnel is offline.
+When the server version is older or cannot be verified, create, update and
+recreate use the public Traefik URL alone and allocate no new loopback port.
+[Docker Engine documentation](https://docs.docker.com/engine/network/port-publishing/#publishing-ports)
 
 For example, the same environment can have a public URL of
 `https://feature.dev.example.com` and a local URL of
@@ -11073,7 +11076,24 @@ stop/start, updates, renames and recreation. Deletion frees it. Size the range
 for the number of development environments, including stopped ones. For an
 environment created before loopback publication was introduced, run
 `update_environment` to add the binding while keeping its database and
-filestore. The local address appears once the container has the binding.
+filestore. An update or recreate checks port availability before stopping the
+existing environment. If the fixed port is busy or the range is exhausted,
+the operation stops before teardown. If the port becomes busy during startup
+after that check, the replacement starts with its public Traefik URL alone and
+the operation reports a warning.
+
+Odoo uses the public URL for links such as password resets, including after a
+local administrator login. Oduflow freezes the public `web.base.url` and
+updates the value it manages when the public route changes. An administrator
+can pin a different canonical URL by setting `web.base.url` and
+`web.base.url.freeze` in Odoo's system parameters.
+
+Browsers share the `session_id` cookie across all ports on `127.0.0.1` in one
+profile. Signing in to a second environment can replace the first
+environment's session cookie. Use a separate browser context or profile for
+each local environment, or a separate cookie jar for each HTTP client session.
+The distinct public Traefik hostnames also allow simultaneous sessions within
+one browser profile.
 
 ## Setup
 

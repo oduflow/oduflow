@@ -96,7 +96,9 @@ class NameIndex:
     live: dict[str, tuple[str, str, str]] = field(default_factory=dict)
 
 
-def _live_host_rules(settings: Settings) -> dict[str, tuple[str, str, str]]:
+def _live_host_rules(
+    settings: Settings, *, own_team: str = "", exclude_env: str = ""
+) -> dict[str, tuple[str, str, str]]:
     """Map every FQDN a managed container currently serves to its owner.
 
     Environments and services are not recorded in any registry — their claim on
@@ -129,6 +131,8 @@ def _live_host_rules(settings: Settings) -> dict[str, tuple[str, str, str]]:
         if service_name:
             kind, resource = "service", service_name
         elif env_name:
+            if team_id == own_team and env_name == exclude_env:
+                continue
             kind, resource = "environment", env_name
         else:
             # Production containers carry no branch label; their domains are
@@ -142,7 +146,9 @@ def _live_host_rules(settings: Settings) -> dict[str, tuple[str, str, str]]:
     return rules
 
 
-def build_name_index(settings: Settings) -> NameIndex:
+def build_name_index(
+    settings: Settings, *, own_team: str = "", exclude_env: str = ""
+) -> NameIndex:
     """Snapshot production records and live container routes in one pass."""
     from oduflow import production_registry
 
@@ -154,7 +160,10 @@ def build_name_index(settings: Settings) -> NameIndex:
             productions.append(
                 (team.team_id, prod_name, tuple(d for d in domains if d))
             )
-    return NameIndex(productions=tuple(productions), live=_live_host_rules(settings))
+    return NameIndex(
+        productions=tuple(productions),
+        live=_live_host_rules(settings, own_team=own_team, exclude_env=exclude_env),
+    )
 
 
 def find_owner(
@@ -181,7 +190,7 @@ def find_owner(
     """
     fqdn = fqdn.lower()
     if index is None:
-        index = build_name_index(settings)
+        index = build_name_index(settings, own_team=own_team, exclude_env=exclude_env)
 
     for team in settings.teams.values():
         if fqdn == team.hostname.lower():
