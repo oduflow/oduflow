@@ -485,6 +485,29 @@ def test_restart_if_asks_the_boot_state_not_the_live_one():
     assert cs.pending_changes(runtime, back) == []
 
 
+def test_team_auto_stop_override_is_a_live_console_key():
+    """[team.X] auto_stop_hours: set from the console, applied live, removable."""
+    fake = _Runtime(BASE)
+    runtime = cs.ConfigRuntime(running=fake.running, swap=fake.swap, boot=fake.settings)
+    text = _apply(BASE, {"path": ["team", "1", "auto_stop_hours"], "value": 168})
+    assert "auto_stop_hours = 168" in text.split("[team.1]", 1)[1]
+    applied, problem = cs.apply_live(runtime, cs.parse_text(text))
+    assert not problem
+    assert [c.path for c in applied] == [("team", "1", "auto_stop_hours")]
+    team = fake.settings.teams["1"]
+    assert fake.settings.auto_stop_hours_for(team) == 168
+
+    cleared = _apply(text, {"path": ["team", "1", "auto_stop_hours"], "unset": True})
+    assert "auto_stop_hours" not in cleared.split("[team.1]", 1)[1]
+    assert (
+        Settings.from_raw(cs.parse_text(cleared), "x").teams["1"].auto_stop_hours
+        is None
+    )
+
+    with pytest.raises(ConfigError, match=">= 0"):
+        _apply(BASE, {"path": ["team", "1", "auto_stop_hours"], "value": -1})
+
+
 def test_schema_defaults_match_the_parser():
     """A key left out of the file must render with the default it really gets."""
     raw = cs.parse_text(BASE)
@@ -502,6 +525,7 @@ def test_schema_defaults_match_the_parser():
         ("team", "1", "service_slots"): team.service_slots,
         ("team", "1", "db_quota_gb"): team.db_quota_gb,
         ("team", "1", "agent_default"): team.agent_default,
+        ("team", "1", "auto_stop_hours"): team.auto_stop_hours,
         ("database", "image"): settings.postgres_image,
     }
     for path, actual in checks.items():

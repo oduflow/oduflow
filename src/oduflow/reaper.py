@@ -22,6 +22,11 @@ Disable any behavior with ``0`` in ``oduflow.toml``::
     auto_stop_hours = 48
     auto_delete_hours = 0
     prod_purge_hours = 0
+
+A team may override the idle threshold (``0`` disables it for that team)::
+
+    [team.avengers]
+    auto_stop_hours = 168
 """
 
 from __future__ import annotations
@@ -48,7 +53,11 @@ def _is_running(env: dict[str, Any]) -> bool:
 
 
 def _auto_stop(
-    settings: Settings, team: TeamSettings, locks: LockManager, env_name: str
+    settings: Settings,
+    team: TeamSettings,
+    locks: LockManager,
+    env_name: str,
+    hours: int,
 ) -> None:
     try:
         locks.acquire_env(env_name, team.team_id, operation="auto-stop")
@@ -58,9 +67,10 @@ def _auto_stop(
         env_ops.stop_environment(settings, team, env_name)
         activity.mark_stopped(team, env_name, by="auto")
         logger.info(
-            "Auto-stopped environment '%s' (idle longer than %dh)",
+            "Auto-stopped environment '%s' of team %s (idle longer than %dh)",
             env_name,
-            settings.auto_stop_hours,
+            team.team_id,
+            hours,
         )
     except FlowError as e:
         logger.debug("Auto-stop of '%s' skipped: %s", env_name, e)
@@ -118,10 +128,11 @@ def _purge_deleted_productions(
 def sweep(settings: Settings, locks: LockManager) -> None:
     """One pass over all teams. Safe to call concurrently with tool traffic."""
     now = time.time()
-    stop_after = settings.auto_stop_hours * 3600
     delete_after = settings.auto_delete_hours * 3600
 
     for team in settings.teams.values():
+        stop_hours = settings.auto_stop_hours_for(team)
+        stop_after = stop_hours * 3600
         if settings.prod_purge_hours > 0:
             _purge_deleted_productions(settings, team, locks)
         try:
@@ -156,7 +167,7 @@ def sweep(settings: Settings, locks: LockManager) -> None:
                     and not env.get("protected")
                     and now - last > stop_after
                 ):
-                    _auto_stop(settings, team, locks, env_name)
+                    _auto_stop(settings, team, locks, env_name, stop_hours)
             else:
                 stopped = activity.parse_ts(rec.get("stopped_at"))
                 if stopped is None:
@@ -181,7 +192,7 @@ def start_reaper(
     are disabled in the config at startup."""
     settings = get_settings()
     if (
-        settings.auto_stop_hours <= 0
+        not settings.auto_stop_enabled
         and settings.auto_delete_hours <= 0
         and settings.prod_purge_hours <= 0
     ):
@@ -205,6 +216,16 @@ def start_reaper(
         settings.auto_delete_hours,
         int(interval),
     )
+    overrides = {
+        t.team_id: t.auto_stop_hours
+        for t in settings.teams.values()
+        if t.auto_stop_hours is not None
+    }
+    if overrides:
+        logger.info(
+            "Per-team auto-stop overrides (hours, 0 = off): %s",
+            ", ".join(f"{tid}={h}" for tid, h in sorted(overrides.items())),
+        )
     if settings.auto_delete_hours > 0:
         logger.warning(
             "auto_delete_hours=%d is ENABLED: unprotected environments stopped "
