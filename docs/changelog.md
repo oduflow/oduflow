@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Features
+
+- **Per-team auto-stop** — `[team.X] auto_stop_hours` overrides `[lifecycle].auto_stop_hours` for one team (unset = global value, `0` = never auto-stop that team's environments). It is also editable per team in the Server settings console, and the auto-stop log now names the team and the hours actually applied.
+
 ## v1.95.0
 
 ### Features

@@ -786,7 +786,7 @@ function renderField(f, path, opts) {
   } else if (f.kind === 'int' || f.kind === 'float') {
     control = '<input class="text-input mono" type="number" id="' + id + '"' + (f.kind === 'float' ? ' step="any"' : ' step="1"') +
       (f.minimum !== undefined ? ' min="' + f.minimum + '"' : '') +
-      ' value="' + esc(val === undefined ? '' : val) + '" placeholder="' + esc(defaultText(f) ? 'Default: ' + defaultText(f) : '') + '"' +
+      ' value="' + esc(val === undefined ? '' : val) + '" placeholder="' + esc(f.placeholder || (defaultText(f) ? 'Default: ' + defaultText(f) : '')) + '"' +
       ' onchange="onNumber(this, ' + esc(JSON.stringify(path)) + ', ' + (f.kind === 'float') + ')">';
   } else if (f.kind === 'bool') {
     var sel = val === undefined ? '' : (val ? 'true' : 'false');

@@ -9,6 +9,8 @@ behaviour off.
 
 from __future__ import annotations
 
+import logging
+import os
 from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, patch
 
@@ -503,3 +505,96 @@ class TestProdPurge:
             result = reaper.start_reaper(lambda: settings, LockManager())
         assert result is not None
         thread.assert_called_once()
+
+
+class TestPerTeamAutoStop:
+    """[team.X] auto_stop_hours overrides the global [lifecycle] threshold."""
+
+    def _idle(self, team, hours):
+        activity._save(
+            activity.activity_path(team),
+            {"main": {"last_activity": _iso(hours * 3600)}},
+        )
+
+    def test_team_override_extends_the_threshold(self, tmp_path, ops):
+        team = TeamSettings(team_id="1", data_dir=str(tmp_path), auto_stop_hours=168)
+        settings = _settings(tmp_path, team, stop_hours=48)
+        ops.list.return_value = [_env()]
+        self._idle(team, 100)  # past the global 48h, within the team's 168h
+
+        reaper.sweep(settings, LockManager())
+
+        ops.stop.assert_not_called()
+
+    def test_team_override_still_stops_past_its_own_threshold(
+        self, tmp_path, ops, caplog
+    ):
+        team = TeamSettings(team_id="1", data_dir=str(tmp_path), auto_stop_hours=168)
+        settings = _settings(tmp_path, team, stop_hours=48)
+        ops.list.return_value = [_env()]
+        self._idle(team, 169)
+
+        with caplog.at_level(logging.INFO, logger="oduflow"):
+            reaper.sweep(settings, LockManager())
+
+        ops.stop.assert_called_once()
+        assert "idle longer than 168h" in caplog.text
+        assert "of team 1" in caplog.text
+
+    def test_team_without_override_uses_the_global(self, tmp_path, ops, caplog):
+        team = TeamSettings(team_id="1", data_dir=str(tmp_path))
+        settings = _settings(tmp_path, team, stop_hours=48)
+        ops.list.return_value = [_env()]
+        self._idle(team, 49)
+
+        with caplog.at_level(logging.INFO, logger="oduflow"):
+            reaper.sweep(settings, LockManager())
+
+        ops.stop.assert_called_once()
+        assert "idle longer than 48h" in caplog.text
+
+    def test_zero_on_a_team_disables_only_that_team(self, tmp_path, ops):
+        off = TeamSettings(
+            team_id="off", data_dir=str(tmp_path / "off"), auto_stop_hours=0
+        )
+        on = TeamSettings(team_id="on", data_dir=str(tmp_path / "on"))
+        for t in (off, on):
+            os.makedirs(t.data_dir)
+            self._idle(t, 1000)
+        settings = Settings(
+            base_data_dir=str(tmp_path),
+            teams={"off": off, "on": on},
+            auto_stop_hours=48,
+        )
+        ops.list.return_value = [_env()]
+
+        reaper.sweep(settings, LockManager())
+
+        stopped_teams = [c.args[1].team_id for c in ops.stop.call_args_list]
+        assert stopped_teams == ["on"]
+
+    def test_team_override_enables_auto_stop_when_global_is_off(self, tmp_path, ops):
+        team = TeamSettings(team_id="1", data_dir=str(tmp_path), auto_stop_hours=24)
+        settings = _settings(tmp_path, team, stop_hours=0, delete_hours=0)
+        ops.list.return_value = [_env()]
+        self._idle(team, 25)
+
+        reaper.sweep(settings, LockManager())
+
+        ops.stop.assert_called_once()
+
+    def test_start_reaper_runs_for_a_team_override_alone(self, tmp_path):
+        team = TeamSettings(team_id="1", data_dir=str(tmp_path), auto_stop_hours=24)
+        settings = _settings(tmp_path, team, stop_hours=0, delete_hours=0)
+        with patch("threading.Thread") as thread:
+            result = reaper.start_reaper(lambda: settings, LockManager())
+        assert result is not None
+        thread.assert_called_once()
+
+    def test_start_reaper_off_when_every_team_resolves_to_zero(self, tmp_path):
+        team = TeamSettings(team_id="1", data_dir=str(tmp_path), auto_stop_hours=0)
+        settings = _settings(tmp_path, team, stop_hours=48, delete_hours=0)
+        with patch("threading.Thread") as thread:
+            result = reaper.start_reaper(lambda: settings, LockManager())
+        assert result is None
+        thread.assert_not_called()
