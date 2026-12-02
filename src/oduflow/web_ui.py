@@ -3442,6 +3442,8 @@ def _build_routes(
                     os.path.join(addons_dir, entry)
                 ):
                     addons.append(entry)
+        # A local directory alone doesn't identify the category that uploaded it.
+        addon_categories: dict[str, str] = {}
         # Remote addons (cloned server-side) are announced in addons.json only.
         remote_addons: list[str] = []
         addons_manifest = os.path.join(staging, "addons.json")
@@ -3449,12 +3451,13 @@ def _build_routes(
             try:
                 with open(addons_manifest) as f:
                     for e in json.load(f):
-                        if (
-                            isinstance(e, dict)
-                            and e.get("kind") == "remote"
-                            and e.get("name")
-                        ):
-                            remote_addons.append(str(e["name"]))
+                        if not isinstance(e, dict) or not e.get("name"):
+                            continue
+                        name = str(e["name"])
+                        if e.get("kind") == "remote":
+                            remote_addons.append(name)
+                        elif e.get("kind") == "local" and name in addons:
+                            addon_categories[name] = str(e.get("category") or "")
             except (OSError, ValueError):
                 pass
         # Partial addon tars (chunked upload in progress): received bytes per
@@ -3471,6 +3474,7 @@ def _build_routes(
             "dump_bytes": dump_bytes,
             "filestore_chunks": sorted(chunks),
             "addons": sorted(addons),
+            "addon_categories": addon_categories,
             "addon_bytes": addon_bytes,
             "remote_addons": sorted(set(remote_addons)),
         }
