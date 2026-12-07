@@ -940,7 +940,9 @@ def _parse_extra_addons(raw: str) -> dict[str, str]:
             raise ValueError(
                 f"Extra addon '{item}' must include a branch (e.g. '{item}:19.0')."
             )
-    return result
+    from oduflow.extra_addons import validate_extra_addons
+
+    return validate_extra_addons(result)
 
 
 def _odoo_guide_reminder(odoo_image: str) -> str:
