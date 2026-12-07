@@ -397,6 +397,9 @@
     background: transparent;
     color: var(--text-dim);
     border: 0;
+    /* Keep .copy-db's dashed hover underline: the chip must not signal
+       "copyable" by color alone. */
+    border-bottom: 1px dashed transparent;
     padding: 0;
     font: var(--text-2xs) var(--font-mono);
   }
