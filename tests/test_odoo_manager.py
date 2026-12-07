@@ -76,6 +76,9 @@ def _no_db_quota(monkeypatch):
     monkeypatch.setattr(
         "oduflow.docker_ops.env_ops.pg_clone_strategy_clause", lambda *a, **kw: ""
     )
+    monkeypatch.setattr(
+        env_ops, "enable_vector_in_empty_database", lambda *a, **kw: False
+    )
     # Tablespace provisioning is covered by tests/test_tablespaces.py.
     monkeypatch.setattr(
         "oduflow.docker_ops.env_ops.ensure_team_tablespace",
@@ -1232,7 +1235,15 @@ class TestReloadTemplate:
             if statement.startswith('CREATE DATABASE "oduflow_template_1_mytpl"')
         ]
         assert len(created) == 2
-        assert all(f'OWNER "{loader}"' in statement for statement in created)
+        assert all(
+            f'OWNER "{TEST_SETTINGS.db_user}"' in statement for statement in created
+        )
+        assert (
+            statements.count(
+                f'ALTER DATABASE "oduflow_template_1_mytpl" OWNER TO "{loader}";'
+            )
+            == 2
+        )
 
 
 class TestLocalSnapshotBasics:

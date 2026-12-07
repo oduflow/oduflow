@@ -14,6 +14,7 @@ import pytest
 
 from oduflow import postgres_migration
 from oduflow.errors import BusyError, ExternalCommandError, PrerequisiteNotMetError
+from oduflow.naming import get_template_scratch_db_name
 from oduflow.settings import BackupSettings, Settings, TeamSettings
 
 pm = postgres_migration
@@ -630,6 +631,22 @@ class TestInventory:
         assert restricted == set()
         assert size == 10
 
+    def test_dev_leaves_import_scratch_databases_behind(self, tmp_path):
+        # What a crashed import left is disposable, not an unexpected database.
+        settings = _settings(tmp_path)
+        scratch = [
+            get_template_scratch_db_name("base", "1", "import"),
+            get_template_scratch_db_name("base", "1", "previous"),
+        ]
+        databases, _extensions, _restricted, _size = self._run(
+            settings,
+            "dev",
+            ["postgres", "oduflow_template_1_base", *scratch],
+            templates=[{"team": "1", "name": "base"}],
+        )
+        assert databases == []
+        assert not any(db in scratch for db, _query in self.queries)
+
     def test_prod_carries_registered_and_kept_productions(self, tmp_path):
         settings = _settings(tmp_path)
         # A production deleted with its database kept still has its workspace.
@@ -788,6 +805,18 @@ class TestCheckExtensions:
     def test_missing_extension_is_refused(self):
         with pytest.raises(PrerequisiteNotMetError, match="lacks extensions.*vector"):
             self._check(b"/x/extension/plpgsql.control\n", {"vector"})
+
+    def test_vector_needs_bash_in_the_target_image(self):
+        # Its archives are restored through a bash script (pgvector.archive_command).
+        listing = b"/x/extension/plpgsql.control\n/x/extension/vector.control\n"
+        with pytest.raises(PrerequisiteNotMetError, match="has no bash"):
+            self._check(listing, {"vector"})
+        self._check(b"---bash---\n" + listing, {"vector"})
+
+    def test_bash_is_not_needed_without_vector(self):
+        self._check(
+            b"/x/extension/plpgsql.control\n/x/extension/pg_trgm.control\n", {"pg_trgm"}
+        )
 
     def test_empty_listing_means_the_probe_failed(self):
         with pytest.raises(PrerequisiteNotMetError, match="Cannot list"):
@@ -1114,6 +1143,29 @@ class TestRestoreCluster:
             assert "--exit-on-error" in command
             # Nothing in a restore writes to the directory holding every dump.
             assert kwargs["writable"] is False
+
+    def test_public_vector_is_installed_before_the_role_restores_its_archive(
+        self, tmp_path
+    ):
+        settings, cluster, state = self._setup(tmp_path)
+        cluster["public_vector_databases"] = ["a"]
+        with patch.object(
+            pm.system_ops, "enable_vector_in_empty_database", return_value=True
+        ) as enable:
+            steps = self._restore(settings, state, cluster)
+        enable.assert_called_once()
+        assert enable.call_args.args[2] == "a"
+        [(command, options)] = [
+            (command, options)
+            for kind, command, options in (
+                step for step in steps if step[0] == "helper"
+            )
+            if command[0] == "bash"
+        ]
+        assert "--no-owner" in command
+        assert command[command.index("-U") + 1] == "u_a"
+        assert options["password"] == "pw-a"
+        assert not options.get("superuser")
 
     def test_dev_tablespaces_exist_before_restoring(self, tmp_path):
         settings, cluster, state = self._setup(tmp_path, kind="dev")

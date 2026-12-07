@@ -531,3 +531,27 @@ class TestParseServiceCommand:
     def test_unbalanced_quote_is_rejected(self):
         with pytest.raises(ValueError, match="Invalid command"):
             parse_service_command("server '/data")
+
+
+def test_template_scratch_databases_stay_in_the_team_template_namespace():
+    from oduflow.naming import (
+        TEMPLATE_SCRATCH_DB_RE,
+        get_template_db_name,
+        get_template_scratch_db_name,
+    )
+
+    incoming = get_template_scratch_db_name("shop/main", "import", "import")
+    previous = get_template_scratch_db_name("shop/main", "import", "previous")
+    # A team called "import" no longer meets them in its environment prefix,
+    # and its quota and tablespace prefix covers them.
+    for name in (incoming, previous):
+        assert name.startswith("oduflow_template_import_")
+        assert not name.startswith("oduflow_import_")
+        assert TEMPLATE_SCRATCH_DB_RE.match(name)
+        assert len(name) <= 63
+    assert incoming != previous
+    assert incoming != get_template_scratch_db_name("shop/other", "import", "import")
+    # A template slug starts with a letter or digit: no published name collides.
+    assert not TEMPLATE_SCRATCH_DB_RE.match(get_template_db_name("shop", "1"))
+    with pytest.raises(ValueError):
+        get_template_scratch_db_name("shop", "1", "other")

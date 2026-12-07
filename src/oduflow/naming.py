@@ -487,6 +487,24 @@ def get_template_db_name(template_name: str, team_id: str = "1") -> str:
     return f"oduflow_template_{team_id}_{slug}"
 
 
+# Scratch databases of a template import: the upload being validated and the
+# replaced database awaiting removal. A template slug starts with a letter or
+# digit, so the double underscore keeps them apart from published templates,
+# while the team's template prefix keeps them in its quota and tablespace.
+TEMPLATE_SCRATCH_DB_RE = re.compile(
+    r"^oduflow_template_.+__(?:import|previous)_[0-9a-f]{16}$"
+)
+
+
+def get_template_scratch_db_name(template_name: str, team_id: str, stage: str) -> str:
+    """Database name for an import *stage* (``import`` or ``previous``)."""
+    if stage not in ("import", "previous"):
+        raise ValueError(f"Unknown template scratch stage: {stage}")
+    tpl_db = get_template_db_name(template_name, team_id)
+    key = hashlib.sha256(tpl_db.encode()).hexdigest()[:16]
+    return f"oduflow_template_{team_id}__{stage}_{key}"
+
+
 def get_filestore_paths(env_name: str, workspaces_dir: str) -> dict[str, str]:
     base = get_workspace_path(env_name, workspaces_dir)
     return {
