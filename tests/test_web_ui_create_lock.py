@@ -13,6 +13,7 @@ import pytest
 from starlette.applications import Starlette
 from starlette.testclient import TestClient
 
+from oduflow import activity, env_share, env_tokens
 from oduflow.errors import BusyError
 from oduflow.hostname_registry import allocate_hostname, reserve_environment_slot
 from oduflow.locking import LockManager
@@ -252,6 +253,44 @@ def test_api_recreate_uses_recorded_git_branch(tmp_path):
     assert delete.call_args.kwargs["preserve_access"] is True
     assert create.call_args.args[2] == "staging"
     assert create.call_args.kwargs["env_name"] == "oldstaging"
+
+
+def test_api_recreate_preserves_legacy_dev_in_reserved_namespace(tmp_path):
+    env_name = "Prod-Demo"
+    team = TeamSettings(team_id="1", data_dir=str(tmp_path))
+    settings = Settings(base_data_dir=str(tmp_path), teams={"1": team})
+    workspace = tmp_path / "workspaces" / env_name
+    workspace.mkdir(parents=True)
+    filestore = workspace / "existing-data"
+    filestore.write_text("keep", encoding="utf-8")
+    token = env_tokens.create_or_get(team, env_name)
+    share = env_share.create_or_get(team, env_name)
+    app = Starlette()
+    mount_web_ui(app, lambda: settings, LockManager())
+
+    with (
+        patch("oduflow.docker_ops.client.get_client") as docker_client,
+        patch(
+            "oduflow.docker_ops.env_ops._reconcile_environment_hostname_for_update"
+        ) as reconcile_hostname,
+        patch("oduflow.docker_ops.env_ops.delete_environment") as delete,
+        patch("oduflow.docker_ops.env_ops.create_environment") as create,
+        patch.object(env_tokens, "adopt") as adopt_token,
+    ):
+        response = TestClient(app).post(f"/api/environments/{env_name}/recreate")
+
+    assert response.status_code == 400
+    assert "reserved for production" in response.json()["error"]
+    assert "Ask an operator to migrate" in response.json()["error"]
+    docker_client.assert_not_called()
+    reconcile_hostname.assert_not_called()
+    delete.assert_not_called()
+    create.assert_not_called()
+    adopt_token.assert_not_called()
+    assert filestore.read_text(encoding="utf-8") == "keep"
+    assert env_tokens.get(team, env_name) == token
+    assert env_share.verify(team, env_name, share)
+    assert env_name not in activity.get_all(team)
 
 
 def test_api_recreate_restores_legacy_slot_to_branch_hostname(tmp_path):

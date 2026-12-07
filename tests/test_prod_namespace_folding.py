@@ -22,6 +22,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+import docker
+from oduflow.docker_ops import env_ops
 from oduflow.errors import ConflictError
 from oduflow.naming import (
     get_db_name,
@@ -161,8 +163,6 @@ class TestOpsLayerRefusesFoldedNames:
     namespace check, so the ops layer carries its own guard."""
 
     def test_create_environment_refuses_before_reserving_a_slot(self, tmp_path):
-        from oduflow.docker_ops import env_ops
-
         team = replace(_team(tmp_path), environment_slots=3)
         with (
             patch.object(env_ops, "reserve_environment_slot") as reserve,
@@ -180,8 +180,6 @@ class TestOpsLayerRefusesFoldedNames:
         client.assert_not_called()
 
     def test_switch_branch_refuses(self, tmp_path):
-        from oduflow.docker_ops import env_ops
-
         team = _team(tmp_path)
         with (
             patch.object(env_ops, "get_client") as client,
@@ -194,8 +192,6 @@ class TestOpsLayerRefusesFoldedNames:
 
     @pytest.mark.parametrize("field", ["env_name", "new_name"])
     def test_rename_refuses_on_either_side(self, tmp_path, field):
-        from oduflow.docker_ops import env_ops
-
         team = _team(tmp_path)
         names = {"env_name": "feature-x", "new_name": "demo"}
         names[field] = "prod/erp"
@@ -270,7 +266,6 @@ class TestResourceLevelRefusal:
 
     def test_the_create_path_cleanup_spares_a_production_workspace(self, tmp_path):
         from oduflow import production_registry
-        from oduflow.docker_ops import env_ops
 
         team = _team(tmp_path)
         settings = _settings(team)
@@ -286,7 +281,6 @@ class TestResourceLevelRefusal:
 
     def test_delete_environment_spares_a_production_workspace(self, tmp_path):
         from oduflow import production_registry
-        from oduflow.docker_ops import env_ops
 
         team = _team(tmp_path)
         settings = _settings(team)
@@ -295,10 +289,8 @@ class TestResourceLevelRefusal:
         os.makedirs(os.path.join(real, "filestore"))
         os.symlink(real, get_workspace_path("feature-x", team.workspaces_dir))
 
-        import docker as docker_sdk
-
         client = MagicMock()
-        client.containers.get.side_effect = docker_sdk.errors.NotFound("absent")
+        client.containers.get.side_effect = docker.errors.NotFound("absent")
         with (
             patch.object(env_ops, "get_client", return_value=client),
             pytest.raises(ConflictError, match="production 'erp'"),
@@ -306,9 +298,93 @@ class TestResourceLevelRefusal:
             env_ops.delete_environment(settings, team, "feature-x")
         assert os.path.isdir(os.path.join(real, "filestore"))
 
-    def test_adopting_never_starts_a_production_container(self, tmp_path):
-        from oduflow.docker_ops import env_ops
+    @pytest.mark.parametrize("operation", ["replace", "delete"])
+    @pytest.mark.parametrize("inspection", ["error", "production"])
+    def test_cleanup_refuses_unverified_or_production_container(
+        self, tmp_path, operation, inspection
+    ):
+        team = _team(tmp_path)
+        settings = _settings(team)
+        env_name = "feature-x"
+        workspace = get_workspace_path(env_name, team.workspaces_dir)
+        os.makedirs(workspace)
+        client = MagicMock()
+        container = client.containers.get.return_value
+        container.labels = {"oduflow.prod": "true", "oduflow.prod_name": "erp"}
+        if inspection == "error":
+            client.containers.get.side_effect = docker.errors.APIError("inspect failed")
+            failure = pytest.raises(docker.errors.APIError, match="inspect failed")
+        else:
+            failure = pytest.raises(ConflictError, match="production 'erp'")
 
+        with (
+            patch.object(env_ops, "get_client", return_value=client),
+            patch.object(env_ops, "_agent_remove_env") as remove_agent,
+            patch.object(env_ops, "_db_exists", return_value=True),
+            patch.object(env_ops, "_exec_sql") as sql,
+            patch.object(env_ops, "_drop_pg_role") as drop_role,
+            patch.object(env_ops, "_unmount_filestore") as unmount,
+            failure,
+        ):
+            if operation == "replace":
+                env_ops._cleanup_old_environment(client, settings, team, env_name)
+            else:
+                env_ops.delete_environment(settings, team, env_name)
+
+        client.containers.get.assert_called_once()
+        container.stop.assert_not_called()
+        container.remove.assert_not_called()
+        remove_agent.assert_not_called()
+        sql.assert_not_called()
+        drop_role.assert_not_called()
+        unmount.assert_not_called()
+        assert os.path.isdir(workspace)
+
+    @pytest.mark.parametrize("operation", ["replace", "delete"])
+    @pytest.mark.parametrize("container_present", [True, False])
+    def test_cleanup_uses_verified_dev_container_or_cleans_leftovers(
+        self, tmp_path, operation, container_present
+    ):
+        team = _team(tmp_path)
+        settings = _settings(team)
+        env_name = "feature-x"
+        workspace = get_workspace_path(env_name, team.workspaces_dir)
+        os.makedirs(workspace)
+        client = MagicMock()
+        container = client.containers.get.return_value
+        container.labels = {settings.team_label: team.team_id}
+        if not container_present:
+            client.containers.get.side_effect = docker.errors.NotFound("absent")
+
+        with (
+            patch.object(env_ops, "get_client", return_value=client),
+            patch.object(env_ops, "_agent_remove_env"),
+            patch.object(env_ops, "_db_exists", return_value=True),
+            patch.object(env_ops, "_exec_sql") as sql,
+            patch.object(env_ops, "_drop_pg_role") as drop_role,
+            patch.object(env_ops, "_unmount_filestore") as unmount,
+        ):
+            if operation == "replace":
+                env_ops._cleanup_old_environment(client, settings, team, env_name)
+            else:
+                assert env_ops.delete_environment(settings, team, env_name) == []
+
+        client.containers.get.assert_called_once()
+        if container_present:
+            container.stop.assert_called_once_with()
+            container.remove.assert_called_once_with(v=True)
+        else:
+            container.stop.assert_not_called()
+            container.remove.assert_not_called()
+        db_name = get_db_name(env_name, team.team_id)
+        sql.assert_called_once_with(
+            client, settings, f'DROP DATABASE IF EXISTS "{db_name}" WITH (FORCE);'
+        )
+        drop_role.assert_called_once()
+        unmount.assert_called_once_with(env_name, team)
+        assert not os.path.exists(workspace)
+
+    def test_adopting_never_starts_a_production_container(self, tmp_path):
         team = _team(tmp_path)
         settings = _settings(team)
         container = MagicMock()
