@@ -36,7 +36,10 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Iterator
 from urllib.parse import quote
 
+from starlette.requests import Request
+
 from oduflow import ui_scope
+from oduflow.request_origin import request_origin
 from oduflow.settings import Settings, TeamSettings, secret_matches
 
 logger = logging.getLogger("oduflow")
@@ -47,13 +50,11 @@ _locks_guard = threading.Lock()
 _path_locks: dict[str, threading.Lock] = {}
 
 
-def dashboard_base_url(
-    settings: Settings, team: TeamSettings, request_base: str
-) -> str:
+def dashboard_base_url(settings: Settings, team: TeamSettings, request: Request) -> str:
     """Traefik serves the dashboard on the team host, port mode on the request origin."""
     if settings.routing_mode == "traefik":
         return f"{settings.public_scheme_for(team)}://{team.hostname}"
-    return request_base.rstrip("/")
+    return request_origin(request)
 
 
 def share_url(base: str, env_name: str, secret: str) -> str:

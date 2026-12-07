@@ -118,6 +118,7 @@ from oduflow.naming import (
     validate_env_name,
     validate_template_name,
 )
+from oduflow.request_origin import is_secure_request, request_origin
 from oduflow.settings import OpenCodeProviderSettings, Settings, TeamSettings
 
 logger = logging.getLogger("oduflow")
@@ -473,16 +474,6 @@ class UIAuthMiddleware:
         else:
             response = RedirectResponse("/login", status_code=302)
             await response(scope, receive, send)
-
-
-def _is_secure_request(request: Request) -> bool:
-    """Whether the browser sees this connection as HTTPS, honouring a single
-    X-Forwarded-Proto hop (first value, case-insensitive). Drives the cookie
-    Secure attribute without guessing from routing_mode."""
-    if request.url.scheme == "https":
-        return True
-    forwarded = request.headers.get("x-forwarded-proto", "")
-    return forwarded.split(",")[0].strip().lower() == "https"
 
 
 _TEMPLATE_DIR = pathlib.Path(__file__).resolve().parent / "templates"
@@ -1554,7 +1545,7 @@ def _build_routes(
             max_age=_SESSION_MAX_AGE,
             httponly=True,
             samesite="strict",
-            secure=_is_secure_request(request),
+            secure=is_secure_request(request),
             path="/",
         )
 
@@ -1700,7 +1691,7 @@ def _build_routes(
                 max_age=_SESSION_MAX_AGE,
                 httponly=True,
                 samesite="strict",
-                secure=_is_secure_request(request),
+                secure=is_secure_request(request),
                 path="/",
             )
             return response
@@ -3546,12 +3537,10 @@ def _build_routes(
                 {"ok": False, "error": "Internal server error."}, status_code=500
             )
 
-        base = str(request.base_url).rstrip("/")
-        # Behind a TLS-terminating proxy request.base_url is http://; honour
-        # X-Forwarded-Proto so the pasted command never sends the Bearer token
-        # over plaintext (and -L follows any residual http->https redirect).
-        if _is_secure_request(request) and base.startswith("http://"):
-            base = "https://" + base[len("http://") :]
+        # https:// behind a TLS-terminating proxy, so the pasted command never
+        # sends the Bearer token over plaintext (and -L follows any residual
+        # http->https redirect).
+        base = request_origin(request)
         command = (
             f"curl -sSfL {base}/import-odoo.sh | bash -s -- "
             f"--server {base} --token {record['token']}"
@@ -5796,7 +5785,7 @@ def _build_routes(
             # The MCP endpoint is advertised on the same public origin as share
             # links: the team's own hostname in traefik mode, and the actual
             # request origin (including an upstream tunnel) in port mode.
-            base = env_share.dashboard_base_url(settings, team, str(request.base_url))
+            base = env_share.dashboard_base_url(settings, team, request)
             url = f"{base}/mcp/{quote(branch, safe='/')}"
             return JSONResponse(
                 {"ok": True, "result": {"url": url, "token": token}},
@@ -5819,7 +5808,7 @@ def _build_routes(
     ) -> dict[str, Any]:
         if not record:
             return {"shared": False, "url": None, "created_at": None}
-        base = env_share.dashboard_base_url(settings, team, str(request.base_url))
+        base = env_share.dashboard_base_url(settings, team, request)
         return {
             "shared": True,
             "url": env_share.share_url(base, branch, str(record["secret"])),
@@ -6055,7 +6044,7 @@ def _build_routes(
             path="/",
             httponly=True,
             samesite="lax",
-            secure=_is_secure_request(request),
+            secure=is_secure_request(request),
         )
         return response
 
