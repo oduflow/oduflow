@@ -257,6 +257,27 @@ def prod_env_name(name: str) -> str:
     return f"{PROD_ENV_PREFIX}{name}"
 
 
+def is_prod_env_name(env_name: str) -> bool:
+    """True when *env_name* resolves into the reserved production namespace.
+
+    The single predicate behind every "dev tools must not touch a production"
+    guard. It tests the **slug**, not the raw name, because that is what the
+    name-derived helpers actually key resources on: ``get_workspace_path`` and
+    ``get_resource_name`` fold ``/`` to ``-``, and ``get_db_name`` additionally
+    strips and lowercases through ``slugify_branch``. A raw
+    ``startswith("prod-")`` test therefore misses every other spelling that
+    collides with production ``erp`` — ``prod/erp`` (same workspace directory
+    and container name) and ``Prod/erp`` (same database and PG role) among
+    them — and a dev tool accepting one of those operates on the production
+    itself, up to ``shutil.rmtree`` of its workspace.
+
+    Reserving the whole slug prefix is deliberate: it costs dev callers only
+    names that are ambiguous anyway, and it stays correct if a name-derived
+    helper ever folds differently again.
+    """
+    return slugify_branch(env_name or "").startswith(PROD_ENV_PREFIX)
+
+
 _DOMAIN_RE = re.compile(
     r"^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?"
     r"(\.[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?)+$"

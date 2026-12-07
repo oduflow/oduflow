@@ -21,11 +21,10 @@ from oduflow.errors import (
     PrerequisiteNotMetError,
 )
 from oduflow.naming import (
-    PROD_ENV_PREFIX,
     get_db_name,
     get_repo_path,
     get_resource_name,
-    slugify_branch,
+    is_prod_env_name,
     validate_env_name,
 )
 from oduflow.odoo_version import detect_odoo_major as _detect_odoo_major
@@ -698,7 +697,7 @@ def reset_admin_password(
     refused rather than served with the cluster's own credential.
     """
     validate_env_name(env_name)
-    if slugify_branch(env_name).startswith(PROD_ENV_PREFIX):
+    if is_prod_env_name(env_name):
         raise ValueError(
             f"'{env_name}' is a production environment. The admin password can "
             "be reset for dev environments only."
@@ -778,7 +777,7 @@ def scoped_psql(
     with the reason instead.
     """
     validate_env_name(env_name)
-    if slugify_branch(env_name).startswith(PROD_ENV_PREFIX):
+    if is_prod_env_name(env_name):
         # The host below is the dev cluster, and nothing here may exec inside
         # a production's container.
         raise ValueError(
@@ -977,7 +976,7 @@ def list_installed_module_records(
     credentials file is refused with ``MissingCredentialsError``.
     """
     validate_env_name(env_name)
-    if slugify_branch(env_name).startswith(PROD_ENV_PREFIX):
+    if is_prod_env_name(env_name):
         raise ValueError(
             f"'{env_name}' is a production environment. Use the production "
             "deployment workflow instead of dev module operations."

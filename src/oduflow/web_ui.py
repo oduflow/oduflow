@@ -110,10 +110,9 @@ from oduflow.locking import (
     volume_lock_key,
 )
 from oduflow.naming import (
-    PROD_ENV_PREFIX,
+    is_prod_env_name,
     parse_env_vars,
     parse_service_command,
-    slugify_branch,
     validate_env_hostname,
     validate_env_name,
     validate_template_name,
@@ -992,10 +991,10 @@ async def _run_exec_pty(
 def _validate_dev_env_name(env_name: str) -> str:
     """Validate a dev environment name without entering production namespace."""
     validate_env_name(env_name)
-    if slugify_branch(env_name).startswith(PROD_ENV_PREFIX):
+    if is_prod_env_name(env_name):
         raise ValueError(
             f"'{env_name}' is a production environment. Use the production "
-            "deployment workflow instead of dev module operations."
+            "deployment workflow instead of the dev environment operations."
         )
     return env_name
 
@@ -2516,7 +2515,12 @@ def _build_routes(
                 status_code=400,
             )
         try:
-            env_name = validate_env_name(env_name)
+            # _validate_dev_env_name, not validate_env_name: this route is the
+            # dashboard's dev create path, so it must refuse the production
+            # namespace the same way the MCP tool does — a name such as
+            # "prod/erp" derives the production's own container, workspace and
+            # database.
+            env_name = _validate_dev_env_name(env_name)
             # Validated here as well as in create_environment: rejecting a bad
             # DNS label before the lock is taken keeps the message immediate
             # and starts no work that has to be unwound.

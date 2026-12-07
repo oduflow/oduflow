@@ -533,10 +533,14 @@ def _reject_prod_env(env_name: str) -> None:
     _wake_for_work STARTING a production that stop_production deliberately took
     offline, and http_request_to_odoo/odoo_* sending mutations around the
     production tool stack (locks, approvals, deploy history).
-    """
-    from oduflow.naming import PROD_ENV_PREFIX
 
-    if env_name.startswith(PROD_ENV_PREFIX):
+    The test is is_prod_env_name (on the slug), not a raw prefix match: the
+    name-derived container, workspace and database of "prod/<name>" are the
+    production's own.
+    """
+    from oduflow.naming import is_prod_env_name
+
+    if is_prod_env_name(env_name):
         raise ToolError(
             f"'{env_name}' is a production environment. Use the "
             "*_production tools instead of the dev environment tools."
@@ -1220,6 +1224,13 @@ def create_environment(
     from oduflow.naming import validate_env_name
 
     resolved_env_name = validate_env_name(env_name or branch)
+    # Before the lock and before adopt_existing_environment: the resolved name
+    # is what every resource is derived from, and "prod/<name>" derives the
+    # production's container, workspace and database. Adopting would start a
+    # production that stop_production took offline; creating would rmtree its
+    # workspace in _cleanup_old_environment. The lock would not help either —
+    # dev locks on the slug, production operations on prod:<team>:<name>.
+    _reject_prod_env(resolved_env_name)
     settings = _get_settings()
     team = _resolve_team(ctx)
     if from_production and (template_name or local_path):
