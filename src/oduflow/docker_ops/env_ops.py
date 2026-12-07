@@ -25,6 +25,7 @@ from oduflow import (
     activity,
     agent_uids,
     branding,
+    connect_tokens,
     env_share,
     env_tokens,
     secret_store,
@@ -4433,6 +4434,8 @@ def delete_environment(
 
     warnings: list[str] = []
 
+    connect_tokens.discard_env_links(team.team_id, env_name)
+
     logger.info("Deleting environment", extra={"env_name": env_name})
 
     _agent_remove_env(client, settings, team, env_name)
@@ -6672,6 +6675,7 @@ def _relocate_environment_state(
                     os.rename(new_workspace, old_workspace)
             raise
 
+    connect_tokens.discard_env_links(team.team_id, old_name)
     rename_port_env(team.port_registry_path, old_name, new_name)
     if team.hostname_registry_path or team.data_dir:
         rename_hostname_env(_hostname_registry_path(team), old_name, new_name)

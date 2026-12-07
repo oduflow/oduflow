@@ -2003,13 +2003,14 @@ class TestConnectLinkTool:
     _BASE = ("https://feature.dev.example.com", "feature.dev.example.com")
 
     @pytest.fixture(autouse=True)
-    def _http_traefik_server(self):
+    def _http_traefik_server(self, tmp_path):
         """The one configuration the link works in: HTTP transport + Traefik."""
         import oduflow.server
 
         oduflow.server._settings = self._SETTINGS
         oduflow.server._web_bind = ("0.0.0.0", 8000)
         with (
+            patch.object(oduflow.server._locks, "lock_dir", str(tmp_path / ".locks")),
             patch("oduflow.server._resolve_team", return_value=self._TEAM),
             patch(
                 "oduflow.docker_ops.env_ops.get_env_base_url", return_value=self._BASE
@@ -2038,6 +2039,7 @@ class TestConnectLinkTool:
         token = self._token(link)
         assert (link.login, link.uid, link.env_name) == ("jane@acme.com", 7, "feature")
         assert link.expires_in == int(connect_tokens.LINK_TTL_SECONDS)
+        assert link.max_uses == 1
         assert link.note == ""
         mock_resolve.assert_called_once_with(
             self._SETTINGS, self._TEAM, "feature", "jane@acme.com"
@@ -2045,11 +2047,24 @@ class TestConnectLinkTool:
         # The token is a deferred grant bound to that host: who, not a session.
         grant = connect_tokens.peek_link(token, "feature.dev.example.com")
         assert grant == connect_tokens.LinkGrant(
-            team_id="1", env_name="feature", user="jane@acme.com", login="jane@acme.com"
+            team_id="1",
+            env_name="feature",
+            user="jane@acme.com",
+            login="jane@acme.com",
+            uid=7,
         )
         assert connect_tokens.peek_link(token, "other.dev.example.com") is None
         # A link nobody opens must leave no live Odoo session behind.
         self.mint.assert_not_called()
+
+    @pytest.mark.parametrize("arg", ["max_uses", "expires_in"])
+    def test_invalid_limit_fails_before_wake(self, arg):
+        with (
+            patch("oduflow.server._wake_for_work") as wake,
+            pytest.raises(ToolError, match="non-negative"),
+        ):
+            _get_tool_fn("connect_link")(env_name="feature", **{arg: -1})
+        wake.assert_not_called()
 
     def test_result_is_structured_for_programs(self):
         """Over MCP the result arrives as an object with a declared schema."""
@@ -2066,7 +2081,10 @@ class TestConnectLinkTool:
 
         async def call():
             async with Client(mcp) as client:
-                return await client.call_tool("connect_link", {"env_name": "feature"})
+                return await client.call_tool(
+                    "connect_link",
+                    {"env_name": "feature", "expires_in": 0, "max_uses": 3},
+                )
 
         with (
             patch("oduflow.docker_ops.env_ops.ensure_running", return_value=False),
@@ -2079,6 +2097,8 @@ class TestConnectLinkTool:
         prefix = "https://feature.dev.example.com/oduflow-connect?token="
         assert result.structured_content["url"].startswith(prefix)
         assert result.structured_content["login"] == "admin"
+        assert result.structured_content["expires_in"] == 0
+        assert result.structured_content["max_uses"] == 3
         # Clients that only read text content get the same object as JSON.
         assert json.loads(result.content[0].text)["url"].startswith(prefix)
 

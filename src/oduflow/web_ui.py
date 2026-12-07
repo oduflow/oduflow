@@ -48,6 +48,7 @@ from oduflow import (
     branding,
     connect_tokens,
     env_share,
+    env_tokens,
     feedback,
     fsutil,
     git_ops,
@@ -5998,10 +5999,9 @@ def _build_routes(
             400,
             "This sign-in link is no longer valid",
             [
-                "A sign-in link works once and only for a few minutes after it "
-                "is created. This one has already been used, has expired, or "
-                "was opened on a different address than the one it was made "
-                "for.",
+                "This link may have already been used the allowed number of times, "
+                "expired, or been invalidated by a server restart. Check that "
+                "you opened it on the original environment address.",
                 "To sign in, go back to where you got the link and ask for a new one.",
             ],
         )
@@ -6009,7 +6009,7 @@ def _build_routes(
     def _connect_signed_in(request: Request, sid: str) -> Response:
         # Same-host redirect: a relative Location keeps whatever scheme and
         # host the browser really reached us on, with no header interpretation
-        # — the one-time token is already consumed, so a wrong absolute scheme
+        # — the token may already be spent, so a wrong absolute scheme
         # (e.g. a terminator that doesn't send X-Forwarded-Proto) would leave
         # the user with a dead link.
         response: Response = RedirectResponse("/web", status_code=303)
@@ -6030,9 +6030,17 @@ def _build_routes(
         team: TeamSettings,
         grant: connect_tokens.LinkGrant,
         token: str,
+        env_host: str,
     ) -> str:
         """Blocking half of a link redemption: wake, mint, wait. Returns the sid."""
         env_name = grant.env_name
+        if (
+            grant.env_token is not None
+            and env_tokens.get(team, env_name) != grant.env_token
+        ):
+            # Deleted or renamed by another process (`oduflow call`), which
+            # cannot reach this process's token store.
+            raise NotFoundError("The original environment no longer exists")
         with contextlib.suppress(Exception):  # activity tracking is best-effort
             activity.touch(team, env_name)
         # Stopped is a routine state under auto-stop, and the link may be opened
@@ -6040,18 +6048,26 @@ def _build_routes(
         woke = env_ops.ensure_running(settings, env_name, team)
         if woke:
             activity.mark_started(team, env_name)
-        result = odoo_ops.connect_as_user(settings, team, env_name, grant.user)
-        # A session now exists, so the link is spent — here, not after the wait
-        # below, so that nothing which interrupts the wait can leave a token
-        # able to mint a second one.
-        connect_tokens.discard(token)
+        result = odoo_ops.connect_as_user(
+            settings, team, env_name, grant.user, expected_uid=grant.uid
+        )
+        if str(result["uid"]) != str(grant.uid):
+            raise NotFoundError("The original user no longer matches this link")
+        if result["cookie_domain"].lower() != env_host.lower():
+            # The environment moved to another hostname. Its session must not
+            # reach whatever answers on the old one now.
+            raise NotFoundError("The environment no longer answers on this host")
+        connect_tokens.record_link_use(token)
         if woke:
             # The container is up but Odoo's HTTP server is still booting;
             # redirecting now would land the person on a gateway error. Past the
             # bound, send them anyway — a reload fixes it and they are signed in.
-            env_ops.wait_for_odoo_ready(
-                settings, team, env_name, timeout=_CONNECT_READY_WAIT_SECONDS
-            )
+            # A wait that fails outright is no different: the use is spent, so an
+            # error page promising a retry would be wrong.
+            with contextlib.suppress(Exception):
+                env_ops.wait_for_odoo_ready(
+                    settings, team, env_name, timeout=_CONNECT_READY_WAIT_SECONDS
+                )
         return str(result["sid"])
 
     async def _connect_redeem(request: Request, env_host: str) -> Response:
@@ -6067,8 +6083,25 @@ def _build_routes(
         team = settings.teams.get(grant.team_id) if grant else None
         if grant is None or team is None:
             return _connect_invalid()
-        try:
+
+        def redeem() -> str | None:
+            # Keep the lock in the minting thread even if the request is cancelled.
             locks.acquire_env(grant.env_name, team.team_id, operation="connect_link")
+            try:
+                if connect_tokens.peek_link(token, env_host) is None:
+                    return None
+                return _mint_for_link(settings, team, grant, token, env_host)
+            except NotFoundError:
+                connect_tokens.discard(token)
+                raise
+            finally:
+                locks.release_env(grant.env_name)
+
+        try:
+            sid = await _offload(redeem)
+            if sid is None:
+                return _connect_invalid()
+            return _connect_signed_in(request, sid)
         except BusyError:
             return _connect_page(
                 409,
@@ -6077,24 +6110,14 @@ def _build_routes(
                     "Another operation is running on this environment right "
                     "now, so you cannot be signed in yet.",
                     "Your link has not been used up. This page tries again "
-                    "every few seconds until the link expires; you can also try "
+                    "every few seconds while the link is valid; you can also try "
                     "now.",
                 ],
                 token=token,
                 button="Try again",
                 auto_ms=_CONNECT_RETRY_MS,
             )
-        try:
-            # Every redemption of this token holds this lock, so re-reading it
-            # here makes the link single-use: a second tab that waited for the
-            # lock finds it gone.
-            if connect_tokens.peek_link(token, env_host) is None:
-                return _connect_invalid()
-            sid = await _offload(_mint_for_link, settings, team, grant, token)
-            return _connect_signed_in(request, sid)
         except NotFoundError:
-            # Not transient: the environment or the user is gone.
-            connect_tokens.discard(token)
             return _connect_page(
                 404,
                 "This sign-in link can no longer be used",
@@ -6134,13 +6157,11 @@ def _build_routes(
                 token=token,
                 button="Try again",
             )
-        finally:
-            locks.release_env(grant.env_name)
 
     async def api_connect_land(request: Request) -> Response:
         """Connect As landing, served ON the env host (Traefik routes it here).
 
-        No dashboard session is required or present on this host; the one-time
+        No dashboard session is required or present on this host; the host-bound
         token is the sole credential. It is one of two kinds (see
         :mod:`oduflow.connect_tokens`):
 
@@ -6166,7 +6187,7 @@ def _build_routes(
                     f"You are being signed in to <code>{html.escape(env_host)}</code> "
                     f"as <code>{html.escape(grant.login)}</code>.",
                 ],
-                fine_print="If nothing happens, press Continue. This link works once.",
+                fine_print="If nothing happens, press Continue.",
                 token=token,
                 button="Continue",
                 auto_ms=_CONNECT_AUTO_MS,

@@ -1394,7 +1394,7 @@ the environment's host from its own origin.
 
 ### `connect_link`
 
-Create a one-time browser sign-in link for an environment. Redirect a person's
+Create a browser sign-in link for an environment. Redirect a person's
 browser to the returned URL — or hand it to them to click — and they land in
 Odoo already signed in as the chosen user, with no password and no cookie
 handling on the caller's side. This is the building block for an "Open as
@@ -1408,7 +1408,8 @@ text content):
 | `url` | The redirect target: `https://<environment-host>/oduflow-connect?token=…` |
 | `login`, `uid` | The user the link signs in as, resolved when the link is created |
 | `env_name` | The environment |
-| `expires_in` | Lifetime of the link in seconds (300) |
+| `expires_in` | Configured lifetime in seconds (0 for no time limit) |
+| `max_uses` | Configured number of successful sign-ins (0 for unlimited) |
 | `note` | Empty unless something needs saying — the environment was stopped and has been started |
 
 ```json
@@ -1418,6 +1419,7 @@ text content):
   "login": "admin",
   "uid": 2,
   "expires_in": 300,
+  "max_uses": 1,
   "note": ""
 }
 ```
@@ -1433,10 +1435,20 @@ Lock: environment.
 `user`
 :   *str · default empty* — The user to sign in as: a login (e.g. `"jane@acme.com"`) or a numeric id. Empty means the database's administrator, found through its `base.user_admin` record, so it keeps working when the administrator's login has been changed from `admin` to an email address. Passing `"admin"` looks up that literal login.
 
+`expires_in`
+:   *int · default 300* — Seconds from creation. Use 0 for no time limit.
+
+`max_uses`
+:   *int · default 1* — Number of successful sign-ins. Use 0 for unlimited uses.
+
+Both arguments accept non-negative integers. For example, `expires_in=3600`
+and `max_uses=0` allow repeated sign-ins for one hour. Setting both to 0
+allows repeated sign-ins until Oduflow restarts or the grant becomes invalid.
+
 **What the link does**
 
-- It works **once**, only on **that environment's host**, and for **five
-  minutes**.
+- It works only on **that environment's host**. By default it allows **one
+  sign-in within five minutes**.
 - **Nothing is minted until it is used.** The link carries only who to sign in
   as; the Odoo session is created when a browser redeems it. A link nobody
   opens leaves no session behind.
@@ -1447,13 +1459,13 @@ Lock: environment.
   browser driven by automation (`navigator.webdriver`) is shown the same page
   but has to press **Continue** itself. The protection ends there: a scanner
   that opens links in a full browser, runs the page's script and does not
-  report itself as automated continues exactly like a person, and uses the
-  link up.
+  report itself as automated continues exactly like a person, and spends
+  one use.
 - **A busy or stopped environment does not cost the link.** If another
   operation holds the environment when the link is opened, the page says so
-  and retries every few seconds until the link expires. A stopped environment
-  is started, and the browser is sent on once Odoo answers. The link is spent
-  only by a successful sign-in; if the environment or the user has been deleted
+  and retries every few seconds while the link is valid. A stopped environment
+  is started, and the browser is sent on once Odoo answers. Only a successful sign-in
+  counts toward the limit; if the environment or the user has been deleted
   in the meantime, the page says the link can no longer be used. Any other
   failure keeps the link and offers a retry; the page does not say what went
   wrong — its reader may be anyone holding the link — and the reason is in the
@@ -1481,8 +1493,8 @@ yourself.
 - An agent should give a person a way into the environment it just prepared,
   as a specific user, without sharing a password.
 
-!!! warning "The link is a bearer credential until it is used"
-    Anyone who opens it within five minutes is signed in as that user, so pass
+!!! warning "The link is a bearer credential while valid"
+    Anyone who redeems a valid link is signed in as that user, so pass
     it only to the person it is for. Oduflow keeps it out of its own log: the
     tool-call log line and the HTTP access log both show the URL with the
     token masked. Like `connect_as_user`, the tool grants no new privilege:

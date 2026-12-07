@@ -4920,6 +4920,16 @@ class TestConnectAsUserScript:
         assert "Users.search([('id', '=', int(_sel))], limit=1)" in script
         assert "Users.browse(int(_sel)).exists()" not in script
 
+    def test_expected_uid_is_checked_before_a_session_exists(self):
+        script = odoo_ops._build_connect_as_user_script("jane@acme.com", 7)
+
+        assert "_uid = 7\n" in script
+        # Every user with that login is considered, so duplicate logins (one per
+        # website) cannot pick another user than the one resolved earlier.
+        assert "Users.search([('login', '=', _sel)])\n" in script
+        assert script.index("u = u & Users.browse(_uid)") < script.index("store.new()")
+        assert "_uid = None\n" in odoo_ops._build_connect_as_user_script("admin")
+
     def test_session_context_uses_target_user_env(self):
         script = odoo_ops._build_connect_as_user_script("jane@acme.com")
 

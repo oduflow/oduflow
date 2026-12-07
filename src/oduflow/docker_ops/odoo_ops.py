@@ -1222,25 +1222,32 @@ def _extract_sentinel(output: str, key: str) -> str | None:
     return match.group(1) if match else None
 
 
-def _build_connect_as_user_script(user: str) -> str:
+def _build_connect_as_user_script(user: str, expected_uid: int | None = None) -> str:
     """Build the in-container script used by :func:`connect_as_user`.
 
     An empty *user* resolves the database's admin through ``base.user_admin``
     rather than a hardcoded id: the xml-id survives an archived or renamed admin,
     where ``id = 2`` would produce a misleading "user not found".
+
+    With *expected_uid* the selector must still lead to that user, otherwise the
+    script reports "not found" without creating a session.
     """
     return f"""
 import traceback
 try:
     _sel = {user!r}
+    _uid = {expected_uid!r}
     Users = env['res.users'].sudo()
     if not _sel:
         _admin = env.ref('base.user_admin', raise_if_not_found=False)
         u = _admin.sudo() if _admin else Users.browse()
     else:
-        u = Users.search([('login', '=', _sel)], limit=1)
+        u = Users.search([('login', '=', _sel)])
         if not u and _sel.isdigit():
             u = Users.search([('id', '=', int(_sel))], limit=1)
+    if _uid is not None:
+        u = u & Users.browse(_uid)
+    u = u[:1]
     if not u:
         print('__ODUFLOW_ERR__NOTFOUND:' + (_sel or 'admin (base.user_admin)') + '__END__')
     else:
@@ -1277,7 +1284,12 @@ except Exception:
 
 
 def connect_as_user(
-    settings: Settings, team: TeamSettings, env_name: str, user: str
+    settings: Settings,
+    team: TeamSettings,
+    env_name: str,
+    user: str,
+    *,
+    expected_uid: int | None = None,
 ) -> dict[str, Any]:
     """Mint an Odoo login session for *user* server-side (issue #78).
 
@@ -1288,8 +1300,10 @@ def connect_as_user(
     honours it on the next request carrying that ``session_id`` cookie — no
     password is created, transmitted, or stored (Odoo.sh-style "Connect as user").
 
-    *user* is a login string or a numeric user id. The session id is returned
-    framed-and-parsed via :func:`_extract_sentinel` because ``odoo shell`` output
+    *user* is a login string or a numeric user id. A caller that resolved it
+    earlier passes *expected_uid*: if *user* no longer leads to that id, no
+    session is created and :class:`NotFoundError` is raised. The session id is
+    returned framed-and-parsed via :func:`_extract_sentinel` because ``odoo shell`` output
     is noisy. The mint runs inside try/except and prints a sentinel-framed
     traceback on failure so drift in the internal session API — rewritten in the
     Odoo 17.0 and 20.0 HTTP stacks, across the supported 15–20 versions —
@@ -1322,7 +1336,7 @@ def connect_as_user(
     # `env` and `odoo` are standard odoo-shell globals across 15–20. Session state
     # is written to the filesystem store (no DB commit needed); values are printed
     # sentinel-framed so they survive the merged banner/log stream.
-    mint_script = _build_connect_as_user_script(user)
+    mint_script = _build_connect_as_user_script(user, expected_uid)
 
     script_basename = f"_oduflow_connect_script_{secrets.token_hex(16)}.py"
     script_path = f"/tmp/{script_basename}"

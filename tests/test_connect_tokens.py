@@ -37,7 +37,7 @@ def test_expired_token_rejected():
 # -- Deferred grants: the connect_link MCP tool --
 
 _GRANT = connect_tokens.LinkGrant(
-    team_id="1", env_name="18.0", user="", login="boss@acme.com"
+    team_id="1", env_name="18.0", user="", login="boss@acme.com", uid=2
 )
 
 
@@ -81,3 +81,27 @@ def test_session_token_is_not_a_link_token():
     token = connect_tokens.issue("h", "sid")
     assert connect_tokens.peek_link(token, "h") is None
     assert connect_tokens.consume(token, "h") == "sid"
+
+
+def test_unlimited_uses_preserve_original_deadline():
+    token = connect_tokens.issue_link("h", _GRANT, expires_in=10, max_uses=0, now=100)
+    for _ in range(5):
+        assert connect_tokens.peek_link(token, "h", now=109) == _GRANT
+        connect_tokens.record_link_use(token)
+    assert connect_tokens.peek_link(token, "h", now=110) is None
+
+
+def test_no_expiration_preserves_use_limit():
+    token = connect_tokens.issue_link("h", _GRANT, expires_in=0, max_uses=2, now=100)
+    for _ in range(2):
+        assert connect_tokens.peek_link(token, "h", now=1e12) == _GRANT
+        connect_tokens.record_link_use(token)
+    assert connect_tokens.peek_link(token, "h", now=1e12) is None
+
+
+def test_environment_removal_retires_unrestricted_grant():
+    token = connect_tokens.issue_link("h", _GRANT, expires_in=0, max_uses=0)
+    connect_tokens.discard_env_links("other", _GRANT.env_name)
+    assert connect_tokens.peek_link(token, "h") == _GRANT
+    connect_tokens.discard_env_links(_GRANT.team_id, _GRANT.env_name)
+    assert connect_tokens.peek_link(token, "h") is None
