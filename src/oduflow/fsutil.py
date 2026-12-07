@@ -21,9 +21,24 @@ import stat
 from collections.abc import Callable
 from typing import Any
 
+from oduflow.errors import FlowError
 
-class TenantPathError(Exception):
-    """A path under a tenant-writable tree does not resolve inside it."""
+# A tenant-written config file is a few lines; nothing Oduflow reads out of a
+# checkout is large. The cap is what keeps the read bounded: a sparse regular
+# file costs the tenant no disk and no quota (``truncate -s 100G
+# .oduflow/apt_packages.txt``) but would otherwise be pulled into the host
+# process whole, taking the server — every team's server — down with it.
+MAX_TENANT_FILE_BYTES = 4 * 1024 * 1024
+
+
+class TenantPathError(FlowError):
+    """A path under a tenant-writable tree does not resolve inside it.
+
+    A :class:`~oduflow.errors.FlowError` because the message is written to be
+    shown: it names the path the tenant asked for and nothing about what it
+    resolved to, so the tool and dashboard layers may surface it instead of
+    masking it as an internal error.
+    """
 
 
 def read_tenant_file(path: str, root: str) -> str:
@@ -58,27 +73,43 @@ def read_tenant_file(path: str, root: str) -> str:
     create. On a regular file the flag does nothing.
 
     Raises :class:`TenantPathError` with a message safe to show the tenant —
-    it names the path it was asked for, never the target it resolved to.
+    it names the path it was asked for, relative to the checkout, and never
+    the target it resolved to nor where the checkout lives on the host.
     """
     resolved_root = os.path.realpath(root)
+    shown = _relative_to(path, root)
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
     except OSError as exc:
-        raise TenantPathError(f"Cannot read '{path}': {exc.strerror}.") from exc
+        raise TenantPathError(f"Cannot read '{shown}': {exc.strerror}.") from exc
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
-            raise TenantPathError(f"'{path}' is not a regular file.")
+            raise TenantPathError(f"'{shown}' is not a regular file.")
         actual = _path_of_fd(fd, fallback=path)
         if not _within(actual, resolved_root):
             raise TenantPathError(
-                f"'{path}' resolves outside the repository; a link out of the "
+                f"'{shown}' resolves outside the repository; a link out of the "
                 "checkout is not followed."
+            )
+        if info.st_size > MAX_TENANT_FILE_BYTES:
+            raise TenantPathError(
+                f"'{shown}' is larger than "
+                f"{MAX_TENANT_FILE_BYTES // (1024 * 1024)} MiB."
             )
         with os.fdopen(os.dup(fd), encoding="utf-8", errors="replace") as handle:
             return handle.read()
     finally:
         os.close(fd)
+
+
+def _relative_to(path: str, root: str) -> str:
+    """*path* as the tenant knows it: relative to its checkout when it is in it."""
+    try:
+        relative = os.path.relpath(path, root)
+    except ValueError:
+        return path
+    return path if relative.startswith(os.pardir) else relative
 
 
 def _path_of_fd(fd: int, *, fallback: str) -> str:

@@ -9,6 +9,7 @@ from collections.abc import Iterable
 from typing import Any
 
 from oduflow import settings
+from oduflow.git_ops import base_git_env
 
 logger = logging.getLogger("oduflow")
 
@@ -94,6 +95,7 @@ def _check_field_changes(
             check=True,
             capture_output=True,
             text=True,
+            env=base_git_env(),
         ).stdout
     except Exception:
         old_source = ""
@@ -136,6 +138,7 @@ def _check_xml_view_attr_changes(
             check=True,
             capture_output=True,
             text=True,
+            env=base_git_env(),
         ).stdout
     except Exception:
         old_source = ""
@@ -426,6 +429,7 @@ def _check_manifest_changes(
             check=True,
             capture_output=True,
             text=True,
+            env=base_git_env(),
         ).stdout
         old_manifest = ast.literal_eval(old_content)
     except Exception:

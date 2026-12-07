@@ -747,11 +747,15 @@ it, and that turned out to be the weaker half of the boundary:
   team's tokens and the S3 keys. One reader now serves all three
   (`fsutil.read_tenant_file`): a regular file whose open descriptor still
   resolves inside the checkout, verified *after* the open so swapping the
-  path cannot win the race, and `O_NONBLOCK` so a named pipe refuses instead
-  of hanging the create. Links *within* the tree stay legal, because they are
+  path cannot win the race, `O_NONBLOCK` so a named pipe refuses instead of
+  hanging the create, and a few-megabyte cap because a sparse regular file
+  (`truncate -s 100G .oduflow/apt_packages.txt`) costs the tenant neither
+  disk nor quota and would otherwise be read into the host process whole. Links *within* the tree stay legal, because they are
   used — a sanitize folder points at shared steps with
   `10_step.sql -> ../_steps/wipe.sql`; only leaving the tree is refused, with
-  a message that names the path asked for and never the target. Package
+  a message that names the path asked for — relative to the checkout, so the
+  refusal says nothing about where that checkout lives on the host — and
+  never the target. Package
   names are additionally held to a pattern, so a line can no longer be an
   `apt-get` option.
   *Git metadata.* The checkout's `.git` rode along in the read-write mount,

@@ -449,6 +449,40 @@ class TestReadTenantFile:
         with pytest.raises(TenantPathError, match="not a regular file"):
             read_tenant_file(str(path), str(repo))
 
+    def test_an_oversized_file_is_refused_without_being_read(self, tmp_path):
+        """A sparse file costs the tenant no disk and no quota.
+
+        ``truncate -s 100G .oduflow/apt_packages.txt`` inside the container
+        would otherwise be pulled into the host process whole on the next
+        create or pull_and_apply, taking every team's server down with it.
+        """
+        from oduflow import fsutil
+        from oduflow.fsutil import TenantPathError, read_tenant_file
+
+        repo, _ = _checkout(tmp_path)
+        path = repo / ".oduflow" / "apt_packages.txt"
+        with open(path, "wb") as handle:
+            handle.truncate(fsutil.MAX_TENANT_FILE_BYTES + 1)
+
+        with pytest.raises(TenantPathError, match="larger than"):
+            read_tenant_file(str(path), str(repo))
+
+    def test_the_refusal_names_the_path_inside_the_checkout_only(self, tmp_path):
+        """The message is shown (TenantPathError is a FlowError), so it must
+        not carry the host's workspace layout."""
+        from oduflow.errors import FlowError
+        from oduflow.fsutil import TenantPathError, read_tenant_file
+
+        assert issubclass(TenantPathError, FlowError)
+        repo, outside = _checkout(tmp_path)
+        os.symlink(outside / "oduflow.toml", repo / ".oduflow" / "apt_packages.txt")
+
+        with pytest.raises(TenantPathError) as exc:
+            read_tenant_file(str(repo / ".oduflow" / "apt_packages.txt"), str(repo))
+
+        assert "'.oduflow/apt_packages.txt'" in str(exc.value)
+        assert str(repo) not in str(exc.value)
+
 
 class TestAptPackagesFile:
     @staticmethod
@@ -480,7 +514,15 @@ class TestAptPackagesFile:
         container.exec_run.assert_not_called()
 
     @pytest.mark.parametrize(
-        "line", ["poppler-utils", "libpq-dev", "python3-dev=3.11.2-6", "nodejs/stable"]
+        "line",
+        [
+            "poppler-utils",
+            "libpq-dev",
+            "python3-dev=3.11.2-6",
+            "nodejs/stable",
+            # Architecture-qualified names are ordinary apt syntax.
+            "libc6:i386",
+        ],
     )
     def test_real_package_specs_still_install(self, tmp_path, line):
         repo, _ = _checkout(tmp_path)
@@ -653,6 +695,35 @@ class TestRepoGitMetadataIsNotTenantWritable:
         ).read_text()
         assert source.count('{"bind": "/mnt/extra-addons", "mode": "rw"}') == 1
         assert "add_repo_git_mount(odoo_volumes, repo_path" in source
+
+    def test_an_update_backfills_the_mount_onto_carried_over_binds(self):
+        """update_environment rebuilds from the old container's bind list, so
+        an environment created before the shadow existed would never get it."""
+        volumes = {
+            "/srv/oduflow/workspaces/feature-x/repo": {
+                "bind": "/mnt/extra-addons",
+                "mode": "rw",
+            },
+            "/srv/oduflow/addons/other": {
+                "bind": "/mnt/extra-addons-other",
+                "mode": "ro",
+            },
+        }
+
+        with patch.object(env_ops.os.path, "isdir", return_value=True):
+            env_ops.backfill_repo_git_mount(volumes)
+
+        assert volumes["/srv/oduflow/workspaces/feature-x/repo/.git"] == {
+            "bind": "/mnt/extra-addons/.git",
+            "mode": "ro",
+        }
+        # The read-only extra checkouts are not touched.
+        assert "/srv/oduflow/addons/other/.git" not in volumes
+
+    def test_update_environment_calls_the_backfill(self):
+        source = (pathlib.Path(env_ops.__file__)).read_text()
+        update = source[source.index("def update_environment(") :]
+        assert "backfill_repo_git_mount(volumes)" in update
 
 
 class TestHostGitRefusesTheRepositorysConfig:

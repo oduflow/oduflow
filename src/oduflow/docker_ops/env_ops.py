@@ -76,7 +76,7 @@ from oduflow.errors import (
     ProtectedError,
 )
 from oduflow.fsutil import TenantPathError, copy_tenant_tree, read_tenant_file
-from oduflow.git_ops import RepoAuthError, git_env_for_team
+from oduflow.git_ops import RepoAuthError, base_git_env, git_env_for_team
 from oduflow.hostname_registry import (
     CAPACITY_RESERVATION,
     allocate_hostname,
@@ -1553,13 +1553,15 @@ def _reconcile_team_overlays(
         results.append(record)
 
 
-# A Debian package name, optionally pinned to a version or a release. Every
+# A Debian package name, optionally architecture-qualified (``libc6:i386``)
+# and pinned to a version or a release. Every
 # line of .oduflow/apt_packages.txt lands on the apt-get command line, so a
 # line that is not a package name — "-o APT::Get::AllowUnauthenticated=true",
 # or a whitespace-separated dump of some other file — must not be passed as
 # one.
 _APT_PACKAGE_RE = re.compile(
-    r"^[a-z0-9][a-z0-9+.-]*(=[A-Za-z0-9.+:~-]+|/[a-z0-9.-]+)?$"
+    r"^[a-z0-9][a-z0-9+.-]*(:[a-z0-9][a-z0-9-]*)?"
+    r"(=[A-Za-z0-9.+:~-]+|/[a-z0-9.-]+)?$"
 )
 
 
@@ -1599,6 +1601,25 @@ def add_repo_git_mount(
     git_dir = os.path.join(repo_path, ".git")
     if os.path.isdir(git_dir):
         volumes[git_dir] = {"bind": f"{container_base}/.git", "mode": "ro"}
+
+
+def backfill_repo_git_mount(volumes: dict[str, dict[str, str]]) -> None:
+    """Add :func:`add_repo_git_mount` to binds carried over from a container.
+
+    ``update_environment`` rebuilds the container from the *old* one's bind
+    list rather than from scratch, so an environment created before the
+    read-only ``.git`` shadow existed would carry a writable ``.git`` into
+    every new container it ever gets — while the host keeps running git in
+    that checkout on each pull. Update is the operation an existing
+    environment actually receives, so the mount is backfilled here; create and
+    recreate build the set themselves.
+    """
+    for source in [
+        source
+        for source, spec in volumes.items()
+        if spec.get("bind") == "/mnt/extra-addons"
+    ]:
+        add_repo_git_mount(volumes, source, "/mnt/extra-addons")
 
 
 def _install_apt_packages(container: Any, repo_path: str) -> str:
@@ -7014,6 +7035,7 @@ def _repair_extra_worktrees(workspace_path: str) -> None:
                 check=True,
                 capture_output=True,
                 timeout=60,
+                env=base_git_env(),
             )
         except (OSError, subprocess.SubprocessError) as exc:
             logger.warning("Could not repair extra worktree %s: %s", worktree_path, exc)
@@ -7289,6 +7311,8 @@ def update_environment(
             volumes[parts[0]] = {"bind": parts[1], "mode": parts[2]}
         elif len(parts) == 2:
             volumes[parts[0]] = {"bind": parts[1], "mode": "rw"}
+
+    backfill_repo_git_mount(volumes)
 
     if extra_checkout_overrides is not None:
         _replace_extra_checkout_mounts(

@@ -209,8 +209,10 @@ def _export_commit(
     max_bytes = registry_cfg.max_context_mb * 1024 * 1024
     proc = subprocess.Popen(
         # git archive applies the repository's filter drivers, so a planted
-        # "[filter] smudge = <cmd>" would run here; the hardened env refuses
-        # the repository's config outright.
+        # "[filter] smudge = <cmd>" would run here. The hardened env is the
+        # deny-list layer and does not cover filter.*; what closes this is the
+        # read-only .git mount (env_ops.add_repo_git_mount), which is why the
+        # mount — not the env — is the load-bearing half of the boundary.
         ["git", "-C", repo_path, "archive", "--format=tar", sha],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
