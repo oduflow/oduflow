@@ -2608,7 +2608,8 @@ def share_environment(env_name: str, ctx: Context | None = None) -> dict[str, st
     """Get or create the scoped dashboard share URL for an existing team environment.
 
     Anyone with the URL can work in this environment. Repeated calls return the
-    same link until an operator regenerates or revokes it in the dashboard.
+    same link until an operator regenerates or revokes it in the dashboard. After
+    a revoke, the next call creates a new link.
     """
     settings = _get_settings()
     team = _resolve_team(ctx)
@@ -2618,7 +2619,7 @@ def share_environment(env_name: str, ctx: Context | None = None) -> dict[str, st
         raise PrerequisiteNotMetError(
             "Sharing requires the dashboard. Call this tool on the team HTTP MCP endpoint."
         ) from exc
-    base = env_share.dashboard_base_url(settings, team, str(request.base_url))
+    base = env_share.dashboard_base_url(settings, team, request)
     env_ops.require_environment(settings, team, env_name)
     secret = env_share.create_or_get(team, env_name)
     return {"url": env_share.share_url(base, env_name, _secret(secret))}

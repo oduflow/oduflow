@@ -437,6 +437,17 @@ def test_mcp_access_port_mode_uses_request_origin(monkeypatch):
     assert resp.json()["result"]["url"] == "https://oduflow.example.com/mcp/main"
 
 
+def test_mcp_access_port_mode_behind_tls_proxy(monkeypatch):
+    settings = _ui_settings()
+    monkeypatch.setattr(env_ops, "get_env_token", lambda s, t, e: "the-secret")
+
+    resp = _ui_client(settings, "http://oduflow.example.com").get(
+        "/api/environments/main/mcp-access", headers={"X-Forwarded-Proto": "https"}
+    )
+
+    assert resp.json()["result"]["url"] == "https://oduflow.example.com/mcp/main"
+
+
 def test_mcp_access_endpoint_unknown_env(monkeypatch):
     settings = _ui_settings()
 

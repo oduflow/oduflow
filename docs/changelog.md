@@ -8,6 +8,10 @@
 - New Odoo databases and imported templates support pgvector with the default PostgreSQL 16 image. New environments cloned from an older template inherit its extensions. S3 import and Odoo.sh finalization report a missing pgvector package. After a failed Odoo.sh restore, retry finalization with the existing upload.
 - **Existing databases.** Connect to the target database as its PostgreSQL administrator and run `CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public;`. To enable it in future clones of an existing template, run the command in that template database. If the running image lacks pgvector, use a pgvector image matching the cluster’s PostgreSQL major and distribution, then recreate the database container with its original data volume and tablespace mounts. Restarting Oduflow alone keeps the existing container.
 
+### Bug Fixes
+
+- **Keep share links on HTTPS behind a TLS proxy** — in port mode, share links and the `/mcp/<env>` address now follow the proxy's `X-Forwarded-Proto: https`. Previously they could come out as `http://` and expose the link's key in the first request.
+
 ## v1.95.0
 
 ### Features

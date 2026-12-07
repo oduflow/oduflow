@@ -93,6 +93,22 @@ def test_share_link_points_at_the_scoped_page(app, settings):
     assert env_share.verify(settings.teams["1"], _ENV, key)
 
 
+@pytest.mark.parametrize(
+    ("proto", "origin"),
+    [
+        ("", "http://testserver"),
+        ("http", "http://testserver"),
+        ("https", "https://testserver"),
+        ("https, http", "https://testserver"),
+    ],
+)
+def test_share_link_keeps_the_scheme_the_client_used(app, proto, origin):
+    client = _operator(app)
+    headers = {"X-Forwarded-Proto": proto}
+    resp = client.post(f"/api/environments/{_ENV}/share", headers=headers)
+    assert resp.json()["result"]["url"].startswith(f"{origin}/env/{_ENV}?key=")
+
+
 def test_share_status_round_trip(app):
     client = _operator(app)
     assert client.get(f"/api/environments/{_ENV}/share").json()["result"] == {

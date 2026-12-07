@@ -7364,7 +7364,8 @@ endpoint (`/mcp`) to share an existing development environment. The returned
 `url` opens the same scoped dashboard as the environment card’s **More → Share
 UI** action. Anyone with the link can work in that environment. Repeated calls
 return the current link. Operators can regenerate or revoke it from the
-dashboard. In port mode the link uses the origin your MCP client connected to,
+dashboard. Revoking does not block sharing: the next call creates a new link,
+and the old one stays invalid. In port mode the link uses the origin your MCP client connected to,
 so connect through an address the recipient can open.
 
 ### `get_environment_info`

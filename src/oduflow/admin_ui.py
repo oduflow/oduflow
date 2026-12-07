@@ -38,6 +38,7 @@ from oduflow import branding, config_store, feedback, ui_totp
 from oduflow import config_schema as schema
 from oduflow.errors import BusyError, ConfigError, ConflictError, FlowError
 from oduflow.locking import LockManager
+from oduflow.request_origin import is_secure_request
 from oduflow.settings import (
     Settings,
     TeamSettings,
@@ -200,7 +201,7 @@ def build_admin_routes(
     runtime: config_store.ConfigRuntime | None,
     locks: LockManager | None = None,
 ) -> list[BaseRoute]:
-    from oduflow.web_ui import _is_cross_origin, _is_secure_request, _LoginRateLimiter
+    from oduflow.web_ui import _is_cross_origin, _LoginRateLimiter
 
     limiter = _LoginRateLimiter()
 
@@ -296,7 +297,7 @@ def build_admin_routes(
                     max_age=_ADMIN_MAX_AGE,
                     httponly=True,
                     samesite="strict",
-                    secure=_is_secure_request(request),
+                    secure=is_secure_request(request),
                     path="/",
                 )
                 return response

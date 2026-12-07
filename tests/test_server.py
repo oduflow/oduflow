@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 import pytest
 from fastmcp.exceptions import ToolError
+from starlette.requests import Request
 
 import docker
 from oduflow import po_tools
@@ -813,25 +814,38 @@ class TestShareEnvironment:
         monkeypatch.setattr(server._locks, "lock_dir", str(tmp_path / ".locks"))
 
     @pytest.mark.parametrize(
-        ("routing_mode", "origin"),
-        [("traefik", "https://team.example"), ("port", "http://dashboard:8000")],
+        ("routing_mode", "proto", "origin"),
+        [
+            ("traefik", "", "https://team.example"),
+            ("port", "", "http://dashboard:8000"),
+            # A TLS-terminating proxy that Uvicorn does not trust.
+            ("port", "https", "https://dashboard:8000"),
+        ],
     )
-    def test_existing_team_link(
-        self, tmp_path, monkeypatch, caplog, routing_mode, origin
-    ):
+    def test_existing_team_link(self, tmp_path, caplog, routing_mode, proto, origin):
         from oduflow import env_share, server
 
         settings = replace(TEST_SETTINGS, routing_mode=routing_mode)
         team = replace(TEST_TEAM, data_dir=str(tmp_path), hostname="team.example")
-        monkeypatch.setattr(server, "_settings", settings)
         name = "feature/demo"
+        request = Request(
+            {
+                "type": "http",
+                "scheme": "http",
+                "path": "/mcp",
+                "headers": [
+                    (b"host", b"dashboard:8000"),
+                    (b"x-forwarded-proto", proto.encode()),
+                ],
+            }
+        )
         with (
+            patch.object(server, "_settings", settings),
             patch.object(server, "_resolve_team", return_value=team),
-            patch.object(server, "get_http_request") as request,
+            patch.object(server, "get_http_request", return_value=request),
             patch.object(server.env_ops, "require_environment") as require,
             caplog.at_level(logging.INFO, logger="oduflow"),
         ):
-            request.return_value.base_url = "http://dashboard:8000/"
             result = _call_tool("share_environment", env_name=name)
             assert result == _call_tool("share_environment", env_name=name)
         require.assert_called_with(settings, team, name)
