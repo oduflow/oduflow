@@ -2161,7 +2161,12 @@ def _clone_repo(
     cmd = ["git", "clone", "--branch", branch]
     if depth > 0:
         cmd += ["--depth", str(depth)]
-    cmd += [clone_url, repo_path]
+    # "--" so neither positional can be read as an option. The URL is
+    # validated at the entry points; this is the argv-level backstop, and it
+    # matters most for the destination: it is the only positional git sees if
+    # the URL ever parses as an option, and a path holding a ":" passes
+    # clone's existence pre-check as if it were a URL.
+    cmd += ["--", clone_url, repo_path]
     try:
         subprocess.run(
             cmd,
@@ -2794,6 +2799,19 @@ def create_environment(
     derived again.
     """
     resolved_env_name = env_name or branch
+    # The ops layer owns this check, so every caller gets it: the MCP tool and
+    # Stack's build_plan validate the URL themselves, but the dashboard create
+    # route handed the request body's value straight down, and recreate hands
+    # down whatever an older create recorded. Without it the host clones
+    # whatever the server process can read — another team's checkout under the
+    # predictable workspaces path, a file:// URL, the metadata endpoint — and mounts
+    # the result into this team's environment. It also refuses a value that is
+    # a git option rather than a URL (see the "--" in _clone_repo).
+    # Live-mount never clones, so it has no URL to validate.
+    if repo_url and not local_path:
+        from oduflow.git_ops import validate_repo_url
+
+        validate_repo_url(repo_url)
     # Before the slot reservation and the hostname allocation below: a name in
     # the production namespace is refused outright, so it never takes a slot
     # it would only have to release again.
@@ -4692,6 +4710,15 @@ def recreate_environment(
     # create_environment would only re-check after delete_environment has
     # already destroyed the working environment.
     secret_store.resolve_env_secrets(team, env_vars)
+    # Same for the recorded repository URL: create_environment refuses one that
+    # is not a supported remote, and an environment created before that gate
+    # existed (the dashboard route used to hand the body's value straight down)
+    # can hold exactly such a value. Checked here, the recreate is refused with
+    # the environment still standing instead of after delete_environment.
+    if repo_url and not local_path:
+        from oduflow.git_ops import validate_repo_url
+
+        validate_repo_url(repo_url)
     # Same for a stopped database server or a template without its database.
     _ensure_system_ready(client, settings, team, template_name, odoo_image)
 
