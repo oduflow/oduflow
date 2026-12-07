@@ -16,7 +16,10 @@ from oduflow.hostname_registry import (
 )
 from oduflow.settings import Settings, TeamSettings
 
-REPO_URL = "https://example.com/acme/odoo.git"
+# create_environment validates the URL (and resolve-checks its host), so these
+# tests need a real one. A literal private address keeps the check DNS-free —
+# an internal git server is allowed, a name would need resolution to pass.
+REPO_URL = "https://10.1.2.3/acme/odoo.git"
 
 
 def _path(tmp_path):

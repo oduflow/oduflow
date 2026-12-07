@@ -57,7 +57,8 @@ ACCEPTED_URLS = [
     "https://example.com:8443/acme/odoo.git",
     "git@github.com:acme/odoo.git",
     "ssh://git@github.com/acme/odoo.git",
-    # A private git server stays allowed (allow_private=True).
+    # A private git server stays allowed (allow_private=True); see
+    # tests/test_url_safety.py for the guard itself.
     "http://10.1.2.3/acme/odoo.git",
 ]
 
@@ -104,6 +105,11 @@ class TestTheOpsLayerValidates:
     def test_accepts_the_real_forms(self, tmp_path, url):
         team = _team(tmp_path)
         with (
+            # The host guard resolves the name, so an accepted form would make
+            # this unit test depend on working DNS. Patched out here as
+            # tests/test_ssh_keys.py does; the guard itself is exercised by
+            # REFUSED_URLS (literal addresses only) and tests/test_url_safety.py.
+            patch("oduflow.url_safety.assert_allowed_host"),
             patch.object(
                 env_ops, "_create_environment_impl", return_value={"url": "http://x"}
             ) as provision,
@@ -140,6 +146,71 @@ def _not_found():
     import docker
 
     return docker.errors.NotFound("missing")
+
+
+class TestRecreateChecksBeforeItDestroys:
+    """recreate_environment replays the *recorded* URL, and the records written
+    before this gate existed can hold a value it now refuses. The check has to
+    run before delete_environment: after it, the working environment is already
+    gone and the recreate has nothing left to rebuild from."""
+
+    @staticmethod
+    def _stub_prechecks(monkeypatch, labels):
+        import oduflow.docker_ops.client as docker_client
+        from oduflow.docker_ops import system_ops
+
+        container = type("C", (), {"labels": labels})()
+        client = type(
+            "Client",
+            (),
+            {"containers": type("Cs", (), {"get": lambda self, name: container})()},
+        )()
+        monkeypatch.setattr(docker_client, "get_client", lambda: client)
+        monkeypatch.setattr(
+            env_ops, "_reconcile_environment_hostname_for_update", lambda *a, **k: None
+        )
+        monkeypatch.setattr(system_ops, "estimate_new_db_bytes", lambda *a, **k: 0)
+        monkeypatch.setattr(system_ops, "check_disk_space", lambda *a, **k: None)
+        monkeypatch.setattr(
+            env_ops.secret_store, "resolve_env_secrets", lambda *a, **k: {}
+        )
+        monkeypatch.setattr(env_ops, "_ensure_system_ready", lambda *a, **k: None)
+
+    def test_a_refused_recorded_url_leaves_the_environment_standing(
+        self, tmp_path, monkeypatch
+    ):
+        team = _team(tmp_path)
+        self._stub_prechecks(
+            monkeypatch,
+            {"oduflow.repo": "file:///srv/oduflow/team_2/workspaces/x/repo"},
+        )
+        with (
+            patch.object(env_ops, "delete_environment") as delete,
+            patch.object(env_ops, "create_environment") as create,
+            pytest.raises(FlowError, match=re.escape(_SCHEME)),
+        ):
+            env_ops.recreate_environment(_settings(team), team, "feature-a")
+        delete.assert_not_called()
+        create.assert_not_called()
+
+    def test_a_live_mounted_environment_still_recreates(self, tmp_path, monkeypatch):
+        """Its recorded repo value is the host path, which never gets cloned."""
+        team = _team(tmp_path)
+        self._stub_prechecks(
+            monkeypatch,
+            {
+                "oduflow.repo": str(tmp_path / "checkout"),
+                "oduflow.local_path": str(tmp_path / "checkout"),
+            },
+        )
+        with (
+            patch.object(env_ops, "delete_environment"),
+            patch.object(
+                env_ops, "create_environment", return_value={"env_name": "feature-a"}
+            ) as create,
+        ):
+            env_ops.recreate_environment(_settings(team), team, "feature-a")
+        create.assert_called_once()
 
 
 class TestCloneArgv:
