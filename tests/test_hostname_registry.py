@@ -16,6 +16,8 @@ from oduflow.hostname_registry import (
 )
 from oduflow.settings import Settings, TeamSettings
 
+REPO_URL = "https://example.com/acme/odoo.git"
+
 
 def _path(tmp_path):
     return str(tmp_path / "hostnames.json")
@@ -150,7 +152,7 @@ def test_create_wrapper_assigns_short_hostname(tmp_path):
         ) as provision,
     ):
         result = env_ops.create_environment(
-            settings, team, "feature-a", "repo", "odoo:19.0"
+            settings, team, "feature-a", REPO_URL, "odoo:19.0"
         )
 
     assert result["url"] == "https://dev1.example.com"
@@ -178,7 +180,7 @@ def test_create_wrapper_accepts_explicit_parent_domain_prefix(tmp_path):
             settings,
             team,
             "feature-a",
-            "repo",
+            REPO_URL,
             "odoo:19.0",
             hostname="qa",
         )
@@ -205,7 +207,7 @@ def test_create_wrapper_accepts_explicit_hostname_on_bare_team_domain(tmp_path):
         ) as provision,
     ):
         env_ops.create_environment(
-            settings, team, "feature-a", "repo", "odoo:19.0", hostname="qa"
+            settings, team, "feature-a", REPO_URL, "odoo:19.0", hostname="qa"
         )
 
     assert provision.call_args.kwargs["hostname"] == "qa"
@@ -229,7 +231,7 @@ def test_internal_recreate_preserves_slot_hostname_source(tmp_path):
             settings,
             team,
             "feature-a",
-            "repo",
+            REPO_URL,
             "odoo:19.0",
             hostname="dev1",
             hostname_source="slot",
@@ -259,7 +261,7 @@ def test_automatic_allocation_skips_hostname_used_by_service(tmp_path):
             return_value={"url": "https://dev2.example.com"},
         ) as provision,
     ):
-        env_ops.create_environment(settings, team, "feature-a", "repo", "odoo:19.0")
+        env_ops.create_environment(settings, team, "feature-a", REPO_URL, "odoo:19.0")
 
     assert provision.call_args.kwargs["hostname"] == "dev2"
 
@@ -278,7 +280,7 @@ def test_failed_create_releases_hostname_before_container_exists(tmp_path):
         ),
         pytest.raises(RuntimeError, match="boom"),
     ):
-        env_ops.create_environment(settings, team, "feature-a", "repo", "odoo:19.0")
+        env_ops.create_environment(settings, team, "feature-a", REPO_URL, "odoo:19.0")
 
     assert get_hostname(team.hostname_registry_path, "feature-a") is None
 
@@ -296,7 +298,7 @@ def test_branch_mode_keeps_legacy_hostname_while_enforcing_capacity(tmp_path):
             return_value={"url": "https://feature-a.dev.example.com"},
         ) as provision,
     ):
-        env_ops.create_environment(settings, team, "feature-a", "repo", "odoo:19.0")
+        env_ops.create_environment(settings, team, "feature-a", REPO_URL, "odoo:19.0")
 
     assert provision.call_args.kwargs["hostname"] == ""
     assert get_hostname(team.hostname_registry_path, "feature-a") == (
@@ -307,7 +309,7 @@ def test_branch_mode_keeps_legacy_hostname_while_enforcing_capacity(tmp_path):
         patch("oduflow.docker_ops.env_ops.get_client", return_value=client),
         pytest.raises(FlowError, match="No free environment slots"),
     ):
-        env_ops.create_environment(settings, team, "feature-b", "repo", "odoo:19.0")
+        env_ops.create_environment(settings, team, "feature-b", REPO_URL, "odoo:19.0")
 
 
 def test_port_mode_enforces_environment_capacity(tmp_path):
@@ -333,7 +335,7 @@ def test_port_mode_enforces_environment_capacity(tmp_path):
         patch("oduflow.docker_ops.env_ops.get_client", return_value=client),
         pytest.raises(FlowError, match="No free environment slots"),
     ):
-        env_ops.create_environment(settings, team, "feature-b", "repo", "odoo:19.0")
+        env_ops.create_environment(settings, team, "feature-b", REPO_URL, "odoo:19.0")
 
 
 def test_update_keeps_unlabeled_legacy_hostname_in_branch_mode(tmp_path):

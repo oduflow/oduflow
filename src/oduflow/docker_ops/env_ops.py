@@ -2161,7 +2161,12 @@ def _clone_repo(
     cmd = ["git", "clone", "--branch", branch]
     if depth > 0:
         cmd += ["--depth", str(depth)]
-    cmd += [clone_url, repo_path]
+    # "--" so neither positional can be read as an option. The URL is
+    # validated at the entry points; this is the argv-level backstop, and it
+    # matters most for the destination: it is the only positional git sees if
+    # the URL ever parses as an option, and a path holding a ":" passes
+    # clone's existence pre-check as if it were a URL.
+    cmd += ["--", clone_url, repo_path]
     try:
         subprocess.run(
             cmd,
@@ -2794,6 +2799,18 @@ def create_environment(
     derived again.
     """
     resolved_env_name = env_name or branch
+    # The ops layer owns this check, so every caller gets it: the MCP tool
+    # validates the URL itself, but the dashboard create route and Stack hand
+    # theirs straight down. Without it the host clones whatever the server
+    # process can read — another team's checkout under the predictable
+    # workspaces path, a file:// URL, the cloud metadata endpoint — and mounts
+    # the result into this team's environment. It also refuses a value that is
+    # a git option rather than a URL (see the "--" in _clone_repo).
+    # Live-mount never clones, so it has no URL to validate.
+    if repo_url and not local_path:
+        from oduflow.git_ops import validate_repo_url
+
+        validate_repo_url(repo_url)
     # Before the slot reservation and the hostname allocation below: a name in
     # the production namespace is refused outright, so it never takes a slot
     # it would only have to release again.
