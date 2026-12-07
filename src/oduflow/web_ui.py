@@ -1067,7 +1067,9 @@ def _parse_extra_addons(raw: str) -> dict[str, str]:
             raise ValueError(
                 f"Extra addon '{item}' must include a branch (e.g. '{item}:19.0')."
             )
-    return result
+    from oduflow.extra_addons import validate_extra_addons
+
+    return validate_extra_addons(result)
 
 
 def _guide_title(filepath: str) -> str:
@@ -2641,7 +2643,17 @@ def _build_routes(
             settings = get_settings()
             extra_dict = None
             if isinstance(extra_addons_raw, dict):
-                extra_dict = extra_addons_raw or None
+                # A mapping skips _parse_extra_addons entirely, so it needs the
+                # same boundary check: an entry naming a path instead of a repo
+                # would be mounted from outside this team's repositories.
+                from oduflow.extra_addons import validate_extra_addons
+
+                extra_dict = (
+                    validate_extra_addons(
+                        {str(k): str(v) for k, v in extra_addons_raw.items()}
+                    )
+                    or None
+                )
             elif isinstance(extra_addons_raw, str) and extra_addons_raw.strip():
                 extra_dict = _parse_extra_addons(extra_addons_raw.strip()) or None
             template_env_vars: dict[str, str] = {}
