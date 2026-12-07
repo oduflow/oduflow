@@ -182,8 +182,9 @@ For OAuth-based MCP clients like Claude.ai Remote MCP, Oduflow runs its own OAut
 - `run_db_query` — execute SQL queries against the environment's PostgreSQL database
 - `reset_admin_password` — reset the admin user password (default: "test")
 - `connect_as_user` — mint a passwordless Odoo login session for a user and return the `session_id` cookie + URL (Playwright-ready; skips the login form, supports any role incl. portal)
-- `connect_link` — create a one-time browser sign-in link for a person: returns an object whose `url` (on the environment's own host) opens Odoo already signed in as `user` (login or id; empty = the database's admin via `base.user_admin`, which survives a renamed admin login). Use it as a redirect target for an "Open as admin" button. Single use, host-bound, expires in 5 minutes; the session is minted only when a browser redeems the link, so an unopened link leaves nothing behind and a link preview/scanner fetching the URL does not spend it (one that opens it in a full browser which does not report itself as automated does); a busy or stopped environment at that moment does not spend it either. Requires Traefik routing and the HTTP transport (fails clearly otherwise — use `connect_as_user`). The link is a bearer credential until used
+- `connect_link` — create a browser sign-in link for a person: returns an object whose `url` (on the environment's own host) opens Odoo already signed in as `user` (login or id; empty = the database's admin via `base.user_admin`, which survives a renamed admin login). Use it as a redirect target for an "Open as admin" button. Host-bound. Optional `expires_in` (seconds, default 300) and `max_uses` (successful sign-ins, default 1) each accept 0 to disable that limit. All links are invalidated on server restart. Each redemption creates a fresh session; the session is minted only when a browser redeems the link, so an unopened link leaves nothing behind and a link preview/scanner fetching the URL does not spend it (one that opens it in a full browser which does not report itself as automated does); a busy or stopped environment at that moment does not spend it either. Requires Traefik routing and the HTTP transport (fails clearly otherwise — use `connect_as_user`). The link is a bearer credential while valid
 - `read_output` — read from a cached tool output by ID (paginate, grep, errors, tail)
+- `share_environment` — get or create the dashboard share link for one environment (full team HTTP `/mcp` endpoint only); anyone with the link can work in that environment
 - `list_environments` / `get_environment_info` — inspect environments, including current branch, last activity, stopped time/source, protection, Stack ownership and operator notes used for safe slot reuse
 - `create_service` / `delete_service` / `restart_service` / `update_service` / `list_services` / `get_service_info` / `get_service_logs` / `run_service_command` — manage auxiliary services
   - In Traefik TLS mode every service implicitly receives the exact `oduflow-traefik-acme:/etc/traefik:ro` mount; do not pass or override that system volume
@@ -830,7 +831,7 @@ output, including under `--force`.
 
 Oduflow supports PostgreSQL 15, 16 and 17; Odoo 20 needs 16 or newer, and the
 `postgres:18` images use a different data layout. New installations use
-`postgres:16`. An existing cluster keeps its major version until you raise
+`pgvector/pgvector:0.8.7-pg16-bookworm`. An existing cluster keeps its major version until you raise
 `[database].image`: a newer default never upgrades a cluster. If
 `oduflow.toml` has no `image` key while a cluster holds older data, startup
 asks you to set the key explicitly, to keep the cluster or to upgrade it.
@@ -851,9 +852,10 @@ Both clusters are upgraded together. Prepare the server first:
 
 On startup, before changing anything, Oduflow checks that no environment
 remains, that the clusters hold only databases it can restore, that the new
-image provides every extension those databases use and marks the ones in
-production and service databases as trusted, and that there is room for the
-dumps. It then stops services and production Odoo containers, and dumps
+image provides every extension those databases use, and that there is room for
+the dumps. For production and service databases, the target image must mark
+extensions installed by a scoped role as trusted. Oduflow prepares pgvector
+itself when it was installed in `public` on the source. It then stops services and production Odoo containers, and dumps
 service databases and production databases (including productions deleted
 with their data kept) together with all PostgreSQL roles and their passwords.
 With `[backup]` configured, it then deletes the old WAL-G archive. Only then
@@ -871,8 +873,9 @@ credentials file, never by the superuser: restoring a database runs what its
 content defines, and the old cluster may run a PostgreSQL release in which
 dumping one could too. The superuser dumps only the roles, and recreates only
 the database itself (locale, tablespace, `ALTER DATABASE` settings, privileges
-on the database), making that role its owner. Everything inside ends up owned
-by that role, and privileges are restored as recorded. Three consequences are
+on the database) and its managed `vector` extension when present. The scoped
+role owns the database and restored application objects. Privileges are
+restored as recorded. Three consequences are
 checked before anything is changed:
 
 - an extension that only a superuser may create (for example `postgis` or
@@ -995,7 +998,7 @@ mode = "port"               # "port" (direct host port) | "traefik" (reverse pro
 [database]
 user = "odoo"               # PostgreSQL user for the shared database container
 # password = "..."          # auto-generated on first launch; set explicitly to override
-image = "postgres:16"       # PostgreSQL Docker image (15-17; a newer major upgrades)
+image = "pgvector/pgvector:0.8.7-pg16-bookworm"  # PostgreSQL Docker image (15-17; a newer major upgrades)
 
 # ── Storage ───────────────────────────────────────────
 [storage]
@@ -1117,7 +1120,7 @@ port_range = [50000, 50100]          # port range for Odoo containers [start, en
 |---|---|---|
 | `[database].user` | `odoo` | PostgreSQL user for the shared database container |
 | `[database].password` | *(generated)* | PostgreSQL password. The bundled config omits it and one is auto-generated on first launch; set explicitly to override |
-| `[database].image` | `postgres:16` | PostgreSQL Docker image for both the development and production clusters: PostgreSQL 15, 16 or 17. A newer major than a cluster's data upgrades it on the next start (see [Upgrading PostgreSQL](#upgrading-postgresql)); an older one is refused |
+| `[database].image` | `pgvector/pgvector:0.8.7-pg16-bookworm` | PostgreSQL Docker image for both the development and production clusters: PostgreSQL 15, 16 or 17. A newer major than a cluster's data upgrades it on the next start (see [Upgrading PostgreSQL](#upgrading-postgresql)); an older one is refused |
 
 ### Storage settings
 
@@ -2350,10 +2353,13 @@ What this means for a dump:
 - **Extensions.** `CREATE EXTENSION` works for the extensions PostgreSQL marks
   as *trusted* — `pg_trgm`, `unaccent`, `btree_gin`, `btree_gist`,
   `fuzzystrmatch`, `pgcrypto`, `uuid-ossp`, `citext`, `hstore` and the rest of
-  that list — which covers what Odoo itself uses. An extension that needs a
-  superuser (for example `postgis`, `pg_stat_statements`, `dblink` or
-  `postgres_fdw`) or an untrusted language (`plpython3u`) cannot be created by
-  a dump any more. If you need one, use a `[database].image` in which the
+  that list. When the server image supplies pgvector, Oduflow also enables
+  `vector` in the empty database before the restricted restore. This supports
+  Odoo AI embedding tables and indexes. While replacing a template through
+  S3 or Odoo.sh, allow disk space for both databases until validation finishes.
+  PostgreSQL still restricts other
+  extensions that require a superuser (for example `postgis`, `dblink` and
+  `postgres_fdw`) and untrusted languages such as `plpython3u`. If you need one, use a `[database].image` in which the
   extension's control file sets `trusted = true`; that is the PostgreSQL-native
   way to let a database owner install it.
 - **Anything else reserved for superusers** — `ALTER ROLE ... SUPERUSER`,
@@ -6619,13 +6625,13 @@ own security model:
 - Odoo.sh import ingest routes require a short-lived Bearer import token. The
   token-minting endpoint remains UI-authenticated.
 
-`/oduflow-connect` is a one-time, token-authenticated browser landing rather
+`/oduflow-connect` is a token-authenticated browser landing rather
 than a JSON API. It is served on each environment's own host and redeems two
 kinds of token: the dashboard's Connect As redirect (session already minted;
-the `GET` signs in), and a link from the
+the first `GET` signs in), and a link from the
 [`connect_link`](mcp-tools.md#connect_link) MCP tool (the `GET` only shows a
 page and changes nothing; the `POST` that page makes mints the session and
-signs in). The access log records both with the token masked. Production routes
+spends one use under the configured limits). The access log records both with the token masked. Production routes
 are registered only when `[production].enabled = true`.
 
 ## Environment endpoints
@@ -6900,7 +6906,7 @@ semantics.
 | `GET` | `/` | Dashboard application |
 | `GET`, `POST` | `/login` | UI login form |
 | `POST` | `/logout` | Clear the UI session |
-| `GET`, `POST` | `/oduflow-connect?token=` | One-time environment-host login handoff; sets Odoo `session_id` and redirects to `/web`. A `connect_link` token is redeemed by the `POST` (token in the form body) that the `GET` page makes |
+| `GET`, `POST` | `/oduflow-connect?token=` | Environment-host login handoff; sets Odoo `session_id` and redirects to `/web`. A `connect_link` token is redeemed by the `POST` (token in the form body) that the `GET` page makes |
 | `GET` | `/favicon.ico`, `/logo.png`, `/static/{filename}` | Packaged dashboard assets |
 
 ---
@@ -6948,6 +6954,7 @@ end to end.
     [`delete_environment`](#delete_environment)&nbsp;·
     [`recreate_environment`](#recreate_environment)&nbsp;·
     [`list_environments`](#list_environments)&nbsp;·
+    [`share_environment`](#share_environment)&nbsp;·
     [`get_environment_info`](#get_environment_info)&nbsp;·
     [`start_environment`](#start_environment)&nbsp;·
     [`stop_environment`](#stop_environment)&nbsp;·
@@ -7286,6 +7293,16 @@ ownership and operator note.
 
 - Taking stock before creating another environment (slot pressure).
 - Finding which environments are idle and can be reused or reclaimed.
+
+### `share_environment`
+
+Call `share_environment(env_name="feature/demo")` on the full team HTTP MCP
+endpoint (`/mcp`) to share an existing development environment. The returned
+`url` opens the same scoped dashboard as the environment card’s **More → Share
+UI** action. Anyone with the link can work in that environment. Repeated calls
+return the current link. Operators can regenerate or revoke it from the
+dashboard. In port mode the link uses the origin your MCP client connected to,
+so connect through an address the recipient can open.
 
 ### `get_environment_info`
 
@@ -8301,7 +8318,7 @@ the environment's host from its own origin.
 
 ### `connect_link`
 
-Create a one-time browser sign-in link for an environment. Redirect a person's
+Create a browser sign-in link for an environment. Redirect a person's
 browser to the returned URL — or hand it to them to click — and they land in
 Odoo already signed in as the chosen user, with no password and no cookie
 handling on the caller's side. This is the building block for an "Open as
@@ -8315,7 +8332,8 @@ text content):
 | `url` | The redirect target: `https://<environment-host>/oduflow-connect?token=…` |
 | `login`, `uid` | The user the link signs in as, resolved when the link is created |
 | `env_name` | The environment |
-| `expires_in` | Lifetime of the link in seconds (300) |
+| `expires_in` | Configured lifetime in seconds (0 for no time limit) |
+| `max_uses` | Configured number of successful sign-ins (0 for unlimited) |
 | `note` | Empty unless something needs saying — the environment was stopped and has been started |
 
 ```json
@@ -8325,6 +8343,7 @@ text content):
   "login": "admin",
   "uid": 2,
   "expires_in": 300,
+  "max_uses": 1,
   "note": ""
 }
 ```
@@ -8340,10 +8359,20 @@ Lock: environment.
 `user`
 :   *str · default empty* — The user to sign in as: a login (e.g. `"jane@acme.com"`) or a numeric id. Empty means the database's administrator, found through its `base.user_admin` record, so it keeps working when the administrator's login has been changed from `admin` to an email address. Passing `"admin"` looks up that literal login.
 
+`expires_in`
+:   *int · default 300* — Seconds from creation. Use 0 for no time limit.
+
+`max_uses`
+:   *int · default 1* — Number of successful sign-ins. Use 0 for unlimited uses.
+
+Both arguments accept non-negative integers. For example, `expires_in=3600`
+and `max_uses=0` allow repeated sign-ins for one hour. Setting both to 0
+allows repeated sign-ins until Oduflow restarts or the grant becomes invalid.
+
 **What the link does**
 
-- It works **once**, only on **that environment's host**, and for **five
-  minutes**.
+- It works only on **that environment's host**. By default it allows **one
+  sign-in within five minutes**.
 - **Nothing is minted until it is used.** The link carries only who to sign in
   as; the Odoo session is created when a browser redeems it. A link nobody
   opens leaves no session behind.
@@ -8354,13 +8383,13 @@ Lock: environment.
   browser driven by automation (`navigator.webdriver`) is shown the same page
   but has to press **Continue** itself. The protection ends there: a scanner
   that opens links in a full browser, runs the page's script and does not
-  report itself as automated continues exactly like a person, and uses the
-  link up.
+  report itself as automated continues exactly like a person, and spends
+  one use.
 - **A busy or stopped environment does not cost the link.** If another
   operation holds the environment when the link is opened, the page says so
-  and retries every few seconds until the link expires. A stopped environment
-  is started, and the browser is sent on once Odoo answers. The link is spent
-  only by a successful sign-in; if the environment or the user has been deleted
+  and retries every few seconds while the link is valid. A stopped environment
+  is started, and the browser is sent on once Odoo answers. Only a successful sign-in
+  counts toward the limit; if the environment or the user has been deleted
   in the meantime, the page says the link can no longer be used. Any other
   failure keeps the link and offers a retry; the page does not say what went
   wrong — its reader may be anyone holding the link — and the reason is in the
@@ -8388,8 +8417,8 @@ yourself.
 - An agent should give a person a way into the environment it just prepared,
   as a specific user, without sharing a password.
 
-!!! warning "The link is a bearer credential until it is used"
-    Anyone who opens it within five minutes is signed in as that user, so pass
+!!! warning "The link is a bearer credential while valid"
+    Anyone who redeems a valid link is signed in as that user, so pass
     it only to the person it is for. Oduflow keeps it out of its own log: the
     tool-call log line and the HTTP access log both show the URL with the
     token masked. Like `connect_as_user`, the tool grants no new privilege:
@@ -11901,6 +11930,9 @@ Open **More → Share UI** on an environment card and Oduflow mints
 ```
 https://your-server.com/env/<env>?key=<share-secret>
 ```
+
+On the full team `/mcp` endpoint,
+[`share_environment`](mcp-tools.md#share_environment) returns the same link.
 
 Opening it trades the key for a signed, HTTP-only, SameSite=Strict cookie and
 moves on to the clean `/env/<env>`, so the key does not linger in the address

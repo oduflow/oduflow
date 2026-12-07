@@ -13,6 +13,8 @@ PostgreSQL container.
 """
 
 import contextlib
+import gzip
+import json
 import os
 import re
 import stat
@@ -22,7 +24,7 @@ import pytest
 from pg_helpers import psql_call
 
 from oduflow.docker_ops import system_ops
-from oduflow.errors import ExternalCommandError
+from oduflow.errors import ExternalCommandError, PrerequisiteNotMetError
 from oduflow.settings import Settings, TeamSettings
 
 SUPERUSER = "odoo"
@@ -37,14 +39,24 @@ class _FakeDocker:
     """The shared PostgreSQL container, the restore clients, and one ordered
     log of everything either of them is asked to do."""
 
-    def __init__(self, *, clients=((0, b""),), database_owner=None, converted=None):
+    def __init__(
+        self,
+        *,
+        clients=((0, b""),),
+        database_owner=None,
+        converted=None,
+        vector_available=False,
+    ):
         self.steps: list[tuple] = []
+        self.vector_available = vector_available
         self._clients = list(clients)
         # What the conversion helper writes as SQL, when one is expected.
         self._converted = converted
         # The template database, when it already exists: its owner's name.
         self._databases = {TPL_DB: database_owner} if database_owner else {}
         self.fail_sql: dict[str, str] = {}
+        # Roles that can still log in, as pg_roles lists them.
+        self.login_roles: list[str] = []
 
         self.db = MagicMock(name="oduflow-db")
         self.db.attrs = {"Config": {"Image": PG_IMAGE}, "Mounts": []}
@@ -69,17 +81,27 @@ class _FakeDocker:
         return 0, self._answer(sql).encode()
 
     def _answer(self, sql: str) -> str:
+        if sql.startswith("SELECT 1 FROM pg_catalog.pg_available_extensions"):
+            return "1" if self.vector_available else ""
+        if sql == "SHOW server_version_num;":
+            return "160002"
         if sql.startswith("SELECT 1 FROM pg_database"):
-            return "1" if TPL_DB in self._databases else ""
+            return "1" if sql.split("'")[1] in self._databases else ""
         if sql.startswith("SELECT 1 FROM pg_tablespace"):
             return "1"
         if "d.datdba" in sql:
-            return self._databases.get(TPL_DB) or ""
+            return self._databases.get(sql.split("'")[1]) or ""
+        if sql.startswith("SELECT rolname FROM pg_roles WHERE rolcanlogin"):
+            prefix = sql.split("'")[1]
+            return "\n".join(r for r in self.login_roles if r.startswith(prefix))
         if sql.startswith("SELECT COUNT(*) FROM information_schema.tables"):
             return "412"
         created = re.match(r'CREATE DATABASE "([^"]+)" OWNER "([^"]+)"', sql)
         if created:
             self._databases[created.group(1)] = created.group(2)
+        owner = re.fullmatch(r'ALTER DATABASE "([^"]+)" OWNER TO "([^"]+)";', sql)
+        if owner:
+            self._databases[owner[1]] = owner[2]
         dropped = re.match(r'DROP DATABASE (?:IF EXISTS )?"([^"]+)"', sql)
         if dropped:
             self._databases.pop(dropped.group(1), None)
@@ -254,7 +276,9 @@ def test_an_archive_is_restored_by_the_loader_from_a_client_container(tmp_path):
     order = [
         docker.index("sql", f'CREATE ROLE "{OWNER}"'),
         docker.index("sql", f'CREATE ROLE "{loader}"'),
-        docker.index("sql", f'CREATE DATABASE "{TPL_DB}" OWNER "{loader}" TABLESPACE'),
+        docker.index(
+            "sql", f'CREATE DATABASE "{TPL_DB}" OWNER "{SUPERUSER}" TABLESPACE'
+        ),
         docker.index("sql", f'ALTER SCHEMA public OWNER TO "{loader}"'),
         docker.index("client"),
         docker.index("client-removed"),
@@ -346,7 +370,6 @@ def test_plain_sql_is_run_by_psql_in_the_client(tmp_path):
     ],
 )
 def test_gzipped_dumps_are_piped_inside_the_client(tmp_path, name, content, pipeline):
-    import gzip
 
     docker = _FakeDocker()
 
@@ -428,7 +451,6 @@ def test_a_dump_needing_superuser_rights_fails_with_the_reason(tmp_path):
     ("dump", "source"), [("dump.sql", "/restore/dump"), ("dump.sql.gz", "<stdin>")]
 )
 def test_sql_statement_failure_is_not_a_successful_load(tmp_path, dump, source):
-    import gzip
 
     warnings = (
         f'psql:{source}:1: ERROR:  unrecognized configuration parameter "transaction_timeout"\n'
@@ -450,6 +472,60 @@ def test_sql_statement_failure_is_not_a_successful_load(tmp_path, dump, source):
         _reload(tmp_path, failed, dump, content)
     assert denied in failure.value.output
     assert "restricted PostgreSQL role" in failure.value.output
+
+
+@pytest.mark.parametrize("gzipped", [True, False])
+def test_vector_preparation_precedes_scoped_restore_and_preserves_extension_owner(
+    tmp_path, gzipped
+):
+    source = "<stdin>" if gzipped else "/restore/dump"
+    error = f"psql:{source}:2: ERROR:  must be owner of extension vector".encode()
+    dump = b"CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public;\nCOMMENT ON EXTENSION vector IS 'vector data type';\n"
+    name = "dump.sql.gz" if gzipped else "dump.sql"
+    docker = _FakeDocker(clients=[(0, error)], vector_available=True)
+    result, _ = _reload(
+        tmp_path, docker, name, gzip.compress(dump) if gzipped else dump
+    )
+    assert result["status"] == "reloaded"
+    loader, _ = _loader(docker)
+    assert (
+        docker.index("sql", "CREATE EXTENSION IF NOT EXISTS vector")
+        < docker.index("sql", f'ALTER DATABASE "{TPL_DB}" OWNER TO "{loader}"')
+        < docker.index("client")
+    )
+
+    other = b"-- ordinary role must still fail\nALTER EXTENSION vector UPDATE;\n"
+    with pytest.raises(ExternalCommandError, match="must be owner"):
+        _reload(
+            tmp_path,
+            _FakeDocker(clients=[(0, error)], vector_available=True),
+            name,
+            gzip.compress(other) if gzipped else other,
+        )
+
+
+def test_missing_vector_reports_running_postgres_major(tmp_path):
+    error = b'psql:/restore/dump:1: ERROR:  extension "vector" is not available\nDETAIL: path/private'
+    with pytest.raises(PrerequisiteNotMetError, match="PostgreSQL 16") as exc:
+        _reload(tmp_path, _FakeDocker(clients=[(0, error)]), "dump.sql", b"-- sql")
+    assert "oduflow-db" in str(exc.value)
+    assert "path/private" not in str(exc.value)
+
+
+@pytest.mark.parametrize("old_owner", [None, OWNER])
+def test_failed_staged_restore_discards_only_incoming_database(tmp_path, old_owner):
+    settings, team = _settings(tmp_path)
+    docker = _FakeDocker(database_owner=old_owner, clients=[(1, b"broken archive")])
+    dump = tmp_path / "dump.pgdump"
+    dump.write_bytes(b"PGDMP")
+    with (
+        patch.object(system_ops, "get_client", return_value=docker.client),
+        patch.object(system_ops, "_wait_pg_ready"),
+        pytest.raises(ExternalCommandError, match="broken archive"),
+    ):
+        system_ops.restore_import_database(settings, team, "prod", str(dump))
+    assert docker._databases == ({TPL_DB: old_owner} if old_owner else {})
+    assert not os.path.exists(team.get_template_dir("prod"))
 
 
 def test_an_unreadable_archive_is_converted_and_loaded_by_the_same_loader(tmp_path):
@@ -485,7 +561,9 @@ def test_an_unreadable_archive_is_converted_and_loaded_by_the_same_loader(tmp_pa
     ]
     assert (
         created
-        == [f'CREATE DATABASE "{TPL_DB}" OWNER "{loader}" TABLESPACE "{TABLESPACE}";']
+        == [
+            f'CREATE DATABASE "{TPL_DB}" OWNER "{SUPERUSER}" TABLESPACE "{TABLESPACE}";'
+        ]
         * 2
     )
     assert not [step for step in docker.steps if step[0] == "db-exec"]
@@ -744,3 +822,114 @@ def test_module_versions_of_a_clone_are_read_as_the_environment_role(tmp_path):
     assert (upgrades, error) == ({}, None)
     sql.assert_called_once()
     assert sql.call_args.kwargs == {"db": "oduflow_7_feature", "user": "u_7_feature"}
+
+
+# --------------------------------------------------------------------------
+# what an interrupted or failed import leaves behind
+# --------------------------------------------------------------------------
+
+
+def test_a_loader_left_by_a_crash_before_it_owned_the_database_is_retired(tmp_path):
+    # The server died while the superuser prepared the database: the loader
+    # owned nothing yet, so only its name ties it to the database.
+    prefix = system_ops._template_loader_prefix(TPL_DB)
+    stale = f"{prefix}beef"
+    docker = _FakeDocker()
+    docker.login_roles = [stale, system_ops._template_loader_prefix("other") + "0000"]
+
+    _reload(tmp_path, docker, "dump.pgdump", b"PGDMP")
+
+    loader, _password = _loader(docker)
+    assert loader.startswith(prefix) and loader != stale
+    sql = [statement for _role, _db, statement in docker.sql(SUPERUSER)]
+    assert f'ALTER ROLE "{stale}" PASSWORD NULL;' in sql
+    assert f'DROP ROLE IF EXISTS "{stale}";' in sql
+    assert sql.index(f'DROP ROLE IF EXISTS "{stale}";') < next(
+        i for i, statement in enumerate(sql) if statement.startswith("CREATE ROLE")
+    )
+    # Another database's loader belongs to a load that may still be running.
+    assert not any("other" in statement for statement in sql)
+
+
+def _import_with_metadata(tmp_path, docker, metadata):
+    settings, team = _settings(tmp_path)
+    dump = _dump(team, "dump.pgdump", b"PGDMP")
+    path = team.get_template_metadata_path("prod")
+    with open(path, "w") as fh:
+        json.dump(metadata, fh)
+    with (
+        patch.object(system_ops, "get_client", return_value=docker.client),
+        patch.object(system_ops, "_wait_pg_ready"),
+        patch.object(system_ops, "_pg_restore_jobs", return_value=4),
+    ):
+        try:
+            return system_ops.restore_import_database(settings, team, "prod", dump)
+        finally:
+            with open(path) as fh:
+                docker.metadata = json.load(fh)
+
+
+_PUBLISHED = {
+    "odoo_version": "18.0",
+    "source_dump_etag": '"abc"',
+    "sync_snapshot": "snapshot-1",
+}
+
+
+def test_an_import_loads_into_the_team_template_namespace(tmp_path):
+    docker = _FakeDocker(database_owner=OWNER)
+    result = _import_with_metadata(tmp_path, docker, _PUBLISHED)
+    assert result["template_db"] == TPL_DB
+    created = [
+        statement
+        for _role, _db, statement in docker.sql(SUPERUSER)
+        if statement.startswith("CREATE DATABASE")
+    ]
+    assert created and created[0].startswith(
+        'CREATE DATABASE "oduflow_template_7__import_'
+    )
+    # The published source no longer describes the template database.
+    assert docker.metadata == {"odoo_version": "18.0"}
+
+
+def test_a_failed_swap_keeps_the_published_metadata(tmp_path):
+    docker = _FakeDocker(database_owner=OWNER)
+    docker.fail_sql["RENAME TO"] = "database is being accessed by other users"
+    with pytest.raises(ExternalCommandError):
+        _import_with_metadata(tmp_path, docker, _PUBLISHED)
+    assert docker.metadata == _PUBLISHED
+
+
+@pytest.mark.parametrize("uploaded_filestore", [False, True])
+def test_a_failed_fresh_finalize_returns_only_the_upload(tmp_path, uploaded_filestore):
+    settings, team = _settings(tmp_path)
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    (staging / ".promoted").touch()
+    if uploaded_filestore:
+        (staging / ".filestore-promoted").touch()
+    directory = team.get_template_dir("prod")
+
+    with (
+        patch.object(system_ops, "_discard_import_database"),
+        pytest.raises(RuntimeError, match="addons"),
+        system_ops.publishing_new_template(
+            MagicMock(),
+            settings,
+            team,
+            "prod",
+            {"database_created": True},
+            upload_dir=str(staging),
+        ),
+    ):
+        os.makedirs(os.path.join(directory, "filestore"))
+        with open(os.path.join(directory, "metadata.json"), "w") as fh:
+            fh.write("{}")
+        raise RuntimeError("missing addons repo")
+
+    assert (staging / "metadata.json").is_file()
+    # Finalize created an empty filestore itself; it is not an upload.
+    assert (staging / "filestore").is_dir() is uploaded_filestore
+    assert not (staging / ".promoted").exists()
+    assert not (staging / ".filestore-promoted").exists()
+    assert not os.path.exists(directory)

@@ -1115,7 +1115,7 @@ class TestProductionSettings:
     @pytest.mark.parametrize(
         ("database", "image", "explicit"),
         [
-            ("", "postgres:16", False),
+            ("", "pgvector/pgvector:0.8.7-pg16-bookworm", False),
             ('[database]\nimage = "postgres:15"\n', "postgres:15", True),
         ],
     )

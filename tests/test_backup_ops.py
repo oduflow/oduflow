@@ -357,13 +357,15 @@ def test_env_restore_swaps_staged_pair_without_backup_config(tmp_path):
         )
 
     statements = [call.args[2] for call in sql.call_args_list]
-    # The staged database belongs to the production's role from the start.
+    # The scoped role takes ownership after extension provisioning.
     assert [
         call.args[0][-1]
         for call in _client.containers.get.return_value.exec_run.call_args_list
     ] == [
-        f'CREATE DATABASE "{db_name}__restore" OWNER "prod_user";',
+        f'CREATE DATABASE "{db_name}__restore" OWNER "{settings.db_user}";',
         f'REVOKE ALL ON DATABASE "{db_name}__restore" FROM PUBLIC;',
+        "SELECT 1 FROM pg_catalog.pg_available_extensions WHERE name = 'vector';",
+        f'ALTER DATABASE "{db_name}__restore" OWNER TO "prod_user";',
         'ALTER SCHEMA public OWNER TO "prod_user";',
     ]
     assert f'ALTER DATABASE "{db_name}" RENAME TO "{db_name}__old";' in statements

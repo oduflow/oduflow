@@ -167,7 +167,7 @@ output, including under `--force`.
 
 Oduflow supports PostgreSQL 15, 16 and 17; Odoo 20 needs 16 or newer, and the
 `postgres:18` images use a different data layout. New installations use
-`postgres:16`. An existing cluster keeps its major version until you raise
+`pgvector/pgvector:0.8.7-pg16-bookworm`. An existing cluster keeps its major version until you raise
 `[database].image`: a newer default never upgrades a cluster. If
 `oduflow.toml` has no `image` key while a cluster holds older data, startup
 asks you to set the key explicitly, to keep the cluster or to upgrade it.
@@ -188,9 +188,10 @@ Both clusters are upgraded together. Prepare the server first:
 
 On startup, before changing anything, Oduflow checks that no environment
 remains, that the clusters hold only databases it can restore, that the new
-image provides every extension those databases use and marks the ones in
-production and service databases as trusted, and that there is room for the
-dumps. It then stops services and production Odoo containers, and dumps
+image provides every extension those databases use, and that there is room for
+the dumps. For production and service databases, the target image must mark
+extensions installed by a scoped role as trusted. Oduflow prepares pgvector
+itself when it was installed in `public` on the source. It then stops services and production Odoo containers, and dumps
 service databases and production databases (including productions deleted
 with their data kept) together with all PostgreSQL roles and their passwords.
 With `[backup]` configured, it then deletes the old WAL-G archive. Only then
@@ -208,8 +209,9 @@ credentials file, never by the superuser: restoring a database runs what its
 content defines, and the old cluster may run a PostgreSQL release in which
 dumping one could too. The superuser dumps only the roles, and recreates only
 the database itself (locale, tablespace, `ALTER DATABASE` settings, privileges
-on the database), making that role its owner. Everything inside ends up owned
-by that role, and privileges are restored as recorded. Three consequences are
+on the database) and its managed `vector` extension when present. The scoped
+role owns the database and restored application objects. Privileges are
+restored as recorded. Three consequences are
 checked before anything is changed:
 
 - an extension that only a superuser may create (for example `postgis` or
@@ -332,7 +334,7 @@ mode = "port"               # "port" (direct host port) | "traefik" (reverse pro
 [database]
 user = "odoo"               # PostgreSQL user for the shared database container
 # password = "..."          # auto-generated on first launch; set explicitly to override
-image = "postgres:16"       # PostgreSQL Docker image (15-17; a newer major upgrades)
+image = "pgvector/pgvector:0.8.7-pg16-bookworm"  # PostgreSQL Docker image (15-17; a newer major upgrades)
 
 # ── Storage ───────────────────────────────────────────
 [storage]
@@ -454,7 +456,7 @@ port_range = [50000, 50100]          # port range for Odoo containers [start, en
 |---|---|---|
 | `[database].user` | `odoo` | PostgreSQL user for the shared database container |
 | `[database].password` | *(generated)* | PostgreSQL password. The bundled config omits it and one is auto-generated on first launch; set explicitly to override |
-| `[database].image` | `postgres:16` | PostgreSQL Docker image for both the development and production clusters: PostgreSQL 15, 16 or 17. A newer major than a cluster's data upgrades it on the next start (see [Upgrading PostgreSQL](#upgrading-postgresql)); an older one is refused |
+| `[database].image` | `pgvector/pgvector:0.8.7-pg16-bookworm` | PostgreSQL Docker image for both the development and production clusters: PostgreSQL 15, 16 or 17. A newer major than a cluster's data upgrades it on the next start (see [Upgrading PostgreSQL](#upgrading-postgresql)); an older one is refused |
 
 ### Storage settings
 

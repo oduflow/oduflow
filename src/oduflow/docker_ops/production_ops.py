@@ -63,6 +63,7 @@ from oduflow.docker_ops.system_ops import (
     _resolve_conf,
     _resolve_instance_conf,
     drop_signaling_sequences,
+    enable_vector_in_empty_database,
     ensure_prod_infra,
     ensure_team_network,
     explain_dump_failure,
@@ -103,7 +104,6 @@ from oduflow.extra_addons import (
 )
 from oduflow.fsutil import copy_tenant_tree
 from oduflow.naming import (
-    PROD_ENV_PREFIX,
     PRODUCTION_TEMPLATE_PREFIX,
     get_db_name,
     get_filestore_paths,
@@ -112,6 +112,7 @@ from oduflow.naming import (
     get_team_network_name,
     get_template_db_name,
     get_workspace_path,
+    is_prod_env_name,
     normalize_env_vars,
     prod_env_name,
     sanitize_repo_url,
@@ -378,6 +379,56 @@ def _odoo_container_name(settings: Settings, team: TeamSettings, name: str) -> s
 
 def _workspace(team: TeamSettings, name: str) -> str:
     return get_workspace_path(prod_env_name(name), team.workspaces_dir)
+
+
+def production_owning_workspace(team: TeamSettings, env_name: str) -> str | None:
+    """Name of the production whose on-disk workspace *env_name* resolves to.
+
+    The name-independent backstop under :func:`naming.is_prod_env_name`. That
+    predicate rejects the dev names known to fold onto a production; this
+    answers the question the destructive dev paths actually need answered —
+    "is the directory I am about to rmtree a production's?" — from the
+    filesystem rather than from the spelling, so a folding nobody anticipated
+    still cannot cost a production its filestore, checkout and deploy history.
+
+    A workspace belongs to a production whether or not a container is there:
+    after ``delete_production(drop_database=False)`` only the workspace and
+    its tombstone remain, and that tombstone is what keeps the retained
+    database discoverable by the purge sweep.
+    """
+    from oduflow import production_registry
+
+    target = get_workspace_path(env_name, team.workspaces_dir)
+    try:
+        resolved = os.path.realpath(target)
+    except OSError:
+        return None
+    for name in production_registry.list_productions(team):
+        try:
+            if os.path.realpath(_workspace(team, name)) == resolved:
+                return name
+        except (OSError, ValueError):
+            # An unusable registry name cannot be compared; it also cannot be
+            # the production this workspace belongs to.
+            continue
+    # A tombstone marks the kept leftovers of a deleted production, which no
+    # longer has a registry record. Trust it only when the name it records
+    # maps back to this very directory: a stray file called deleted.json in a
+    # dev workspace must not be able to make that environment undeletable.
+    tombstone = os.path.join(target, TOMBSTONE_FILENAME)
+    if os.path.isfile(tombstone):
+        try:
+            with open(tombstone, encoding="utf-8") as f:
+                recorded = str(json.load(f).get("name") or "")
+        except Exception:
+            recorded = ""
+        if recorded:
+            try:
+                if os.path.realpath(_workspace(team, recorded)) == resolved:
+                    return recorded
+            except (OSError, ValueError):
+                pass
+    return None
 
 
 def prod_db_name(team: TeamSettings, name: str) -> str:
@@ -1256,7 +1307,7 @@ def _source_env_info(
     """Resolve the source dev environment of a promotion from its container
     labels: repo/branch/image/git_user/extra_addons defaults plus the template
     provenance (to warn when the data was sanitized on its way from prod)."""
-    if env_name.startswith(PROD_ENV_PREFIX):
+    if is_prod_env_name(env_name):
         raise ValueError(
             f"'{env_name}' is in the production namespace, not a dev environment."
         )
@@ -1846,6 +1897,9 @@ def create_production(
             container_name=settings.prod_db_container,
         )
         restrict_database_access(
+            client, settings, env_db, container_name=settings.prod_db_container
+        )
+        enable_vector_in_empty_database(
             client, settings, env_db, container_name=settings.prod_db_container
         )
         # The role comes before the data: a seed is the content of a tenant's

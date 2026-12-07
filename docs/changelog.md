@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+- New Odoo databases and imported templates support pgvector with the default PostgreSQL 16 image. New environments cloned from an older template inherit its extensions. S3 import and Odoo.sh finalization report a missing pgvector package. After a failed Odoo.sh restore, retry finalization with the existing upload.
+- **Existing databases.** Connect to the target database as its PostgreSQL administrator and run `CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public;`. To enable it in future clones of an existing template, run the command in that template database. If the running image lacks pgvector, use a pgvector image matching the cluster’s PostgreSQL major and distribution, then recreate the database container with its original data volume and tablespace mounts. Restarting Oduflow alone keeps the existing container.
+
+## v1.95.0
+
+### Features
+
+- **Connect native MCP clients such as Codex over OAuth** — the `/token` and `/revoke` endpoints now accept `client_secret_basic` (HTTP Basic client credentials) in addition to form credentials, keep the SDK's 4 MiB body limit, return `invalid_client` on failed client authentication in `/revoke`, allow the `Authorization` header in CORS preflights, and alias `/mcp/revoke` to `/revoke` for path-relative clients. (#394)
+
+### Bug Fixes
+
+- **Track production copies in the background from the dashboard** — starting a production copy no longer blocks the request; the dashboard follows its progress and reports the outcome. (#393)
+
 ## v1.94.0
 
 ### Features

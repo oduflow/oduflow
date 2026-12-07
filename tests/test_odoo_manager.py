@@ -76,6 +76,9 @@ def _no_db_quota(monkeypatch):
     monkeypatch.setattr(
         "oduflow.docker_ops.env_ops.pg_clone_strategy_clause", lambda *a, **kw: ""
     )
+    monkeypatch.setattr(
+        env_ops, "enable_vector_in_empty_database", lambda *a, **kw: False
+    )
     # Tablespace provisioning is covered by tests/test_tablespaces.py.
     monkeypatch.setattr(
         "oduflow.docker_ops.env_ops.ensure_team_tablespace",
@@ -1287,7 +1290,15 @@ class TestReloadTemplate:
             if statement.startswith('CREATE DATABASE "oduflow_template_1_mytpl"')
         ]
         assert len(created) == 2
-        assert all(f'OWNER "{loader}"' in statement for statement in created)
+        assert all(
+            f'OWNER "{TEST_SETTINGS.db_user}"' in statement for statement in created
+        )
+        assert (
+            statements.count(
+                f'ALTER DATABASE "oduflow_template_1_mytpl" OWNER TO "{loader}";'
+            )
+            == 2
+        )
 
 
 class TestLocalSnapshotBasics:
@@ -5027,6 +5038,16 @@ class TestConnectAsUserScript:
 
         assert "Users.search([('id', '=', int(_sel))], limit=1)" in script
         assert "Users.browse(int(_sel)).exists()" not in script
+
+    def test_expected_uid_is_checked_before_a_session_exists(self):
+        script = odoo_ops._build_connect_as_user_script("jane@acme.com", 7)
+
+        assert "_uid = 7\n" in script
+        # Every user with that login is considered, so duplicate logins (one per
+        # website) cannot pick another user than the one resolved earlier.
+        assert "Users.search([('login', '=', _sel)])\n" in script
+        assert script.index("u = u & Users.browse(_uid)") < script.index("store.new()")
+        assert "_uid = None\n" in odoo_ops._build_connect_as_user_script("admin")
 
     def test_session_context_uses_target_user_env(self):
         script = odoo_ops._build_connect_as_user_script("jane@acme.com")

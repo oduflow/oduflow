@@ -868,64 +868,59 @@ def _promote_and_reload(
     live_fs = os.path.normpath(team.get_template_filestore_path(template_name))
     staged_dump = os.path.join(staging, dump_name)
 
+    result: dict[str, Any] = {}
     restore_seconds: object = 0
     if reload_db:
-        # Invalidate the old source fingerprint before a destructive DB reload.
-        # On failure, retrying the old source must not skip a partial database.
-        carried = _load_carried_metadata(team, template_name)
-        carried.pop("source_dump_etag", None)
-        os.makedirs(tpl_dir, exist_ok=True)
-        atomic_write_private_json(
-            team.get_template_metadata_path(template_name), carried
-        )
-        result = system_ops.reload_template(
+        result = system_ops.restore_import_database(
             settings,
             team,
             template_name=template_name,
             dump_path=staged_dump,
-            persist_dump=False,
+            read_manifest=True,
         )
         restore_seconds = result.get("restore_seconds", 0)
-        manifest = system_ops._read_template_manifest_from_db(
-            client, settings, team, str(result["template_db"])
-        )
-        major = str(manifest.get("major_version") or "")
-        metadata["odoo_version"] = manifest.get("version", "")
-        metadata["pg_version"] = manifest.get("pg_version", "")
-        metadata["modules"] = manifest.get("modules", {})
-        if not metadata.get("odoo_image") and major:
-            metadata["odoo_image"] = f"odoo:{major}"
-
-    with env_ops.remount_template_overlays(
-        client, settings, team, template_name
-    ) as remount:
-        os.makedirs(tpl_dir, exist_ok=True)
-        if syncing_filestore:
-            previous_fs = os.path.join(staging, "previous-filestore")
-            had_previous = os.path.exists(live_fs)
-            if had_previous:
-                os.replace(live_fs, previous_fs)
-            try:
-                os.replace(staging_fs, live_fs)
-            except BaseException:
-                if had_previous:
-                    os.replace(previous_fs, live_fs)
-                raise
-        elif not os.path.isdir(live_fs):
-            os.makedirs(live_fs, exist_ok=True)
+    with system_ops.publishing_new_template(
+        client, settings, team, template_name, result
+    ):
         if reload_db:
-            os.replace(staged_dump, os.path.join(tpl_dir, dump_name))
-            for stale in _SOURCE_DUMP_NAMES:
-                stale_path = os.path.join(tpl_dir, stale)
-                if stale != dump_name and os.path.isfile(stale_path):
-                    os.remove(stale_path)
-        if metadata.get("odoo_image") and syncing_filestore:
-            _chown_filestore(client, str(metadata["odoo_image"]), live_fs)
+            manifest = result["manifest"]
+            major = str(manifest.get("major_version") or "")
+            metadata["odoo_version"] = manifest.get("version", "")
+            metadata["pg_version"] = manifest.get("pg_version", "")
+            metadata["modules"] = manifest.get("modules", {})
+            if not metadata.get("odoo_image") and major:
+                metadata["odoo_image"] = f"odoo:{major}"
 
-    metadata["includes_filestore"] = system_ops._filestore_present(live_fs)
-    metadata = system_ops._update_template_sizes(
-        team, settings, template_name, metadata
-    )
+        with env_ops.remount_template_overlays(
+            client, settings, team, template_name
+        ) as remount:
+            os.makedirs(tpl_dir, exist_ok=True)
+            if syncing_filestore:
+                previous_fs = os.path.join(staging, "previous-filestore")
+                had_previous = os.path.exists(live_fs)
+                if had_previous:
+                    os.replace(live_fs, previous_fs)
+                try:
+                    os.replace(staging_fs, live_fs)
+                except BaseException:
+                    if had_previous:
+                        os.replace(previous_fs, live_fs)
+                    raise
+            elif not os.path.isdir(live_fs):
+                os.makedirs(live_fs, exist_ok=True)
+            if reload_db:
+                os.replace(staged_dump, os.path.join(tpl_dir, dump_name))
+                for stale in _SOURCE_DUMP_NAMES:
+                    stale_path = os.path.join(tpl_dir, stale)
+                    if stale != dump_name and os.path.isfile(stale_path):
+                        os.remove(stale_path)
+            if metadata.get("odoo_image") and syncing_filestore:
+                _chown_filestore(client, str(metadata["odoo_image"]), live_fs)
+
+        metadata["includes_filestore"] = system_ops._filestore_present(live_fs)
+        metadata = system_ops._update_template_sizes(
+            team, settings, template_name, metadata
+        )
     shutil.rmtree(staging, ignore_errors=True)
 
     return {

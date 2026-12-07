@@ -908,7 +908,7 @@ def test_finalize_swaps_staging_into_template(tmp_path):
         patch.object(system_ops, "_update_template_sizes"),
         patch.object(
             system_ops,
-            "reload_template",
+            "restore_import_database",
             return_value={"template_db": "tdb", "restore_seconds": 1.0},
         ),
     ):
@@ -952,7 +952,7 @@ def _finalize_with_mocks(settings, team, staging, *, reload_error=None, **kwargs
         patch.object(system_ops, "_update_template_sizes") as sizes,
         patch.object(
             system_ops,
-            "reload_template",
+            "restore_import_database",
             return_value={"template_db": "tdb", "restore_seconds": 1.0},
             side_effect=reload_error,
         ),
@@ -1069,7 +1069,7 @@ def test_full_retry_after_database_only_promotion_reuploads_filestore(tmp_path):
 
 
 def test_finalize_can_retry_after_reload_failure_without_reupload(tmp_path):
-    """Promotion leaves a marker and live artifacts when DB reload fails."""
+    """A failed restore keeps the complete upload outside the live templates."""
     from contextlib import contextmanager
     from unittest.mock import MagicMock
 
@@ -1101,7 +1101,7 @@ def test_finalize_can_retry_after_reload_failure_without_reupload(tmp_path):
         patch.object(system_ops, "chown_recursive"),
         patch.object(system_ops, "_update_template_sizes"),
         patch.object(
-            system_ops, "reload_template", side_effect=reload_results
+            system_ops, "restore_import_database", side_effect=reload_results
         ) as reload,
     ):
         with pytest.raises(RuntimeError, match="temporary restore failure"):
@@ -1109,12 +1109,10 @@ def test_finalize_can_retry_after_reload_failure_without_reupload(tmp_path):
                 settings, team, "zipfit", staging_dir=staging
             )
 
-        assert os.path.isfile(os.path.join(staging, ".promoted"))
-        assert os.path.isfile(os.path.join(staging, ".filestore-promoted"))
-        assert not os.path.isfile(os.path.join(staging, "dump.sql.gz"))
-        assert os.path.isfile(
-            os.path.join(team.get_template_dir("zipfit"), "dump.sql.gz")
-        )
+        assert not os.path.exists(os.path.join(staging, ".promoted"))
+        assert os.path.isdir(os.path.join(staging, "filestore", "ab"))
+        assert os.path.isfile(os.path.join(staging, "dump.sql.gz"))
+        assert not os.path.exists(team.get_template_dir("zipfit"))
 
         result = system_ops.finalize_imported_template(
             settings, team, "zipfit", staging_dir=staging

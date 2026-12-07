@@ -34,6 +34,10 @@ _GIT_ID = [
 
 ENV = "dev1"
 BRANCH = "feature/x"
+# Recorded repo URL for the recreate tests below, which never reach git:
+# recreate re-validates the URL it replays, and the local file:// origin the
+# branch-deletion tests push to is not a form create_environment accepts.
+RECORDED_REMOTE = "https://10.1.2.3/acme/odoo.git"
 
 
 @pytest.fixture
@@ -724,10 +728,10 @@ class TestMergedCheck:
         assert fetched <= first + 1 < history
 
 
-def test_recreate_environment_never_deletes_the_branch(settings, team, origin):
+def test_recreate_environment_never_deletes_the_branch(settings, team):
     """recreate deletes with preserve_access=True and must not forward any
     delete_branch flag — the branch always survives a recreate."""
-    client = _client(_labels(origin))
+    client = _client(_labels(RECORDED_REMOTE))
 
     with (
         patch.object(env_ops, "get_client", return_value=client),
@@ -746,7 +750,7 @@ def test_recreate_environment_never_deletes_the_branch(settings, team, origin):
     create.assert_called_once()
 
 
-def test_recreate_carries_the_branch_provenance_labels(settings, team, origin):
+def test_recreate_carries_the_branch_provenance_labels(settings, team):
     """The branch exists by the time the environment is created again, so the
     created-by-Oduflow hint and the base branch would be lost unless recreate
     hands them over from the replaced container."""
@@ -754,7 +758,7 @@ def test_recreate_carries_the_branch_provenance_labels(settings, team, origin):
         "oduflow.git_branch_created": "true",
         "oduflow.git_base_branch": BASE,
     }
-    client = _client(_labels(origin, **provenance))
+    client = _client(_labels(RECORDED_REMOTE, **provenance))
 
     with (
         patch.object(env_ops, "get_client", return_value=client),

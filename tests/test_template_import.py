@@ -99,19 +99,16 @@ def _patch_s3_import(monkeypatch, objects, *, db_exists=False):
         return_value={
             "template_db": "oduflow_template_1_s3",
             "restore_seconds": 0.2,
+            "manifest": {
+                "version": "18.0.1.0",
+                "major_version": "18.0",
+                "pg_version": "16",
+                "modules": {"base": "18.0.1.0"},
+            },
         }
     )
+    monkeypatch.setattr(system_ops, "restore_import_database", reload_mock)
     monkeypatch.setattr(system_ops, "reload_template", reload_mock)
-    monkeypatch.setattr(
-        system_ops,
-        "_read_template_manifest_from_db",
-        lambda *a, **k: {
-            "version": "18.0.1.0",
-            "major_version": "18.0",
-            "pg_version": "16",
-            "modules": {"base": "18.0.1.0"},
-        },
-    )
     return fake, reload_mock
 
 
@@ -607,6 +604,12 @@ def test_refresh_from_own_files(monkeypatch, tmp_path):
     team, settings = _team_and_settings(tmp_path)
     _fake, reload_mock = _patch_s3_import(monkeypatch, {})
 
+    monkeypatch.setattr(
+        system_ops,
+        "_read_template_manifest_from_db",
+        lambda *args: reload_mock.return_value["manifest"],
+    )
+
     # An external process dropped new files straight into the template dir.
     fs = team.get_template_filestore_path("acme")
     os.makedirs(os.path.join(fs, "ab"))
@@ -718,9 +721,7 @@ def test_different_local_source_with_same_stat_reloads(monkeypatch, tmp_path):
     assert Path(team.get_template_sql_path("acme")).read_bytes() == b"PGDMP new"
 
 
-def test_failed_restore_keeps_live_files_and_invalidates_fingerprint(
-    monkeypatch, tmp_path
-):
+def test_failed_restore_keeps_live_files_and_fingerprint(monkeypatch, tmp_path):
     team, settings = _team_and_settings(tmp_path)
     fake, reload_mock = _patch_s3_import(monkeypatch, _source_objects())
     template_import.import_from_s3_prefix(
@@ -743,7 +744,7 @@ def test_failed_restore_keeps_live_files_and_invalidates_fingerprint(
     assert dump.read_bytes() == old_dump
     assert attachment.read_bytes() == b"file-one"
     metadata = json.loads(Path(team.get_template_metadata_path("acme")).read_text())
-    assert "source_dump_etag" not in metadata
+    assert metadata["source_dump_etag"] == _etag(old_dump)
 
 
 def test_failed_filestore_promotion_restores_old_lower_layer(monkeypatch, tmp_path):
