@@ -531,3 +531,26 @@ class TestParseServiceCommand:
     def test_unbalanced_quote_is_rejected(self):
         with pytest.raises(ValueError, match="Invalid command"):
             parse_service_command("server '/data")
+
+
+def test_template_scratch_names_are_bounded_and_reserved():
+    from oduflow.naming import (
+        TEMPLATE_SCRATCH_DB_RE,
+        get_template_db_name,
+        get_template_scratch_db_name,
+    )
+
+    incoming = get_template_scratch_db_name("shop/main", "import", "import")
+    previous = get_template_scratch_db_name("shop/main", "import", "previous")
+    for name in (incoming, previous):
+        assert name.startswith("oduflow$tpl_")
+        assert TEMPLATE_SCRATCH_DB_RE.fullmatch(name)
+        assert len(name.encode()) <= 63
+    assert incoming != previous
+    assert incoming != get_template_scratch_db_name("shop/other", "import", "import")
+    assert incoming != get_template_scratch_db_name("shop/main", "import_", "import")
+    assert not TEMPLATE_SCRATCH_DB_RE.fullmatch(get_template_db_name("shop", "1"))
+    for stage in ("import", "previous"):
+        assert len(get_template_scratch_db_name("shop", "é" * 24, stage).encode()) <= 63
+    with pytest.raises(ValueError):
+        get_template_scratch_db_name("shop", "1", "other")

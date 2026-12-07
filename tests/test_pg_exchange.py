@@ -80,7 +80,9 @@ def test_no_exchange_without_a_postgres_container(tmp_path):
     )
 
 
-def test_pg_container_gets_the_exchange_mount(tmp_path):
+def test_pg_container_gets_the_exchange_mount(tmp_path, monkeypatch):
+    monkeypatch.setattr(system_ops, "_admit_pg_container", MagicMock())
+
     client = MagicMock()
     client.containers.get.side_effect = docker.errors.NotFound("absent")
     settings = _settings(tmp_path)
@@ -101,8 +103,9 @@ def test_pg_container_gets_the_exchange_mount(tmp_path):
 
 @pytest.mark.parametrize("existing_container", [False, True])
 def test_pg_mount_parents_are_searchable_without_opening_team_data(
-    tmp_path, existing_container
+    tmp_path, existing_container, monkeypatch
 ):
+    monkeypatch.setattr(system_ops, "_admit_pg_container", MagicMock())
     client = MagicMock()
     if existing_container:
         client.containers.get.return_value.status = "running"
@@ -325,6 +328,7 @@ def test_reload_restores_a_staged_dump_from_its_host_path(tmp_path):
         patch.object(system_ops, "_exec_sql", return_value="5"),
         patch.object(system_ops, "_db_exists", return_value=False),
         patch.object(system_ops, "_is_text_dump", return_value=False),
+        patch.object(system_ops, "run_for_output", return_value=b""),
         patch.object(
             system_ops, "ensure_team_tablespace", return_value="oduflow_team_7"
         ),
@@ -441,6 +445,7 @@ def test_reload_does_not_persist_a_dump_owned_by_the_staging_context(tmp_path):
         patch.object(system_ops, "_exec_sql", return_value="5"),
         patch.object(system_ops, "_db_exists", return_value=False),
         patch.object(system_ops, "_is_text_dump", return_value=False),
+        patch.object(system_ops, "run_for_output", return_value=b""),
         patch.object(
             system_ops, "ensure_team_tablespace", return_value="oduflow_team_7"
         ),

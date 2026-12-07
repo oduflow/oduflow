@@ -15,6 +15,7 @@ import os
 import pathlib
 import re
 import secrets
+import shutil
 import socket
 import tempfile
 import threading
@@ -48,6 +49,7 @@ from oduflow import (
     branding,
     connect_tokens,
     env_share,
+    env_tokens,
     feedback,
     fsutil,
     git_ops,
@@ -87,6 +89,7 @@ from oduflow.errors import (
     FlowError,
     NotFoundError,
     PrerequisiteNotMetError,
+    TemplateRestoreError,
 )
 from oduflow.licensing import (
     get_license_checkout_url,
@@ -108,10 +111,9 @@ from oduflow.locking import (
     volume_lock_key,
 )
 from oduflow.naming import (
-    PROD_ENV_PREFIX,
+    is_prod_env_name,
     parse_env_vars,
     parse_service_command,
-    slugify_branch,
     validate_env_hostname,
     validate_env_name,
     validate_template_name,
@@ -616,6 +618,8 @@ def _public_flow_error(e: FlowError, *, context: str = "Dashboard operation") ->
         # Command output can contain tracebacks, filesystem paths, or connection
         # details. Keep it in the server log instead of returning it to browsers.
         logger.error("%s failed: %s", context, e)
+        if isinstance(e, TemplateRestoreError):
+            return branding.rebrand(e.public_message)
         return branding.rebrand(_EXTERNAL_COMMAND_UI_ERROR)
     return _public_error_text(e)
 
@@ -988,10 +992,10 @@ async def _run_exec_pty(
 def _validate_dev_env_name(env_name: str) -> str:
     """Validate a dev environment name without entering production namespace."""
     validate_env_name(env_name)
-    if slugify_branch(env_name).startswith(PROD_ENV_PREFIX):
+    if is_prod_env_name(env_name):
         raise ValueError(
             f"'{env_name}' is a production environment. Use the production "
-            "deployment workflow instead of dev module operations."
+            "deployment workflow instead of the dev environment operations."
         )
     return env_name
 
@@ -1011,6 +1015,21 @@ def _normalize_extra_addons(raw_addons: object) -> dict[str, str]:
         )
         return {}
     return {}
+
+
+def _checked_extra_addons(raw: object) -> dict[str, str]:
+    """A ``{repo_name: branch}`` mapping, validated as it enters.
+
+    The request body and a template's metadata both supply the mapping
+    directly, skipping ``_parse_extra_addons``, so both need the same boundary
+    check: an entry naming a path instead of a repo would be checked out and
+    mounted from outside this team's repositories.
+    """
+    from oduflow.extra_addons import validate_extra_addons
+
+    return validate_extra_addons(
+        {str(k): str(v) for k, v in _normalize_extra_addons(raw).items()}
+    )
 
 
 def _normalize_domain_list(raw: object) -> list[str]:
@@ -1064,7 +1083,9 @@ def _parse_extra_addons(raw: str) -> dict[str, str]:
             raise ValueError(
                 f"Extra addon '{item}' must include a branch (e.g. '{item}:19.0')."
             )
-    return result
+    from oduflow.extra_addons import validate_extra_addons
+
+    return validate_extra_addons(result)
 
 
 def _guide_title(filepath: str) -> str:
@@ -2323,7 +2344,6 @@ def _build_routes(
             return _error_response(e)
         try:
             settings = get_settings()
-            activity.touch(team, branch)
             result = env_ops.recreate_environment(
                 settings, team, branch, allow_host_paths=False
             )
@@ -2512,7 +2532,12 @@ def _build_routes(
                 status_code=400,
             )
         try:
-            env_name = validate_env_name(env_name)
+            # _validate_dev_env_name, not validate_env_name: this route is the
+            # dashboard's dev create path, so it must refuse the production
+            # namespace the same way the MCP tool does — a name such as
+            # "prod/erp" derives the production's own container, workspace and
+            # database.
+            env_name = _validate_dev_env_name(env_name)
             # Validated here as well as in create_environment: rejecting a bad
             # DNS label before the lock is taken keeps the message immediate
             # and starts no work that has to be unwound.
@@ -2633,7 +2658,7 @@ def _build_routes(
             settings = get_settings()
             extra_dict = None
             if isinstance(extra_addons_raw, dict):
-                extra_dict = extra_addons_raw or None
+                extra_dict = _checked_extra_addons(extra_addons_raw) or None
             elif isinstance(extra_addons_raw, str) and extra_addons_raw.strip():
                 extra_dict = _parse_extra_addons(extra_addons_raw.strip()) or None
             template_env_vars: dict[str, str] = {}
@@ -2651,7 +2676,10 @@ def _build_routes(
                     if extra_dict is None:
                         raw = metadata.get("extra_addons")
                         if raw:
-                            extra_dict = _normalize_extra_addons(raw) or None
+                            # Validated like the request's own mapping: the MCP
+                            # create path checks the template's extras too (it
+                            # re-parses them), so this one must not be the gap.
+                            extra_dict = _checked_extra_addons(raw) or None
                     if not auto_install_raw:
                         auto_install_raw = metadata.get("auto_install_modules", "")
                     template_env_vars = system_ops._template_env_vars(
@@ -3346,7 +3374,9 @@ def _build_routes(
     ) -> tuple[TeamSettings, dict[str, object]]:
         return import_tokens.load_token(get_settings(), _import_token_value(request))
 
-    def _import_progress(team: TeamSettings, template_name: str) -> dict[str, object]:
+    def _import_progress(
+        team: TeamSettings, template_name: str, token: str
+    ) -> dict[str, object]:
         """Derive resumable upload progress from the import staging directory.
 
         Before promotion, live template files are deliberately ignored so an
@@ -3361,6 +3391,12 @@ def _build_routes(
         filestore_promoted = os.path.isfile(
             os.path.join(staging, ".filestore-promoted")
         )
+        receipt = system_ops.import_publication_receipt(staging, token)
+        if os.path.isfile(receipt):
+            with open(receipt) as f:
+                published = json.load(f)
+            promoted = True
+            filestore_promoted = published.get("filestore") == "imported"
         live_dir = team.get_template_dir(template_name)
         staged_meta = os.path.join(staging, "metadata.json")
         staged_dump = os.path.join(staging, "dump.sql.gz")
@@ -3531,7 +3567,13 @@ def _build_routes(
     def api_import_status(request: Request) -> JSONResponse:
         try:
             team, record = _resolve_import_token(request)
-            progress = _import_progress(team, str(record["template_name"]))
+            name = str(record["template_name"])
+            if system_ops.template_publication_pending(team, name):
+                with _template_locks(
+                    team, name, operation="recover_import", team_wide=True
+                ):
+                    system_ops.recover_template_publication(get_settings(), team, name)
+            progress = _import_progress(team, name, str(record["token"]))
         except FlowError as e:
             return _error_response(e)
         except ValueError as e:  # invalid template name
@@ -3954,18 +3996,6 @@ def _build_routes(
                 {"ok": False, "error": "without_filestore must be 1 or 0."},
                 status_code=400,
             )
-        try:
-            progress = _import_progress(team, template_name)
-        except ValueError as e:  # invalid template name
-            return _error_text_response(e)
-        if not progress["manifest"] or not progress["dump"]:
-            return JSONResponse(
-                {
-                    "ok": False,
-                    "error": "Manifest and SQL dump must be uploaded before finalize.",
-                },
-                status_code=400,
-            )
         # Team lock: unlike the pull-based import, finalize can promote into an
         # existing template and so remounts live environments' overlays. The
         # uploads that precede it stay lock-free — only this swap is team-wide.
@@ -3986,8 +4016,12 @@ def _build_routes(
                         or import_tokens.ADDON_ERROR_POLICY_STRICT
                     ),
                     without_filestore=without_filestore,
+                    token=str(record["token"]),
                 )
                 import_tokens.invalidate(team, str(record["token"]))
+                shutil.rmtree(
+                    team.get_import_staging_dir(template_name), ignore_errors=True
+                )
             return JSONResponse({"ok": True, "result": result})
         except FlowError as e:
             return _error_response(e)
@@ -5243,6 +5277,11 @@ def _build_routes(
             return JSONResponse({"ok": True, "result": summary})
         except FlowError as e:
             return _error_response(e)
+        except ValueError as e:
+            # An unusable repo name (not a path component) is refused by
+            # extra_addons itself: deliberate input validation, so answer 400
+            # like the sibling repo routes instead of masking it as a 500.
+            return _error_text_response(e)
         except Exception:
             logger.exception("Unexpected error in api_extra_repo_pull")
             return JSONResponse(
@@ -5365,6 +5404,8 @@ def _build_routes(
             return JSONResponse({"ok": True, "result": result})
         except FlowError as e:
             return _error_response(e)
+        except ValueError as e:
+            return _error_text_response(e)
         except Exception:
             logger.exception("Unexpected error in api_extra_repo_protect")
             return JSONResponse(
@@ -5381,6 +5422,8 @@ def _build_routes(
             return JSONResponse({"ok": True, "result": result})
         except FlowError as e:
             return _error_response(e)
+        except ValueError as e:
+            return _error_text_response(e)
         except Exception:
             logger.exception("Unexpected error in api_extra_repo_unprotect")
             return JSONResponse(
@@ -5397,6 +5440,8 @@ def _build_routes(
             return JSONResponse({"ok": True, "result": {"deleted": name}})
         except FlowError as e:
             return _error_response(e)
+        except ValueError as e:
+            return _error_text_response(e)
         except Exception:
             logger.exception("Unexpected error in api_extra_repo_delete")
             return JSONResponse(
@@ -5747,7 +5792,7 @@ def _build_routes(
             # The MCP endpoint is advertised on the same public origin as share
             # links: the team's own hostname in traefik mode, and the actual
             # request origin (including an upstream tunnel) in port mode.
-            base = _public_base_url(request, settings, team)
+            base = env_share.dashboard_base_url(settings, team, str(request.base_url))
             url = f"{base}/mcp/{quote(branch, safe='/')}"
             return JSONResponse(
                 {"ok": True, "result": {"url": url, "token": token}},
@@ -5761,16 +5806,6 @@ def _build_routes(
                 {"ok": False, "error": "Internal server error."}, status_code=500
             )
 
-    def _public_base_url(
-        request: Request, settings: Settings, team: TeamSettings
-    ) -> str:
-        """Origin share links and MCP endpoints should be opened on. In traefik
-        mode that is the team's own hostname (the env pages are served there);
-        port mode keeps the configured base or the request's own."""
-        if settings.routing_mode == "traefik":
-            return f"{settings.public_scheme_for(team)}://{team.hostname}"
-        return str(request.base_url).rstrip("/")
-
     def _share_payload(
         request: Request,
         settings: Settings,
@@ -5780,11 +5815,10 @@ def _build_routes(
     ) -> dict[str, Any]:
         if not record:
             return {"shared": False, "url": None, "created_at": None}
-        page = ui_scope.PAGE_PREFIX + quote(branch, safe="/")
-        key = quote(str(record["secret"]), safe="")
+        base = env_share.dashboard_base_url(settings, team, str(request.base_url))
         return {
             "shared": True,
-            "url": f"{_public_base_url(request, settings, team)}{page}?key={key}",
+            "url": env_share.share_url(base, branch, str(record["secret"])),
             "created_at": record.get("created_at"),
         }
 
@@ -5995,10 +6029,9 @@ def _build_routes(
             400,
             "This sign-in link is no longer valid",
             [
-                "A sign-in link works once and only for a few minutes after it "
-                "is created. This one has already been used, has expired, or "
-                "was opened on a different address than the one it was made "
-                "for.",
+                "This link may have already been used the allowed number of times, "
+                "expired, or been invalidated by a server restart. Check that "
+                "you opened it on the original environment address.",
                 "To sign in, go back to where you got the link and ask for a new one.",
             ],
         )
@@ -6006,7 +6039,7 @@ def _build_routes(
     def _connect_signed_in(request: Request, sid: str) -> Response:
         # Same-host redirect: a relative Location keeps whatever scheme and
         # host the browser really reached us on, with no header interpretation
-        # — the one-time token is already consumed, so a wrong absolute scheme
+        # — the token may already be spent, so a wrong absolute scheme
         # (e.g. a terminator that doesn't send X-Forwarded-Proto) would leave
         # the user with a dead link.
         response: Response = RedirectResponse("/web", status_code=303)
@@ -6027,9 +6060,17 @@ def _build_routes(
         team: TeamSettings,
         grant: connect_tokens.LinkGrant,
         token: str,
+        env_host: str,
     ) -> str:
         """Blocking half of a link redemption: wake, mint, wait. Returns the sid."""
         env_name = grant.env_name
+        if (
+            grant.env_token is not None
+            and env_tokens.get(team, env_name) != grant.env_token
+        ):
+            # Deleted or renamed by another process (`oduflow call`), which
+            # cannot reach this process's token store.
+            raise NotFoundError("The original environment no longer exists")
         with contextlib.suppress(Exception):  # activity tracking is best-effort
             activity.touch(team, env_name)
         # Stopped is a routine state under auto-stop, and the link may be opened
@@ -6037,18 +6078,26 @@ def _build_routes(
         woke = env_ops.ensure_running(settings, env_name, team)
         if woke:
             activity.mark_started(team, env_name)
-        result = odoo_ops.connect_as_user(settings, team, env_name, grant.user)
-        # A session now exists, so the link is spent — here, not after the wait
-        # below, so that nothing which interrupts the wait can leave a token
-        # able to mint a second one.
-        connect_tokens.discard(token)
+        result = odoo_ops.connect_as_user(
+            settings, team, env_name, grant.user, expected_uid=grant.uid
+        )
+        if str(result["uid"]) != str(grant.uid):
+            raise NotFoundError("The original user no longer matches this link")
+        if result["cookie_domain"].lower() != env_host.lower():
+            # The environment moved to another hostname. Its session must not
+            # reach whatever answers on the old one now.
+            raise NotFoundError("The environment no longer answers on this host")
+        connect_tokens.record_link_use(token)
         if woke:
             # The container is up but Odoo's HTTP server is still booting;
             # redirecting now would land the person on a gateway error. Past the
             # bound, send them anyway — a reload fixes it and they are signed in.
-            env_ops.wait_for_odoo_ready(
-                settings, team, env_name, timeout=_CONNECT_READY_WAIT_SECONDS
-            )
+            # A wait that fails outright is no different: the use is spent, so an
+            # error page promising a retry would be wrong.
+            with contextlib.suppress(Exception):
+                env_ops.wait_for_odoo_ready(
+                    settings, team, env_name, timeout=_CONNECT_READY_WAIT_SECONDS
+                )
         return str(result["sid"])
 
     async def _connect_redeem(request: Request, env_host: str) -> Response:
@@ -6064,8 +6113,25 @@ def _build_routes(
         team = settings.teams.get(grant.team_id) if grant else None
         if grant is None or team is None:
             return _connect_invalid()
-        try:
+
+        def redeem() -> str | None:
+            # Keep the lock in the minting thread even if the request is cancelled.
             locks.acquire_env(grant.env_name, team.team_id, operation="connect_link")
+            try:
+                if connect_tokens.peek_link(token, env_host) is None:
+                    return None
+                return _mint_for_link(settings, team, grant, token, env_host)
+            except NotFoundError:
+                connect_tokens.discard(token)
+                raise
+            finally:
+                locks.release_env(grant.env_name)
+
+        try:
+            sid = await _offload(redeem)
+            if sid is None:
+                return _connect_invalid()
+            return _connect_signed_in(request, sid)
         except BusyError:
             return _connect_page(
                 409,
@@ -6074,24 +6140,14 @@ def _build_routes(
                     "Another operation is running on this environment right "
                     "now, so you cannot be signed in yet.",
                     "Your link has not been used up. This page tries again "
-                    "every few seconds until the link expires; you can also try "
+                    "every few seconds while the link is valid; you can also try "
                     "now.",
                 ],
                 token=token,
                 button="Try again",
                 auto_ms=_CONNECT_RETRY_MS,
             )
-        try:
-            # Every redemption of this token holds this lock, so re-reading it
-            # here makes the link single-use: a second tab that waited for the
-            # lock finds it gone.
-            if connect_tokens.peek_link(token, env_host) is None:
-                return _connect_invalid()
-            sid = await _offload(_mint_for_link, settings, team, grant, token)
-            return _connect_signed_in(request, sid)
         except NotFoundError:
-            # Not transient: the environment or the user is gone.
-            connect_tokens.discard(token)
             return _connect_page(
                 404,
                 "This sign-in link can no longer be used",
@@ -6131,13 +6187,11 @@ def _build_routes(
                 token=token,
                 button="Try again",
             )
-        finally:
-            locks.release_env(grant.env_name)
 
     async def api_connect_land(request: Request) -> Response:
         """Connect As landing, served ON the env host (Traefik routes it here).
 
-        No dashboard session is required or present on this host; the one-time
+        No dashboard session is required or present on this host; the host-bound
         token is the sole credential. It is one of two kinds (see
         :mod:`oduflow.connect_tokens`):
 
@@ -6163,7 +6217,7 @@ def _build_routes(
                     f"You are being signed in to <code>{html.escape(env_host)}</code> "
                     f"as <code>{html.escape(grant.login)}</code>.",
                 ],
-                fine_print="If nothing happens, press Continue. This link works once.",
+                fine_print="If nothing happens, press Continue.",
                 token=token,
                 button="Continue",
                 auto_ms=_CONNECT_AUTO_MS,

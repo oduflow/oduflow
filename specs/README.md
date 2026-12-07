@@ -106,7 +106,9 @@ precursors).
 | [0083](0083-configurable-config-dir.md) | 2026-11-09 | Config dir made configurable (`[storage].etc_dir`, default: the loaded TOML's directory) so Docker-out-of-Docker bind sources resolve on the host; mirror/push/PGDATA alternatives rejected |
 | [0084](0084-service-only-stacks.md) | 2026-11-18 | Service-only Stacks and explicit cluster selection for service databases |
 | [0085](0085-repository-image-builds.md) | 2026-11-19 | Image builds from a repository URL without an environment, BuildKit, registry-less builds and `build` on Stack services |
-| [0086](0086-mcp-connect-link.md) | 2026-11-19 | One-time browser sign-in links over MCP (`connect_link`): session minted at redemption, GET changes nothing, link spent only by a successful sign-in; credentials scrubbed from tool-result and access logs |
+| [0086](0086-mcp-connect-link.md) | 2026-11-19 | Browser sign-in links over MCP (`connect_link`), one-time by default: session minted at redemption, GET changes nothing, a use spent only by a successful sign-in; credentials scrubbed from tool-result and access logs |
+| [0087](0087-pgvector-default-image.md) | 2026-12-05 | pgvector in the default PostgreSQL image: superuser provisions `vector` into empty databases only, restores filter just the extension comment, template imports validate then swap |
+| [0088](0088-loopback-access-to-traefik-environments.md) | 2026-11-23 | Stable loopback ports for host-local agents alongside public Traefik environment URLs |
 
 ## Design docs
 

@@ -16,7 +16,7 @@ import pytest
 from starlette.applications import Starlette
 from starlette.testclient import TestClient
 
-from oduflow import connect_tokens
+from oduflow import connect_tokens, env_tokens
 from oduflow.errors import (
     ExternalCommandError,
     NotFoundError,
@@ -54,12 +54,13 @@ def _client(settings, locks=None):
     return TestClient(app)
 
 
-def _issue(user="", login="boss@acme.com", team_id="1", host=_ENV_HOST):
+def _issue(user="", login="boss@acme.com", team_id="1", host=_ENV_HOST, **limits):
     return connect_tokens.issue_link(
         host,
         connect_tokens.LinkGrant(
-            team_id=team_id, env_name="18.0", user=user, login=login
+            team_id=team_id, env_name="18.0", user=user, login=login, uid=2
         ),
+        **limits,
     )
 
 
@@ -188,6 +189,8 @@ def test_post_mints_for_the_granted_user_and_signs_in(tmp_path):
     # link carries the caller's selector, never a guessed 'admin' login.
     assert r.connect.call_args.args[1].team_id == "1"
     assert r.connect.call_args.args[2:] == ("18.0", "")
+    # ...and must still lead to the user it led to when the link was created.
+    assert r.connect.call_args.kwargs == {"expected_uid": 2}
     r.touch.assert_called_once()
     # Already running: nothing to start, nothing to wait for.
     r.mark_started.assert_not_called()
@@ -298,7 +301,7 @@ def test_redemption_holds_the_environment_lock(tmp_path):
     client = _client(_settings(tmp_path), locks)
     seen = []
 
-    def _mint(*args):
+    def _mint(*args, **kwargs):
         # A second operation on the environment is turned away meanwhile.
         try:
             locks.acquire_env("18.0", "1", operation="probe")
@@ -329,7 +332,7 @@ def test_stopped_environment_is_started_and_waited_for(tmp_path):
 
     with _Redemption(running=False) as r:
         r.ensure_running.side_effect = lambda *a: order.append("start") or True
-        r.connect.side_effect = lambda *a: order.append("mint") or dict(_MINT)
+        r.connect.side_effect = lambda *a, **kw: order.append("mint") or dict(_MINT)
         r.wait_ready.side_effect = _wait
         resp = _land(client, token, "POST")
 
@@ -340,6 +343,14 @@ def test_stopped_environment_is_started_and_waited_for(tmp_path):
     assert order == ["start", "mint", ("wait", None)]
     assert r.ensure_running.call_args.args[1] == "18.0"
     r.mark_started.assert_called_once()
+
+
+def test_failed_wait_still_signs_in(tmp_path):
+    """The use is already spent, so a retry page would be a dead end."""
+    with _Redemption(running=False) as r:
+        r.wait_ready.side_effect = OSError("no CA bundle")
+        resp = _land(_client(_settings(tmp_path)), _issue(), "POST")
+    assert resp.status_code == 303
 
 
 def test_slow_odoo_start_still_signs_in(tmp_path):
@@ -509,3 +520,78 @@ def test_landing_is_public_but_token_gated(tmp_path):
             follow_redirects=False,
         )
     assert resp.status_code == 303
+
+
+def test_concurrent_last_use(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    client = _client(_settings(tmp_path))
+    token = _issue(max_uses=2)
+    mint_started, release_mint = Event(), Event()
+
+    def mint(*args, **kwargs):
+        mint_started.set()
+        assert release_mint.wait(5)
+        return dict(_MINT)
+
+    with _Redemption() as r, ThreadPoolExecutor(max_workers=1) as pool:
+        assert _land(client, token, "POST").status_code == 303
+        r.connect.side_effect = mint
+        pending = pool.submit(_land, client, token, "POST")
+        try:
+            assert mint_started.wait(5)
+            assert _land(client, token, "POST").status_code == 409
+        finally:
+            release_mint.set()
+        assert pending.result().status_code == 303
+        assert _land(client, token, "POST").status_code == 400
+        assert r.connect.call_count == 2
+
+
+def test_reassigned_login_retires_link(tmp_path):
+    client = _client(_settings(tmp_path))
+    token = _issue(max_uses=0, expires_in=0)
+    with _Redemption(mint={"return_value": dict(_MINT, uid="42")}):
+        response = _land(client, token, "POST")
+        assert response.status_code == 404
+        assert "set-cookie" not in response.headers
+        assert _land(client, token).status_code == 400
+
+
+def test_environment_replaced_by_another_process_retires_link(tmp_path):
+    """`oduflow call delete_environment` cannot reach this process's store."""
+    settings = _settings(tmp_path, data_dir=str(tmp_path))
+    team = settings.teams["1"]
+    client = _client(settings)
+    token = connect_tokens.issue_link(
+        _ENV_HOST,
+        connect_tokens.LinkGrant(
+            team_id="1",
+            env_name="18.0",
+            user="",
+            login="admin",
+            uid=2,
+            env_token=env_tokens.create_or_get(team, "18.0"),
+        ),
+        expires_in=0,
+        max_uses=0,
+    )
+    with _Redemption() as r:
+        assert _land(client, token, "POST").status_code == 303
+        env_tokens.remove(team, "18.0")
+        env_tokens.create_or_get(team, "18.0")
+        assert _land(client, token, "POST").status_code == 404
+        assert _land(client, token).status_code == 400
+        assert r.connect.call_count == 1
+
+
+def test_session_never_reaches_a_host_the_environment_left(tmp_path):
+    client = _client(_settings(tmp_path))
+    token = _issue(max_uses=0, expires_in=0)
+    moved = dict(_MINT, cookie_domain="renamed.dev.example.com")
+    with _Redemption(mint={"return_value": moved}):
+        response = _land(client, token, "POST")
+        assert response.status_code == 404
+        assert "set-cookie" not in response.headers
+        assert _land(client, token).status_code == 400

@@ -193,6 +193,8 @@ def _patch(monkeypatch, fake, *, reload_fails=False):
     monkeypatch.setattr("oduflow.docker_ops.client.get_client", lambda: MagicMock())
     monkeypatch.setattr(system_ops, "_db_exists", lambda *a, **k: False)
     monkeypatch.setattr(system_ops, "check_db_quota", lambda *a, **k: None)
+    monkeypatch.setattr(system_ops, "_discard_import_database", lambda *a, **k: None)
+    monkeypatch.setattr(system_ops, "_exec_sql", lambda *a, **k: "")
     monkeypatch.setattr(
         "oduflow.docker_ops.env_ops.remount_template_overlays",
         lambda *a, **k: _remount(),
@@ -205,16 +207,15 @@ def _patch(monkeypatch, fake, *, reload_fails=False):
     )
     monkeypatch.setattr(
         system_ops,
-        "reload_template",
+        "restore_import_database",
         MagicMock(
             side_effect=RuntimeError("restore blew up") if reload_fails else None,
-            return_value={"template_db": "tpl", "restore_seconds": 0.3},
+            return_value={
+                "template_db": "tpl",
+                "manifest": {"version": "18.0.1.0", "major_version": "18.0"},
+                "restore_seconds": 0.3,
+            },
         ),
-    )
-    monkeypatch.setattr(
-        system_ops,
-        "_read_template_manifest_from_db",
-        lambda *a, **k: {"version": "18.0.1.0", "major_version": "18.0"},
     )
 
 
@@ -393,3 +394,18 @@ def test_import_template_routes_on_the_key(monkeypatch, env, source, expected):
     system_ops.import_template(settings, team, source=source, template_name="acme")
 
     assert called == [expected]
+
+
+def test_a_failed_zip_restore_reuses_the_extracted_backup(monkeypatch, env):
+    team, settings = env
+    fake = _FakeS3(_backup_zip(_DEFAULT_MEMBERS))
+    _patch(monkeypatch, fake, reload_fails=True)
+    args = {"url": "s3://bucket/backup.zip", "template_name": "acme"}
+    with pytest.raises(RuntimeError, match="restore blew up"):
+        template_import.import_from_s3_archive(settings, team, **args)
+
+    _patch(monkeypatch, fake)
+    result = template_import.import_from_s3_archive(settings, team, **args)
+    assert fake.downloads == ["backup.zip"]
+    assert result["downloaded_files"] == 0
+    assert result["reused_files"] == 1

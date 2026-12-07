@@ -232,6 +232,12 @@ def test_snapshot_import_refresh_and_recreate(local_checkout, overlay):
     original, store_name = _attachment(*source, attachment_id)
     assert original == baseline
 
+    odoo_ops.run_db_query(
+        *source,
+        "CREATE TABLE embedding_probe (embedding public.vector(1536)); "
+        "CREATE INDEX embedding_probe_idx ON embedding_probe USING hnsw (embedding public.vector_l2_ops); "
+        "INSERT INTO embedding_probe VALUES (array_fill(1, ARRAY[1536])::public.vector);",
+    )
     saved = system_ops.publish_env_as_template(*source, "saved")
     assert not saved["remount_failures"], saved
     assert (
@@ -247,6 +253,11 @@ def test_snapshot_import_refresh_and_recreate(local_checkout, overlay):
     assert profiles["saved"]["db_loaded"] and profiles["imported"]["db_loaded"]
     assert profiles["imported"]["use_overlay"] is overlay
     _create(*clone, checkout, template="imported")
+    assert odoo_ops.run_db_query(
+        *clone,
+        "SELECT vector_dims(embedding) AS dims, to_regclass('embedding_probe_idx') AS idx "
+        "FROM embedding_probe",
+    )["output"].splitlines() == ["dims,idx", "1536,embedding_probe_idx"]
     store = Path(env_ops.get_environment_info(*clone)["workspace"]) / "filestore"
     assert store.is_mount() is overlay
     token = env_ops.get_env_token(*clone)

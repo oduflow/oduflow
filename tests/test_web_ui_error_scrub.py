@@ -14,7 +14,7 @@ from unittest.mock import patch
 from starlette.applications import Starlette
 from starlette.testclient import TestClient
 
-from oduflow.errors import ExternalCommandError
+from oduflow.errors import ExternalCommandError, TemplateRestoreError
 from oduflow.locking import LockManager
 from oduflow.settings import Settings, TeamSettings
 from oduflow.web_ui import mount_web_ui
@@ -73,3 +73,22 @@ def test_delete_external_command_error_does_not_leak_output(tmp_path, caplog):
     }
     assert secret not in resp.text
     assert secret in caplog.text
+
+
+def test_template_import_displays_schema_error_without_dump_contents(tmp_path):
+    settings = _open_settings(tmp_path)
+    app = Starlette()
+    mount_web_ui(app, lambda: settings, LockManager())
+    client = TestClient(app)
+    diagnostic = 'PostgreSQL restore failed: relation "ir_model" does not exist.'
+    with patch(
+        "oduflow.web_ui.system_ops.import_template",
+        side_effect=TemplateRestoreError(
+            "psql", 1, "private dump contents", diagnostic
+        ),
+    ):
+        response = client.post(
+            "/api/templates/import-from-odoo",
+            json={"source": "s3://example/backup.zip", "template_name": "demo"},
+        )
+    assert response.json() == {"ok": False, "error": diagnostic}

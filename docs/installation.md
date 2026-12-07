@@ -167,10 +167,30 @@ output, including under `--force`.
 
 Oduflow supports PostgreSQL 15, 16 and 17; Odoo 20 needs 16 or newer, and the
 `postgres:18` images use a different data layout. New installations use
-`postgres:16`. An existing cluster keeps its major version until you raise
+`pgvector/pgvector:0.8.7-pg16-trixie`. An existing cluster keeps its major version until you raise
 `[database].image`: a newer default never upgrades a cluster. If
 `oduflow.toml` has no `image` key while a cluster holds older data, startup
 asks you to set the key explicitly, to keep the cluster or to upgrade it.
+
+For an existing development or production volume, use an image with the same
+collation versions as the volume. Recreated PostgreSQL containers check the
+catalog's recorded and actual database collation versions before joining the
+application networks. If you initialized the volume with Bookworm, pin a
+compatible image in `[database].image`, such as
+`pgvector/pgvector:0.8.7-pg16-bookworm`. A planned change of collation
+requires rebuilding affected objects before refreshing their recorded
+versions. Oduflow keeps the version recorded by PostgreSQL.
+
+Managed restores support pgvector in schema `public`. If an archive declares
+the extension in another schema, move it to `public` on the source
+database and take a new dump. Ordinary dumps, including dumps containing a
+table called `public.vector`, restore without preinstalling pgvector.
+
+To replace a published template and keep a recoverable copy of its files,
+import from an Odoo.sh upload, an S3 source or a local path outside the
+published template. When refreshing from the template's own directory,
+Oduflow can roll back its database and metadata changes. Files previously
+overwritten by an external sync are already the refresh inputs.
 
 Both clusters are upgraded together. Prepare the server first:
 
@@ -188,9 +208,10 @@ Both clusters are upgraded together. Prepare the server first:
 
 On startup, before changing anything, Oduflow checks that no environment
 remains, that the clusters hold only databases it can restore, that the new
-image provides every extension those databases use and marks the ones in
-production and service databases as trusted, and that there is room for the
-dumps. It then stops services and production Odoo containers, and dumps
+image provides every extension those databases use, and that there is room for
+the dumps. For production and service databases, the target image must mark
+extensions installed by a scoped role as trusted. Oduflow prepares pgvector
+itself when it was installed in `public` on the source. It then stops services and production Odoo containers, and dumps
 service databases and production databases (including productions deleted
 with their data kept) together with all PostgreSQL roles and their passwords.
 With `[backup]` configured, it then deletes the old WAL-G archive. Only then
@@ -208,8 +229,9 @@ credentials file, never by the superuser: restoring a database runs what its
 content defines, and the old cluster may run a PostgreSQL release in which
 dumping one could too. The superuser dumps only the roles, and recreates only
 the database itself (locale, tablespace, `ALTER DATABASE` settings, privileges
-on the database), making that role its owner. Everything inside ends up owned
-by that role, and privileges are restored as recorded. Three consequences are
+on the database) and its managed `vector` extension when present. The scoped
+role owns the database and restored application objects. Privileges are
+restored as recorded. Three consequences are
 checked before anything is changed:
 
 - an extension that only a superuser may create (for example `postgis` or
@@ -332,7 +354,7 @@ mode = "port"               # "port" (direct host port) | "traefik" (reverse pro
 [database]
 user = "odoo"               # PostgreSQL user for the shared database container
 # password = "..."          # auto-generated on first launch; set explicitly to override
-image = "postgres:16"       # PostgreSQL Docker image (15-17; a newer major upgrades)
+image = "pgvector/pgvector:0.8.7-pg16-trixie"  # PostgreSQL Docker image (15-17; a newer major upgrades)
 
 # ── Storage ───────────────────────────────────────────
 [storage]
@@ -447,7 +469,7 @@ port_range = [50000, 50100]          # port range for Odoo containers [start, en
 | `[routing].mode` | `port` | `port` — direct host port mapping; `traefik` — reverse proxy with auto-HTTPS |
 | `[routing].acme_email` | *(empty)* | Let's Encrypt email for TLS certificates. Required when `mode = "traefik"` and `tls = true` |
 | `[routing].tls` | `true` | Traefik only. `true`: Traefik terminates TLS (:443, HTTP→HTTPS redirect, Let's Encrypt). `{}`: HTTPS on :443 with the default certificate (self-signed unless supplied), redirect, no ACME/email requirement. `false`: plain HTTP on :80 only, no redirect/ACME — for a TLS-terminating upstream (e.g. a Cloudflare tunnel). Public URLs stay `https://` either way unless `public_scheme` says otherwise |
-| `[routing].public_scheme` | *(derived)* | Scheme of every URL Oduflow hands out (dashboard links, MCP endpoints, share links, reported environment/service URLs). Derived by default: `https` in traefik mode, `http` in port mode. Set to `http` alongside `tls = false` when **nothing** terminates TLS in front — this also stops Traefik trusting inbound `X-Forwarded-*` on :80 (unless a per-team override still resolves to `https`). Overridable per team with `[team.X] public_scheme` |
+| `[routing].public_scheme` | *(derived)* | Scheme of public URLs Oduflow hands out (dashboard links, MCP endpoints, share links, reported environment/service URLs). Derived by default: `https` in traefik mode, `http` in port mode. Set to `http` alongside `tls = false` when **nothing** terminates TLS in front — this also stops Traefik trusting inbound `X-Forwarded-*` on :80 (unless a per-team override still resolves to `https`). Overridable per team with `[team.X] public_scheme` |
 
 ### Database settings
 
@@ -455,7 +477,7 @@ port_range = [50000, 50100]          # port range for Odoo containers [start, en
 |---|---|---|
 | `[database].user` | `odoo` | PostgreSQL user for the shared database container |
 | `[database].password` | *(generated)* | PostgreSQL password. The bundled config omits it and one is auto-generated on first launch; set explicitly to override |
-| `[database].image` | `postgres:16` | PostgreSQL Docker image for both the development and production clusters: PostgreSQL 15, 16 or 17. A newer major than a cluster's data upgrades it on the next start (see [Upgrading PostgreSQL](#upgrading-postgresql)); an older one is refused |
+| `[database].image` | `pgvector/pgvector:0.8.7-pg16-trixie` | PostgreSQL Docker image for both the development and production clusters: PostgreSQL 15, 16 or 17. A newer major than a cluster's data upgrades it on the next start (see [Upgrading PostgreSQL](#upgrading-postgresql)); an older one is refused |
 
 ### Storage settings
 

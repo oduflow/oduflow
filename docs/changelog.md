@@ -5,6 +5,8 @@
 ### Features
 
 - **Per-team auto-stop** — `[team.X] auto_stop_hours` overrides `[lifecycle].auto_stop_hours` for one team (unset = global value, `0` = never auto-stop that team's environments). It is also editable per team in the Server settings console, and the auto-stop log now names the team and the hours actually applied.
+- New Odoo databases and imported templates support pgvector with the default PostgreSQL 16 image. New environments cloned from an older template inherit its extensions. S3 import and Odoo.sh finalization report a missing pgvector package. After a failed Odoo.sh restore, retry finalization with the existing upload.
+- **Existing databases.** Connect to the target database as its PostgreSQL administrator and run `CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public;`. To enable it in future clones of an existing template, run the command in that template database. If the running image lacks pgvector, use a pgvector image matching the cluster’s PostgreSQL major and distribution, then recreate the database container with its original data volume and tablespace mounts. Restarting Oduflow alone keeps the existing container.
 
 ## v1.95.0
 

@@ -30,7 +30,7 @@ from oduflow.errors import (
     NotFoundError,
 )
 from oduflow.locking import prod_lock_key
-from oduflow.naming import sanitize_repo_url, validate_env_name
+from oduflow.naming import is_prod_env_name, sanitize_repo_url, validate_env_name
 from oduflow.service_runtime import normalize_runtime
 from oduflow.settings import Settings, TeamSettings
 from oduflow.stack_loader import (
@@ -576,7 +576,15 @@ def build_plan(
         actual_env = environments.get(desired_env.name)
         env_resource = "environment"
         target_needs_create = actual_env is None
-        if actual_env is None:
+        if actual_env is None and is_prod_env_name(desired_env.name):
+            actions.append(
+                PlanAction(
+                    "conflict",
+                    env_resource,
+                    f"environment name '{desired_env.name}' is reserved for production",
+                )
+            )
+        elif actual_env is None:
             actions.append(PlanAction("create", env_resource, desired_env.name))
             if desired_env.template is not None:
                 templates = {

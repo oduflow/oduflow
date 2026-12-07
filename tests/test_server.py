@@ -464,7 +464,8 @@ class TestCreateEnvironmentTool:
     @patch("oduflow.docker_ops.env_ops.create_environment")
     def test_create(self, mock_create, mock_adopt):
         mock_create.return_value = {
-            "url": "http://localhost:50000",
+            "url": "https://main.dev.example.com",
+            "local_url": "http://127.0.0.1:50000",
             "odoo_container": "oduflow-main-odoo",
             "database": "oduflow_1_main",
             "workspace": "/tmp/ws",
@@ -476,6 +477,8 @@ class TestCreateEnvironmentTool:
             repo_url="https://8.8.8.8/repo.git",
             odoo_image="odoo:17.0",
         )
+        assert "URL: https://main.dev.example.com" in result
+        assert "Local URL (Docker host): http://127.0.0.1:50000" in result
         assert "Environment provisioned successfully!" in result
         assert "Database: oduflow_1_main" in result
         assert "Template: none (init from scratch)" in result
@@ -800,6 +803,93 @@ class TestDeleteEnvironmentTool:
         )
         with pytest.raises(ToolError, match="does not exist"):
             _call_tool("delete_environment", env_name="firewall")
+
+
+class TestShareEnvironment:
+    @pytest.fixture(autouse=True)
+    def isolate_locks(self, tmp_path, monkeypatch):
+        from oduflow import server
+
+        monkeypatch.setattr(server._locks, "lock_dir", str(tmp_path / ".locks"))
+
+    @pytest.mark.parametrize(
+        ("routing_mode", "origin"),
+        [("traefik", "https://team.example"), ("port", "http://dashboard:8000")],
+    )
+    def test_existing_team_link(
+        self, tmp_path, monkeypatch, caplog, routing_mode, origin
+    ):
+        from oduflow import env_share, server
+
+        settings = replace(TEST_SETTINGS, routing_mode=routing_mode)
+        team = replace(TEST_TEAM, data_dir=str(tmp_path), hostname="team.example")
+        monkeypatch.setattr(server, "_settings", settings)
+        name = "feature/demo"
+        with (
+            patch.object(server, "_resolve_team", return_value=team),
+            patch.object(server, "get_http_request") as request,
+            patch.object(server.env_ops, "require_environment") as require,
+            caplog.at_level(logging.INFO, logger="oduflow"),
+        ):
+            request.return_value.base_url = "http://dashboard:8000/"
+            result = _call_tool("share_environment", env_name=name)
+            assert result == _call_tool("share_environment", env_name=name)
+        require.assert_called_with(settings, team, name)
+        secret = env_share.get(team, name)["secret"]
+        assert result == {"url": f"{origin}/env/feature/demo?key={secret}"}
+        assert "[share_environment] ->" in caplog.text
+        assert secret not in caplog.text
+
+    @pytest.mark.parametrize(
+        ("name", "label", "message"),
+        [
+            ("feature-x", "feature/x", "does not exist"),
+            # A name that folds into the production namespace is refused as a
+            # production, before any existence check: its container, workspace
+            # and database are production 'shop'\u2019s own.
+            ("prod/shop", None, "is a production environment"),
+        ],
+    )
+    def test_rejects_alias_of_another_container(self, tmp_path, name, label, message):
+        from oduflow import env_share, server
+
+        team = replace(TEST_TEAM, data_dir=str(tmp_path))
+        with (
+            patch.object(server, "_resolve_team", return_value=team),
+            patch.object(server, "get_http_request"),
+            patch("oduflow.docker_ops.env_ops.get_client") as client,
+            pytest.raises(ToolError, match=message),
+        ):
+            client.return_value.containers.get.return_value.labels = (
+                {TEST_SETTINGS.branch_label: label} if label else {}
+            )
+            _call_tool("share_environment", env_name=name)
+        assert env_share.get(team, name) is None
+
+    def test_missing_in_callers_team(self, tmp_path):
+        from oduflow import env_share, server
+        from oduflow.errors import NotFoundError
+
+        other = replace(TEST_TEAM, data_dir=str(tmp_path))
+        env_share.create_or_get(other, "demo")
+        caller = replace(TEST_TEAM, team_id="2", data_dir=str(tmp_path / "caller"))
+        with (
+            patch.object(server, "_resolve_team", return_value=caller),
+            patch.object(server, "get_http_request"),
+            patch.object(
+                server.env_ops,
+                "require_environment",
+                side_effect=NotFoundError("missing"),
+            ) as require,
+            pytest.raises(ToolError, match="missing"),
+        ):
+            _call_tool("share_environment", env_name="demo")
+        require.assert_called_once_with(TEST_SETTINGS, caller, "demo")
+        assert env_share.get(caller, "demo") is None
+
+    def test_requires_http(self):
+        with pytest.raises(ToolError, match="team HTTP MCP endpoint"):
+            _call_tool("share_environment", env_name="demo")
 
 
 class TestListEnvironmentsTool:
@@ -2003,13 +2093,14 @@ class TestConnectLinkTool:
     _BASE = ("https://feature.dev.example.com", "feature.dev.example.com")
 
     @pytest.fixture(autouse=True)
-    def _http_traefik_server(self):
+    def _http_traefik_server(self, tmp_path):
         """The one configuration the link works in: HTTP transport + Traefik."""
         import oduflow.server
 
         oduflow.server._settings = self._SETTINGS
         oduflow.server._web_bind = ("0.0.0.0", 8000)
         with (
+            patch.object(oduflow.server._locks, "lock_dir", str(tmp_path / ".locks")),
             patch("oduflow.server._resolve_team", return_value=self._TEAM),
             patch(
                 "oduflow.docker_ops.env_ops.get_env_base_url", return_value=self._BASE
@@ -2038,6 +2129,7 @@ class TestConnectLinkTool:
         token = self._token(link)
         assert (link.login, link.uid, link.env_name) == ("jane@acme.com", 7, "feature")
         assert link.expires_in == int(connect_tokens.LINK_TTL_SECONDS)
+        assert link.max_uses == 1
         assert link.note == ""
         mock_resolve.assert_called_once_with(
             self._SETTINGS, self._TEAM, "feature", "jane@acme.com"
@@ -2045,11 +2137,24 @@ class TestConnectLinkTool:
         # The token is a deferred grant bound to that host: who, not a session.
         grant = connect_tokens.peek_link(token, "feature.dev.example.com")
         assert grant == connect_tokens.LinkGrant(
-            team_id="1", env_name="feature", user="jane@acme.com", login="jane@acme.com"
+            team_id="1",
+            env_name="feature",
+            user="jane@acme.com",
+            login="jane@acme.com",
+            uid=7,
         )
         assert connect_tokens.peek_link(token, "other.dev.example.com") is None
         # A link nobody opens must leave no live Odoo session behind.
         self.mint.assert_not_called()
+
+    @pytest.mark.parametrize("arg", ["max_uses", "expires_in"])
+    def test_invalid_limit_fails_before_wake(self, arg):
+        with (
+            patch("oduflow.server._wake_for_work") as wake,
+            pytest.raises(ToolError, match="non-negative"),
+        ):
+            _get_tool_fn("connect_link")(env_name="feature", **{arg: -1})
+        wake.assert_not_called()
 
     def test_result_is_structured_for_programs(self):
         """Over MCP the result arrives as an object with a declared schema."""
@@ -2066,7 +2171,10 @@ class TestConnectLinkTool:
 
         async def call():
             async with Client(mcp) as client:
-                return await client.call_tool("connect_link", {"env_name": "feature"})
+                return await client.call_tool(
+                    "connect_link",
+                    {"env_name": "feature", "expires_in": 0, "max_uses": 3},
+                )
 
         with (
             patch("oduflow.docker_ops.env_ops.ensure_running", return_value=False),
@@ -2079,6 +2187,8 @@ class TestConnectLinkTool:
         prefix = "https://feature.dev.example.com/oduflow-connect?token="
         assert result.structured_content["url"].startswith(prefix)
         assert result.structured_content["login"] == "admin"
+        assert result.structured_content["expires_in"] == 0
+        assert result.structured_content["max_uses"] == 3
         # Clients that only read text content get the same object as JSON.
         assert json.loads(result.content[0].text)["url"].startswith(prefix)
 

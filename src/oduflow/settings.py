@@ -20,7 +20,7 @@ logger = logging.getLogger("oduflow")
 TRACE: bool = False
 
 DEFAULT_AGENT_IMAGE = "oduist/oduflow-coder:0.4.1"
-DEFAULT_POSTGRES_IMAGE = "postgres:16"
+DEFAULT_POSTGRES_IMAGE = "pgvector/pgvector:0.8.7-pg16-trixie"
 _LEGACY_AGENT_IMAGE = "oduist/oduflow-coder:latest"
 # Retired keys already reported: settings are re-parsed for every console
 # validation and live apply, and one warning per process is enough.

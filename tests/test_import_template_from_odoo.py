@@ -82,16 +82,24 @@ def _patch_import_dependencies(monkeypatch, backup_requests, *, patch_url_safety
     )
     monkeypatch.setattr(system_ops, "get_odoo_uid_gid", lambda *a, **k: "100:100")
     monkeypatch.setattr(system_ops, "chown_recursive", lambda *a, **k: None)
-    monkeypatch.setattr(
-        system_ops,
-        "reload_template",
-        lambda *a, **k: {
-            "template_db": "oduflow_template_1_imported",
-            "restore_seconds": 0.1,
-        },
-    )
+
+    def restore(settings, team, name, dump_path, *, read_manifest):
+        assert os.path.isfile(dump_path)
+        tpl_db = "oduflow_template_1_imported"
+        result = {"template_db": tpl_db, "restore_seconds": 0.1}
+        if read_manifest:
+            result["manifest"] = system_ops._read_template_manifest_from_db(
+                MagicMock(), settings, team, tpl_db
+            )
+        return result
+
+    monkeypatch.setattr(system_ops, "restore_import_database", restore)
+    monkeypatch.setattr(system_ops, "prepare_template_import", MagicMock())
+    monkeypatch.setattr(system_ops, "_discard_import_database", MagicMock())
 
     def fake_exec_sql(_client, _settings, sql, db="postgres", *, user=None):
+        if sql.startswith(("SELECT oid", "SELECT pg_advisory", "ALTER DATABASE")):
+            return ""
         if "SHOW server_version" in sql:
             assert db == "postgres"
             return "16"
@@ -228,6 +236,7 @@ def test_import_from_odoo_existing_template_db_fails_before_network(
     monkeypatch.setattr("urllib.request.urlopen", urlopen)
     monkeypatch.setattr(system_ops, "get_client", lambda: MagicMock())
     monkeypatch.setattr(system_ops, "_db_exists", lambda *a, **k: True)
+    monkeypatch.setattr(system_ops, "prepare_template_import", MagicMock())
     monkeypatch.setattr(system_ops, "check_db_quota", quota)
 
     with pytest.raises(ConflictError, match="Template database already exists"):
@@ -245,7 +254,7 @@ def test_import_from_odoo_existing_template_db_fails_before_network(
 
 
 def _tmp_backups(tmp_path) -> list[str]:
-    return [p for p in os.listdir(tmp_path) if p.startswith("tmp_odoo_backup.")]
+    return [p for p in os.listdir(tmp_path) if p.startswith(".http-template-")]
 
 
 def test_a_failure_after_the_download_leaves_no_orphan(monkeypatch, tmp_path):
@@ -255,14 +264,16 @@ def test_a_failure_after_the_download_leaves_no_orphan(monkeypatch, tmp_path):
     team, settings = _team_and_settings(tmp_path)
     _patch_import_dependencies(monkeypatch, [])
 
-    real_makedirs = os.makedirs
+    from pathlib import Path
 
-    def failing_makedirs(path, *args, **kwargs):
-        if path == team.get_template_dir("imported"):
+    mkdir = Path.mkdir
+
+    def failing_mkdir(path, *args, **kwargs):
+        if str(path) == team.get_template_dir("imported"):
             raise OSError(28, "No space left on device")
-        return real_makedirs(path, *args, **kwargs)
+        return mkdir(path, *args, **kwargs)
 
-    monkeypatch.setattr(os, "makedirs", failing_makedirs)
+    monkeypatch.setattr(Path, "mkdir", failing_mkdir)
 
     with pytest.raises(OSError):
         system_ops.import_template(

@@ -20,6 +20,11 @@ def settings(tmp_path):
     )
 
 
+@pytest.fixture(autouse=True)
+def _skip_collation_io(monkeypatch):
+    monkeypatch.setattr(system_ops, "_admit_pg_container", MagicMock())
+
+
 def _client_without_prod():
     client = MagicMock()
     client.containers.get.side_effect = docker.errors.NotFound("nf")

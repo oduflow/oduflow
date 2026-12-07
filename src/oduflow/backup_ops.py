@@ -44,8 +44,11 @@ from oduflow.chunkstore.prune import parse_keep, select_revisions_to_keep
 from oduflow.docker_ops import production_ops
 from oduflow.docker_ops.client import chown_recursive, get_client, get_odoo_uid_gid
 from oduflow.docker_ops.system_ops import (
+    _container_image,
     _create_load_db,
+    _dump_vector,
     _exec_sql,
+    database_uses_vector,
     drop_signaling_sequences,
     explain_dump_failure,
     reassign_db_ownership,
@@ -60,6 +63,7 @@ from oduflow.errors import (
 from oduflow.locking import LockManager, prod_lock_key, report_progress
 from oduflow.naming import (
     PRODUCTION_TEMPLATE_PREFIX,
+    get_db_name,
     get_filestore_paths,
     prod_env_name,
 )
@@ -656,6 +660,15 @@ def restore_production(
                 raise ExternalCommandError(
                     "restore", 1, "Downloaded dump failed sha256 verification."
                 )
+            vector = _dump_vector(
+                client,
+                _container_image(
+                    client.containers.get(pg_container), settings.postgres_image
+                ),
+                dump_path,
+                text_dump=False,
+                gzipped=False,
+            )
             _exec_sql(
                 client,
                 settings,
@@ -668,6 +681,7 @@ def restore_production(
                 restore_db,
                 creds["pg_user"],
                 container_name=pg_container,
+                prepare_vector=vector.required,
             )
             restore_archive_as_role(
                 client,
@@ -679,6 +693,7 @@ def restore_production(
                 password=creds["pg_password"],
                 container_name=pg_container,
                 jobs=2,
+                vector=vector,
             )
 
         reassign_db_ownership(
@@ -851,19 +866,19 @@ def restore_production_from_environment(
             f'DROP DATABASE IF EXISTS "{restore_db}" WITH (FORCE);',
             container_name=pg_container,
         )
-        # Owned by the production's role from the start: that role, not the
-        # cluster superuser, restores the environment's database into it.
-        _create_load_db(
-            client,
-            settings,
-            restore_db,
-            creds["pg_user"],
-            container_name=pg_container,
-        )
-
-        # Stage the environment's pair; the production stays up for this
-        # multi-minute part, only the source environment stops briefly.
+        # Install extensions while only the cluster administrator can connect.
+        # The scoped role then restores the source dump into this empty database.
         with env_lock() if env_lock is not None else nullcontext():
+            _create_load_db(
+                client,
+                settings,
+                restore_db,
+                creds["pg_user"],
+                container_name=pg_container,
+                prepare_vector=database_uses_vector(
+                    client, settings, get_db_name(source, team.team_id)
+                ),
+            )
             notes.extend(
                 production_ops._copy_env_data_into_production(
                     client,

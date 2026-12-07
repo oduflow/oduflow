@@ -160,6 +160,22 @@ def validate_branch_name(branch: str) -> None:
         raise ValueError(f"Invalid branch name {branch!r}.")
 
 
+def validate_extra_addons(mapping: dict[str, str]) -> dict[str, str]:
+    """Validate an ``{repo_name: branch}`` mapping as it enters from a caller.
+
+    The guards inside this module refuse an unusable name wherever it would
+    reach a path, which is what keeps the host safe. This is the boundary
+    check on top of them: it turns a hostile or mistyped entry into one clear
+    error at the entry point, instead of a "not found" (or a masked internal
+    error) from several frames down, after other entries have already been
+    materialised. Returns the mapping unchanged so callers can wrap in place.
+    """
+    for name, branch in mapping.items():
+        validate_extra_repo_name(name)
+        validate_branch_name(branch)
+    return mapping
+
+
 def list_remote_branches(
     team: TeamSettings, repo_url: str, git_user: str = ""
 ) -> list[str]:
@@ -334,6 +350,11 @@ def _repo_operation_lock(
     With *timeout* the wait is bounded and ends in :class:`BusyError`, for
     callers that would rather skip a busy repo than queue behind a long fetch.
     """
+    # Every mutator of an extra repo enters here before it touches a path, so
+    # this is where an unusable name is cheapest to refuse. It also keeps the
+    # lock honest: the key is a resolved path, so "../other-team" used to key
+    # a lock outside this team's directory and serialised nothing.
+    validate_extra_repo_name(repo_name)
     key = os.path.realpath(os.path.join(team.shared_repos_dir, repo_name))
     with _REPO_LOCKS_GUARD:
         lock = _REPO_LOCKS.setdefault(key, threading.RLock())
@@ -524,6 +545,7 @@ def create_local_repo(
 
 def is_local_repo(team: TeamSettings, name: str) -> bool:
     """True if the extra repo is a remote-less local repo (Odoo.sh import)."""
+    validate_extra_repo_name(name)
     return os.path.exists(os.path.join(team.shared_repos_dir, name, ".local"))
 
 
@@ -596,11 +618,13 @@ def _repo_info(path: str, entry: str) -> dict[str, Any]:
 
 
 def is_extra_repo_protected(team: TeamSettings, name: str) -> bool:
+    validate_extra_repo_name(name)
     path = os.path.join(team.shared_repos_dir, name)
     return os.path.exists(os.path.join(path, ".protected"))
 
 
 def protect_extra_repo(team: TeamSettings, name: str) -> dict[str, Any]:
+    validate_extra_repo_name(name)
     path = os.path.join(team.shared_repos_dir, name)
     if not os.path.isdir(path):
         raise NotFoundError(f"Extra repo '{name}' not found.")
@@ -611,6 +635,7 @@ def protect_extra_repo(team: TeamSettings, name: str) -> dict[str, Any]:
 
 
 def unprotect_extra_repo(team: TeamSettings, name: str) -> dict[str, Any]:
+    validate_extra_repo_name(name)
     path = os.path.join(team.shared_repos_dir, name)
     if not os.path.isdir(path):
         raise NotFoundError(f"Extra repo '{name}' not found.")
@@ -675,6 +700,9 @@ def _extra_repo_consumers(
 def _delete_extra_repo_unlocked(
     settings: Settings, team: TeamSettings, name: str
 ) -> dict[str, Any]:
+    # Both joins below are rmtree targets, and an absolute name would replace
+    # the base directory outright. Guarded here too, not only via the lock.
+    validate_extra_repo_name(name)
     path = os.path.join(team.shared_repos_dir, name)
     if not os.path.exists(path):
         raise NotFoundError(f"Extra repo '{name}' not found.")
@@ -1037,6 +1065,7 @@ def branch_usage(
     (running or stopped) plus the production registry, so a production whose
     container is gone mid-deploy still counts.
     """
+    validate_extra_repo_name(name)
     return _branch_usage(team, name, _extra_repo_consumers(settings, team, name))
 
 
@@ -1544,6 +1573,7 @@ def ensure_branch_revision(team: TeamSettings, repo_name: str, branch: str) -> s
     is missing on the remote. Local (remote-less) repos cannot fetch, so for
     them a missing branch is final.
     """
+    validate_extra_repo_name(repo_name)
     bare_path = os.path.join(team.shared_repos_dir, repo_name)
     with _repo_operation_lock(team, repo_name):
         try:
@@ -1760,6 +1790,10 @@ def ensure_shared_checkout(
     never reset in place. Moving a branch creates (or reuses) another SHA-keyed
     checkout, so environments pinned to the old revision remain isolated.
     """
+    # The chokepoint for every dev mount: an unvalidated name here would run
+    # "git worktree add" inside another team's repository and bind-mount the
+    # result into this team's container.
+    validate_extra_repo_name(repo_name)
     if not branch or not branch.strip():
         raise PrerequisiteNotMetError(
             f"Extra addon repo '{repo_name}' requires a branch (e.g. '18.0'); "
