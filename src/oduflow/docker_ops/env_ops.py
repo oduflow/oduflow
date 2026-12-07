@@ -51,6 +51,7 @@ from oduflow.docker_ops.system_ops import (
     check_db_quota,
     check_disk_space,
     drop_signaling_sequences,
+    enable_vector_in_empty_database,
     ensure_team_network,
     ensure_team_tablespace,
     estimate_new_db_bytes,
@@ -3135,6 +3136,8 @@ def _create_environment_impl(
     # A copy does not inherit its template's privileges: PUBLIC may connect to
     # it again. The role created next becomes the owner and keeps its access.
     restrict_database_access(client, settings, env_db)
+    if template_name is None:
+        enable_vector_in_empty_database(client, settings, env_db)
 
     env_creds = create_credentials(env_name, team.team_id, team.workspaces_dir)
     _create_pg_role(

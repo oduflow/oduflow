@@ -99,6 +99,9 @@ def _patch_create_stack(client, **overrides):
         os.makedirs(repo_path, exist_ok=True)
 
     patches = {
+        "enable_vector": patch.object(
+            production_ops, "enable_vector_in_empty_database"
+        ),
         "prepare_odumcp": patch("oduflow.production_mcp.prepare_addon"),
         "provision_odumcp": patch("oduflow.production_mcp.provision"),
         "get_client": patch.object(production_ops, "get_client", return_value=client),

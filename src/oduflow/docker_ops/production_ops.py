@@ -63,6 +63,7 @@ from oduflow.docker_ops.system_ops import (
     _resolve_conf,
     _resolve_instance_conf,
     drop_signaling_sequences,
+    enable_vector_in_empty_database,
     ensure_prod_infra,
     ensure_team_network,
     explain_dump_failure,
@@ -1846,6 +1847,9 @@ def create_production(
             container_name=settings.prod_db_container,
         )
         restrict_database_access(
+            client, settings, env_db, container_name=settings.prod_db_container
+        )
+        enable_vector_in_empty_database(
             client, settings, env_db, container_name=settings.prod_db_container
         )
         # The role comes before the data: a seed is the content of a tenant's

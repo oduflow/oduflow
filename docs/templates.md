@@ -521,10 +521,13 @@ What this means for a dump:
 - **Extensions.** `CREATE EXTENSION` works for the extensions PostgreSQL marks
   as *trusted* — `pg_trgm`, `unaccent`, `btree_gin`, `btree_gist`,
   `fuzzystrmatch`, `pgcrypto`, `uuid-ossp`, `citext`, `hstore` and the rest of
-  that list — which covers what Odoo itself uses. An extension that needs a
-  superuser (for example `postgis`, `pg_stat_statements`, `dblink` or
-  `postgres_fdw`) or an untrusted language (`plpython3u`) cannot be created by
-  a dump any more. If you need one, use a `[database].image` in which the
+  that list. When the server image supplies pgvector, Oduflow also enables
+  `vector` in the empty database before the restricted restore. This supports
+  Odoo AI embedding tables and indexes. While replacing a template through
+  S3 or Odoo.sh, allow disk space for both databases until validation finishes.
+  PostgreSQL still restricts other
+  extensions that require a superuser (for example `postgis`, `dblink` and
+  `postgres_fdw`) and untrusted languages such as `plpython3u`. If you need one, use a `[database].image` in which the
   extension's control file sets `trusted = true`; that is the PostgreSQL-native
   way to let a database owner install it.
 - **Anything else reserved for superusers** — `ALTER ROLE ... SUPERUSER`,

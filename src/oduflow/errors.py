@@ -39,3 +39,11 @@ class ExternalCommandError(FlowError):
         self.exit_code = exit_code
         self.output = output
         super().__init__(f"Command '{cmd}' failed (exit {exit_code}): {output}")
+
+
+class TemplateRestoreError(ExternalCommandError):
+    """Keep the restore log for MCP and a bounded diagnostic for the dashboard."""
+
+    def __init__(self, tool: str, exit_code: int, output: str, public_message: str):
+        super().__init__(tool, exit_code, output)
+        self.public_message = public_message

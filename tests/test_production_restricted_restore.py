@@ -214,8 +214,16 @@ def test_an_archive_is_restored_by_a_role_into_the_named_cluster(tmp_path):
     assert client["name"].startswith("oduflow-db-restore-")
     assert "privileged" not in client
     assert docker.steps[-1][0] == "client-removed"
-    # Nothing at all happens inside either PostgreSQL container.
-    assert not docker.sql() and not docker.execs()
+    # Only the scoped catalog probe runs in the target container.
+    assert docker.sql() == [
+        (
+            PROD,
+            "u_7_prod-erp",
+            "oduflow_7_prod-erp",
+            "SELECT 1 FROM pg_catalog.pg_extension WHERE extname = 'vector';",
+        )
+    ]
+    assert not docker.execs()
     _assert_no_superuser_restore(docker)
 
 
@@ -324,7 +332,7 @@ def test_a_load_database_is_created_for_its_owner_in_the_named_cluster(tmp_path)
             PROD,
             SUPERUSER,
             "postgres",
-            'CREATE DATABASE "db__restore" OWNER "u_7_prod-erp";',
+            'CREATE DATABASE "db__restore" OWNER "odoo";',
         ),
         # Before the owner loads anything: no other role of the cluster may
         # connect to the staged copy of a production.
@@ -333,6 +341,18 @@ def test_a_load_database_is_created_for_its_owner_in_the_named_cluster(tmp_path)
             SUPERUSER,
             "postgres",
             'REVOKE ALL ON DATABASE "db__restore" FROM PUBLIC;',
+        ),
+        (
+            PROD,
+            SUPERUSER,
+            "postgres",
+            "SELECT 1 FROM pg_catalog.pg_available_extensions WHERE name = 'vector';",
+        ),
+        (
+            PROD,
+            SUPERUSER,
+            "postgres",
+            'ALTER DATABASE "db__restore" OWNER TO "u_7_prod-erp";',
         ),
         (
             PROD,
@@ -391,7 +411,14 @@ def test_a_development_database_enters_production_as_the_productions_role(tmp_pa
     assert docker.exec_options[0][1] == {"environment": {}}
     # Nothing is copied into, or run inside, the production cluster's container.
     assert docker.execs(PROD) == []
-    assert docker.sql() == []
+    assert docker.sql() == [
+        (
+            PROD,
+            creds["pg_user"],
+            "oduflow_7_prod-erp",
+            "SELECT 1 FROM pg_catalog.pg_extension WHERE extname = 'vector';",
+        )
+    ]
 
     (client,) = docker.clients()
     assert client["image"] == PROD_IMAGE
@@ -615,13 +642,15 @@ def test_a_snapshot_is_restored_by_the_productions_role(tmp_path):
     _assert_no_superuser_restore(docker)
     assert docker.execs() == []
     assert docker.sql(DEV) == []
-    assert {user for _container, user, _db, _sql in docker.sql()} == {SUPERUSER}
+    assert [
+        (user, query) for _, user, _, query in docker.sql() if user != SUPERUSER
+    ] == [(role, "SELECT 1 FROM pg_catalog.pg_extension WHERE extname = 'vector';")]
 
     # 3. The order: the superuser creates the staged database for the role,
     #    the role fills it, and only then is anything live renamed.
     order = [
         docker.index("sql", f'DROP DATABASE IF EXISTS "{staged}" WITH (FORCE);'),
-        docker.index("sql", f'CREATE DATABASE "{staged}" OWNER "{role}";'),
+        docker.index("sql", f'CREATE DATABASE "{staged}" OWNER "{SUPERUSER}";'),
         docker.index("sql", f'ALTER SCHEMA public OWNER TO "{role}";'),
         docker.index("client"),
         docker.index("client-removed"),
@@ -634,7 +663,11 @@ def test_a_snapshot_is_restored_by_the_productions_role(tmp_path):
 
     # 4. Inside the restored content the superuser runs utility statements and
     #    the two blocks that pin search_path first — no bare query.
-    in_staged = [sql for _c, _user, database, sql in docker.sql() if database == staged]
+    in_staged = [
+        sql
+        for _c, _user, database, sql in docker.sql()
+        if database == staged and _user == SUPERUSER
+    ]
     assert in_staged[:2] == [f'ALTER SCHEMA public OWNER TO "{role}";'] * 2
     assert len(in_staged) == 4
     for block in in_staged[2:]:
@@ -793,7 +826,7 @@ def test_an_environment_is_promoted_as_the_productions_role(tmp_path):
 
     order = [
         docker.index("sql", f'DROP DATABASE IF EXISTS "{staged}" WITH (FORCE);'),
-        docker.index("sql", f'CREATE DATABASE "{staged}" OWNER "{role}";'),
+        docker.index("sql", f'CREATE DATABASE "{staged}" OWNER "{SUPERUSER}";'),
         docker.index("sql", f'ALTER SCHEMA public OWNER TO "{role}";'),
         docker.index("exec", "pg_dump"),
         docker.index("client"),

@@ -87,6 +87,7 @@ from oduflow.errors import (
     FlowError,
     NotFoundError,
     PrerequisiteNotMetError,
+    TemplateRestoreError,
 )
 from oduflow.licensing import (
     get_license_checkout_url,
@@ -616,6 +617,8 @@ def _public_flow_error(e: FlowError, *, context: str = "Dashboard operation") ->
         # Command output can contain tracebacks, filesystem paths, or connection
         # details. Keep it in the server log instead of returning it to browsers.
         logger.error("%s failed: %s", context, e)
+        if isinstance(e, TemplateRestoreError):
+            return branding.rebrand(e.public_message)
         return branding.rebrand(_EXTERNAL_COMMAND_UI_ERROR)
     return _public_error_text(e)
 
