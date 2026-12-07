@@ -41,6 +41,7 @@ end to end.
     [`delete_environment`](#delete_environment)&nbsp;·
     [`recreate_environment`](#recreate_environment)&nbsp;·
     [`list_environments`](#list_environments)&nbsp;·
+    [`share_environment`](#share_environment)&nbsp;·
     [`get_environment_info`](#get_environment_info)&nbsp;·
     [`start_environment`](#start_environment)&nbsp;·
     [`stop_environment`](#stop_environment)&nbsp;·
@@ -379,6 +380,16 @@ ownership and operator note.
 
 - Taking stock before creating another environment (slot pressure).
 - Finding which environments are idle and can be reused or reclaimed.
+
+### `share_environment`
+
+Call `share_environment(env_name="feature/demo")` on the full team HTTP MCP
+endpoint (`/mcp`) to share an existing development environment. The returned
+`url` opens the same scoped dashboard as the environment card’s **More → Share
+UI** action. Anyone with the link can work in that environment. Repeated calls
+return the current link. Operators can regenerate or revoke it from the
+dashboard. In port mode the link uses the origin your MCP client connected to,
+so connect through an address the recipient can open.
 
 ### `get_environment_info`
 

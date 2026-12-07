@@ -38,6 +38,7 @@ from oduflow import (
     branding,
     bundled_upgrade,
     connect_tokens,
+    env_share,
     env_tokens,
     git_ops,
     image_builds,
@@ -2576,6 +2577,29 @@ def update_environment(
         lines.append("\n--- Setup Log ---")
         lines.extend(setup_logs)
     return "\n".join(lines)
+
+
+@mcp.tool()
+@handle_errors
+@with_env_lock
+def share_environment(env_name: str, ctx: Context | None = None) -> dict[str, str]:
+    """Get or create the scoped dashboard share URL for an existing team environment.
+
+    Anyone with the URL can work in this environment. Repeated calls return the
+    same link until an operator regenerates or revokes it in the dashboard.
+    """
+    settings = _get_settings()
+    team = _resolve_team(ctx)
+    try:
+        request = get_http_request()
+    except (LookupError, RuntimeError) as exc:
+        raise PrerequisiteNotMetError(
+            "Sharing requires the dashboard. Call this tool on the team HTTP MCP endpoint."
+        ) from exc
+    base = env_share.dashboard_base_url(settings, team, str(request.base_url))
+    env_ops.require_environment(settings, team, env_name)
+    secret = env_share.create_or_get(team, env_name)
+    return {"url": env_share.share_url(base, env_name, _secret(secret))}
 
 
 @mcp.tool()

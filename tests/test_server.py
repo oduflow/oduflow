@@ -802,6 +802,86 @@ class TestDeleteEnvironmentTool:
             _call_tool("delete_environment", env_name="firewall")
 
 
+class TestShareEnvironment:
+    @pytest.fixture(autouse=True)
+    def isolate_locks(self, tmp_path, monkeypatch):
+        from oduflow import server
+
+        monkeypatch.setattr(server._locks, "lock_dir", str(tmp_path / ".locks"))
+
+    @pytest.mark.parametrize(
+        ("routing_mode", "origin"),
+        [("traefik", "https://team.example"), ("port", "http://dashboard:8000")],
+    )
+    def test_existing_team_link(
+        self, tmp_path, monkeypatch, caplog, routing_mode, origin
+    ):
+        from oduflow import env_share, server
+
+        settings = replace(TEST_SETTINGS, routing_mode=routing_mode)
+        team = replace(TEST_TEAM, data_dir=str(tmp_path), hostname="team.example")
+        monkeypatch.setattr(server, "_settings", settings)
+        name = "feature/demo"
+        with (
+            patch.object(server, "_resolve_team", return_value=team),
+            patch.object(server, "get_http_request") as request,
+            patch.object(server.env_ops, "require_environment") as require,
+            caplog.at_level(logging.INFO, logger="oduflow"),
+        ):
+            request.return_value.base_url = "http://dashboard:8000/"
+            result = _call_tool("share_environment", env_name=name)
+            assert result == _call_tool("share_environment", env_name=name)
+        require.assert_called_with(settings, team, name)
+        secret = env_share.get(team, name)["secret"]
+        assert result == {"url": f"{origin}/env/feature/demo?key={secret}"}
+        assert "[share_environment] ->" in caplog.text
+        assert secret not in caplog.text
+
+    @pytest.mark.parametrize(
+        ("name", "label"), [("feature-x", "feature/x"), ("prod/shop", None)]
+    )
+    def test_rejects_alias_of_another_container(self, tmp_path, name, label):
+        from oduflow import env_share, server
+
+        team = replace(TEST_TEAM, data_dir=str(tmp_path))
+        with (
+            patch.object(server, "_resolve_team", return_value=team),
+            patch.object(server, "get_http_request"),
+            patch("oduflow.docker_ops.env_ops.get_client") as client,
+            pytest.raises(ToolError, match="does not exist"),
+        ):
+            client.return_value.containers.get.return_value.labels = (
+                {TEST_SETTINGS.branch_label: label} if label else {}
+            )
+            _call_tool("share_environment", env_name=name)
+        assert env_share.get(team, name) is None
+
+    def test_missing_in_callers_team(self, tmp_path):
+        from oduflow import env_share, server
+        from oduflow.errors import NotFoundError
+
+        other = replace(TEST_TEAM, data_dir=str(tmp_path))
+        env_share.create_or_get(other, "demo")
+        caller = replace(TEST_TEAM, team_id="2", data_dir=str(tmp_path / "caller"))
+        with (
+            patch.object(server, "_resolve_team", return_value=caller),
+            patch.object(server, "get_http_request"),
+            patch.object(
+                server.env_ops,
+                "require_environment",
+                side_effect=NotFoundError("missing"),
+            ) as require,
+            pytest.raises(ToolError, match="missing"),
+        ):
+            _call_tool("share_environment", env_name="demo")
+        require.assert_called_once_with(TEST_SETTINGS, caller, "demo")
+        assert env_share.get(caller, "demo") is None
+
+    def test_requires_http(self):
+        with pytest.raises(ToolError, match="team HTTP MCP endpoint"):
+            _call_tool("share_environment", env_name="demo")
+
+
 class TestListEnvironmentsTool:
     @patch("oduflow.docker_ops.env_ops.list_environments")
     def test_list(self, mock_list):

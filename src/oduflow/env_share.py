@@ -34,8 +34,10 @@ import threading
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any, Callable, Iterator
+from urllib.parse import quote
 
-from oduflow.settings import TeamSettings, secret_matches
+from oduflow import ui_scope
+from oduflow.settings import Settings, TeamSettings, secret_matches
 
 logger = logging.getLogger("oduflow")
 
@@ -43,6 +45,20 @@ _FILENAME = "shares.json"
 
 _locks_guard = threading.Lock()
 _path_locks: dict[str, threading.Lock] = {}
+
+
+def dashboard_base_url(
+    settings: Settings, team: TeamSettings, request_base: str
+) -> str:
+    """Traefik serves the dashboard on the team host, port mode on the request origin."""
+    if settings.routing_mode == "traefik":
+        return f"{settings.public_scheme_for(team)}://{team.hostname}"
+    return request_base.rstrip("/")
+
+
+def share_url(base: str, env_name: str, secret: str) -> str:
+    page = ui_scope.PAGE_PREFIX + quote(env_name, safe="/")
+    return f"{base}{page}?key={quote(secret, safe='')}"
 
 
 def shares_path(team: TeamSettings) -> str:
