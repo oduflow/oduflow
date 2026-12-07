@@ -838,9 +838,16 @@ class TestShareEnvironment:
         assert secret not in caplog.text
 
     @pytest.mark.parametrize(
-        ("name", "label"), [("feature-x", "feature/x"), ("prod/shop", None)]
+        ("name", "label", "message"),
+        [
+            ("feature-x", "feature/x", "does not exist"),
+            # A name that folds into the production namespace is refused as a
+            # production, before any existence check: its container, workspace
+            # and database are production 'shop'\u2019s own.
+            ("prod/shop", None, "is a production environment"),
+        ],
     )
-    def test_rejects_alias_of_another_container(self, tmp_path, name, label):
+    def test_rejects_alias_of_another_container(self, tmp_path, name, label, message):
         from oduflow import env_share, server
 
         team = replace(TEST_TEAM, data_dir=str(tmp_path))
@@ -848,7 +855,7 @@ class TestShareEnvironment:
             patch.object(server, "_resolve_team", return_value=team),
             patch.object(server, "get_http_request"),
             patch("oduflow.docker_ops.env_ops.get_client") as client,
-            pytest.raises(ToolError, match="does not exist"),
+            pytest.raises(ToolError, match=message),
         ):
             client.return_value.containers.get.return_value.labels = (
                 {TEST_SETTINGS.branch_label: label} if label else {}

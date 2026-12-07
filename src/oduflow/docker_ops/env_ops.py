@@ -102,6 +102,7 @@ from oduflow.naming import (
     get_team_network_name,
     get_template_db_name,
     get_workspace_path,
+    is_prod_env_name,
     redact_url_credentials,
     sanitize_repo_url,
     slugify_branch,
@@ -1925,12 +1926,68 @@ def _configure_serving_environment(
     return setup_logs
 
 
+def _reject_production_target(
+    settings: Settings,
+    team: TeamSettings,
+    env_name: str,
+    *,
+    verb: str,
+    client: "DockerClient | None" = None,
+    container_labels: dict[str, str] | None = None,
+) -> None:
+    """Refuse a dev operation whose resources are a production's.
+
+    :func:`naming.is_prod_env_name` guards the *name*: it rejects every
+    spelling known to fold onto the reserved namespace. This guards the
+    *resources*, from the state on disk and in Docker — the container's
+    ``oduflow.prod`` label and the workspace's registry record or tombstone.
+    The two are deliberately redundant: the name test is what gives a caller
+    a clear error, while this one is what still holds if a future
+    name-derived helper folds in a way the prefix test does not see. The
+    paths it protects delete a production's filestore, checkout, deploy
+    history and the tombstone that keeps its retained database discoverable.
+
+    *container_labels* are the labels of an already-fetched container; pass
+    *client* instead to have them looked up. With neither, only the workspace
+    is checked (which is the destructive half).
+    """
+    from oduflow.docker_ops.production_ops import production_owning_workspace
+
+    owner = production_owning_workspace(team, env_name)
+    if owner is None:
+        labels = container_labels
+        if labels is None and client is not None:
+            try:
+                labels = (
+                    client.containers.get(
+                        get_resource_name(
+                            env_name, "odoo", settings.prefix, team.team_id
+                        )
+                    ).labels
+                    or {}
+                )
+            except (docker.errors.NotFound, docker.errors.APIError):
+                labels = None
+        if not labels or labels.get("oduflow.prod") != "true":
+            return
+        owner = labels.get("oduflow.prod_name") or env_name
+    raise ConflictError(
+        f"'{env_name}' resolves onto production '{owner}': they share a "
+        "container, workspace directory and database. Dev environments "
+        f"cannot {verb} a production — use the *_production tools."
+    )
+
+
 def _cleanup_old_environment(
     client: "DockerClient",
     settings: Settings,
     team: TeamSettings,
     env_name: str,
 ) -> None:
+    # The rmtree below is the most destructive step of the dev create path,
+    # and it runs before the clone — so a name that folds onto a production
+    # would cost it its data without even needing the branch to exist.
+    _reject_production_target(settings, team, env_name, verb="replace", client=client)
     odoo_container_name = get_resource_name(
         env_name, "odoo", settings.prefix, team.team_id
     )
@@ -2662,6 +2719,11 @@ def adopt_existing_environment(
     _assert_team_owns(container, settings, team, env_name)
 
     labels = container.labels
+    # Adopting means starting what was found: on a production that would undo
+    # a deliberate stop_production and hand a dev caller its URL.
+    _reject_production_target(
+        settings, team, env_name, verb="adopt", container_labels=labels
+    )
     current_branch = labels.get("oduflow.git_branch", env_name)
     if branch and branch != current_branch:
         raise ConflictError(
@@ -2732,6 +2794,15 @@ def create_environment(
     derived again.
     """
     resolved_env_name = env_name or branch
+    # Before the slot reservation and the hostname allocation below: a name in
+    # the production namespace is refused outright, so it never takes a slot
+    # it would only have to release again.
+    if is_prod_env_name(resolved_env_name):
+        raise ConflictError(
+            f"'{resolved_env_name}' resolves into the production namespace, "
+            "which is reserved: its container, workspace and database are a "
+            "production's. Use create_production instead."
+        )
     requested_hostname = validate_env_hostname(hostname) if hostname else ""
     if requested_hostname and settings.routing_mode != "traefik":
         raise ValueError("hostname is supported only when routing.mode = 'traefik'.")
@@ -2870,12 +2941,11 @@ def _create_environment_impl(
     branch_provenance: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     env_name = env_name or branch
-    from oduflow.naming import PROD_ENV_PREFIX
-
-    if env_name.startswith(PROD_ENV_PREFIX):
+    if is_prod_env_name(env_name):
         raise ConflictError(
-            f"Environment names starting with '{PROD_ENV_PREFIX}' are reserved "
-            "for production environments. Use create_production instead."
+            f"'{env_name}' resolves into the production namespace, which is "
+            "reserved: its container, workspace and database are a "
+            "production's. Use create_production instead."
         )
     if auto_install_modules:
         # Fail before anything is provisioned: a malformed module name would
@@ -4438,6 +4508,18 @@ def delete_environment(
 
     if not container_exists and not os.path.exists(workspace_path):
         raise NotFoundError(f"Environment '{env_name}' does not exist.")
+
+    # Before the first irreversible step: a production is deleted through
+    # delete_production, which keeps its record, tombstone and retained
+    # database consistent. Covers the dashboard route too, which reaches this
+    # function without the MCP tool's namespace check.
+    _reject_production_target(
+        settings,
+        team,
+        env_name,
+        verb="delete",
+        container_labels=container_labels if container_exists else None,
+    )
 
     warnings: list[str] = []
 
@@ -6287,13 +6369,12 @@ def switch_environment_branch(
     that point works under the new name.
     """
     from oduflow.git_ops import checkout_branch, fetch_branch, is_git_repository
-    from oduflow.naming import PROD_ENV_PREFIX
 
     # Productions deploy from productions.json and keep a deploy log for
     # rollback; moving their branch behind that record would strand both. The
     # MCP tool is already fenced off by the dev-tool namespace check, so this is
     # the guard for the REST route and any direct caller.
-    if env_name.startswith(PROD_ENV_PREFIX):
+    if is_prod_env_name(env_name):
         raise ConflictError(
             f"'{env_name}' is a production environment. Change the branch it "
             "deploys with update_production, which records the deploy and keeps "
@@ -6511,10 +6592,10 @@ def check_rename_target(
     the name is Oduflow's to change at all: a production's name is recorded in
     productions.json and a stack member's in the stack definition.
     """
-    from oduflow.naming import PROD_ENV_PREFIX, validate_env_name
+    from oduflow.naming import validate_env_name
 
     labels = source_labels or {}
-    if env_name.startswith(PROD_ENV_PREFIX) or labels.get("oduflow.prod") == "true":
+    if is_prod_env_name(env_name) or labels.get("oduflow.prod") == "true":
         raise ConflictError(
             f"'{env_name}' is a production environment. Its name is recorded in "
             "productions.json and cannot be changed here; use the *_production "
@@ -6529,7 +6610,7 @@ def check_rename_target(
         )
 
     validate_env_name(new_name)
-    if new_name.startswith(PROD_ENV_PREFIX):
+    if is_prod_env_name(new_name):
         raise ConflictError(
             f"'{new_name}' is reserved for production environments; choose "
             "another name."

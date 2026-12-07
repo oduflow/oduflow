@@ -2516,7 +2516,12 @@ def _build_routes(
                 status_code=400,
             )
         try:
-            env_name = validate_env_name(env_name)
+            # _validate_dev_env_name, not validate_env_name: this route is the
+            # dashboard's dev create path, so it must refuse the production
+            # namespace the same way the MCP tool does — a name such as
+            # "prod/erp" derives the production's own container, workspace and
+            # database.
+            env_name = _validate_dev_env_name(env_name)
             # Validated here as well as in create_environment: rejecting a bad
             # DNS label before the lock is taken keeps the message immediate
             # and starts no work that has to be unwound.
