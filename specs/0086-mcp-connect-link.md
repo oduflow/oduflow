@@ -3,7 +3,7 @@
 **Status:** Adopted
 **Type:** MCP capability / Routing / Security
 **First introduced:** `feat/mcp-connect-link-v2` (2026-11-19)
-**Key code:** `server.py` (`connect_link`, `handle_errors`), `connect_tokens.py` (`LinkGrant`, `issue_link` / `peek_link` / `discard`), `web_ui.py` (`api_connect_land`, `_connect_redeem`), `templates/connect.html`, `docker_ops/odoo_ops.py` (`resolve_env_user`), `log_redaction.py`, `scoped_access.py`
+**Key code:** `server.py` (`connect_link`, `handle_errors`), `connect_tokens.py` (`LinkGrant`, `issue_link` / `peek_link` / `record_link_use` / `discard_env_links`), `web_ui.py` (`api_connect_land`, `_connect_redeem`), `templates/connect.html`, `docker_ops/odoo_ops.py` (`resolve_env_user`), `log_redaction.py`, `scoped_access.py`
 
 ## Context
 
@@ -125,6 +125,18 @@ not consumed by the GET).
   feature exists only under Traefik routing with the HTTP transport.
 - New credential-returning tools must mark their secrets with `_secret()`; the
   marking is per value, so the rest of the log line stays useful.
+
+## Evolution
+
+Callers can choose a lifetime and a successful sign-in limit independently.
+The original five-minute, single-use defaults still apply. Zero disables the
+corresponding limit. Grants stay in the issuing process, so even a link with
+both limits disabled ends at server restart. Each redemption mints a fresh
+session under the environment lock. Removing or renaming the environment
+retires its grants, also when another process does it: a grant remembers the
+environment's scoped token, which a delete revokes and a rename moves.
+Redemption also checks the user ID resolved at issuance and that the environment
+still answers on the link's host. A link cannot be revoked on its own.
 
 ## History
 

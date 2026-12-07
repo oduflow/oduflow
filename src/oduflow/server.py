@@ -39,6 +39,7 @@ from oduflow import (
     bundled_upgrade,
     connect_tokens,
     env_share,
+    env_tokens,
     git_ops,
     image_builds,
     log_redaction,
@@ -4263,6 +4264,7 @@ class ConnectLink:
     login: str
     uid: int
     expires_in: int
+    max_uses: int
     note: str = ""
 
 
@@ -4270,10 +4272,14 @@ class ConnectLink:
 @handle_errors
 @with_env_lock
 def connect_link(
-    env_name: str, user: str = "", ctx: Context | None = None
+    env_name: str,
+    user: str = "",
+    expires_in: int = connect_tokens.LINK_TTL_SECONDS,
+    max_uses: int = 1,
+    ctx: Context | None = None,
 ) -> ConnectLink:
     """
-    Create a one-time browser sign-in link for an environment.
+    Create a browser sign-in link for an environment.
 
     Returns a URL on the environment's own host. Redirect a person's browser to
     it (or hand it to them to click) and they land in Odoo already signed in as
@@ -4282,18 +4288,18 @@ def connect_link(
     `connect_as_user`.
 
     The result is an object: `url` is the redirect target; `login` and `uid` are
-    the user it signs in as; `expires_in` is its lifetime in seconds; `note` is
-    empty unless something needs saying (the environment had to be started).
+    the user it signs in as. `expires_in` and `max_uses` report the configured
+    limits. `note` is empty unless something needs saying (the environment had
+    to be started).
 
-    The link works once, only on that environment's host, and expires after
-    `expires_in` seconds. Nothing is minted until a browser actually redeems it,
+    The link works only on that environment's host. Restarting Oduflow
+    invalidates it. Nothing is minted until a browser actually redeems it,
     so a link that is never opened leaves no Odoo session behind, and a link
     preview or scanner that merely fetches the URL does not use it up. That
     protection stops at fetching: the page the URL shows continues by itself
     unless the browser reports itself as automated, so a scanner that opens
-    links in a full browser hiding that fact does use the link up. Until it is
-    redeemed or expires it is a bearer credential for that user — pass it only
-    to the person it is for.
+    links in a full browser hiding that fact spends a use. While valid the link
+    is a bearer credential for that user.
 
     Requires Traefik routing and the HTTP transport; it fails with an
     explanation otherwise. `user` is checked now, so an unknown user fails here
@@ -4306,7 +4312,11 @@ def connect_link(
             numeric id. Leave empty (the default) for the database's
             administrator, found through its `base.user_admin` record — this
             keeps working when the administrator's login is no longer "admin".
+        expires_in: Lifetime in seconds (default 300). Zero means no time limit.
+        max_uses: Successful sign-ins allowed (default 1). Zero allows unlimited sign-ins.
     """
+    if expires_in < 0 or max_uses < 0:
+        raise ToolError("expires_in and max_uses must be non-negative integers")
     settings = _get_settings()
     team = _resolve_team(ctx)
     # The link is redeemed by this process's web UI on the environment's host,
@@ -4349,14 +4359,19 @@ def connect_link(
             env_name=env_name,
             user=user.strip(),
             login=who["login"],
+            uid=who["uid"],
+            env_token=env_tokens.get(team, env_name),
         ),
+        expires_in=expires_in,
+        max_uses=max_uses,
     )
     return ConnectLink(
         url=f"{base_url}/oduflow-connect?token={_secret(token)}",
         env_name=env_name,
         login=who["login"],
         uid=who["uid"],
-        expires_in=int(connect_tokens.LINK_TTL_SECONDS),
+        expires_in=expires_in,
+        max_uses=max_uses,
         note=note,
     )
 
