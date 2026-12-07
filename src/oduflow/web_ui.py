@@ -2343,7 +2343,6 @@ def _build_routes(
             return _error_response(e)
         try:
             settings = get_settings()
-            activity.touch(team, branch)
             result = env_ops.recreate_environment(
                 settings, team, branch, allow_host_paths=False
             )

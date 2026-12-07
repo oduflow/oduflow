@@ -358,18 +358,20 @@ def test_plan_refuses_to_adopt_existing_environment(
 @patch("oduflow.stack_ops.service_ops.list_services", return_value=[])
 @patch("oduflow.stack_ops.env_ops.get_environment_info")
 @patch("oduflow.stack_ops.env_ops.list_environments")
+@pytest.mark.parametrize("env_name", ["acme-dev", "Prod/Demo"])
 def test_plan_is_empty_when_owned_environment_matches(
-    envs, env_info, _services, _volumes, _repos, stack_fixture
+    envs, env_info, _services, _volumes, _repos, stack_fixture, env_name
 ):
     settings, team, manifest, path = stack_fixture
     manifest.spec.extra_repositories = {}
     manifest.spec.volumes = {}
     manifest.spec.files = []
     manifest.spec.services = {}
+    manifest.spec.environment.name = env_name
     manifest.spec.environment.modules.install = []
     envs.return_value = [
         {
-            "env_name": "acme-dev",
+            "env_name": env_name,
             "stack": "acme",
             "stack_resource": "environment",
             "repo_url": "https://github.com/acme/addons.git",
@@ -1734,6 +1736,68 @@ def test_apply_stops_before_any_change_when_the_build_fails(build_stack):
 
     create_volume.assert_not_called()
     create_service.assert_not_called()
+
+
+@pytest.mark.parametrize("with_build", [False, True])
+def test_apply_refuses_to_create_dev_environment_in_reserved_namespace(
+    stack_fixture, build_stack, with_build
+):
+    settings, team, manifest, path = stack_fixture
+    manifest.spec.environment.name = "Prod/Demo"
+    manifest.spec.databases = {"events": ServiceDatabase()}
+    if with_build:
+        manifest.spec.services.update(build_stack[2].spec.services)
+
+    with ExitStack() as stack:
+        for lookup in (
+            "oduflow.extra_addons.list_extra_repos",
+            "oduflow.stack_ops.volume_ops.list_volumes",
+            "oduflow.stack_ops.service_database_ops.list_databases",
+            "oduflow.stack_ops.env_ops.list_environments",
+            "oduflow.stack_ops.service_ops.list_services",
+        ):
+            stack.enter_context(patch(lookup, return_value=[]))
+        stack.enter_context(
+            patch(
+                "oduflow.docker_ops.build_ops.resolve_remote_ref",
+                return_value=(_COMMIT, "main"),
+            )
+        )
+        stack.enter_context(
+            patch("oduflow.docker_ops.build_ops.find_built_image", return_value="")
+        )
+        mutations = [
+            stack.enter_context(patch(operation))
+            for operation in (
+                "oduflow.docker_ops.build_ops.build_git_image",
+                "oduflow.extra_addons.register_extra_repo",
+                "oduflow.stack_ops.volume_ops.create_volume",
+                "oduflow.stack_ops.service_database_ops.create_database",
+                "oduflow.stack_ops.env_ops.create_environment",
+                "oduflow.stack_ops.service_ops.create_service",
+                "oduflow.stack_ops.save_state",
+            )
+        ]
+
+        plan = build_plan(settings, team, manifest, path)
+        assert [
+            action.operation
+            for action in plan.actions
+            if action.resource == "environment"
+        ] == ["conflict"]
+        assert "reserved for production" in format_plan(plan)
+        with pytest.raises(
+            ConflictError, match="environment: .*reserved for production"
+        ):
+            apply_stack(settings, team, manifest, path)
+
+        manifest.spec.environment.name = "acme-dev"
+        allowed = build_plan(settings, team, manifest, path)
+        assert PlanAction("create", "environment", "acme-dev") in allowed.actions
+        assert not allowed.has_conflicts
+
+    for mutation in mutations:
+        mutation.assert_not_called()
 
 
 def _built_job(build_id, commit=_COMMIT):

@@ -1927,13 +1927,11 @@ def _configure_serving_environment(
 
 
 def _reject_production_target(
-    settings: Settings,
     team: TeamSettings,
     env_name: str,
     *,
     verb: str,
-    client: "DockerClient | None" = None,
-    container_labels: dict[str, str] | None = None,
+    container_labels: dict[str, str] | None,
 ) -> None:
     """Refuse a dev operation whose resources are a production's.
 
@@ -1947,30 +1945,16 @@ def _reject_production_target(
     paths it protects delete a production's filestore, checkout, deploy
     history and the tombstone that keeps its retained database discoverable.
 
-    *container_labels* are the labels of an already-fetched container; pass
-    *client* instead to have them looked up. With neither, only the workspace
-    is checked (which is the destructive half).
+    *container_labels* are the labels of an already-fetched container, or
+    ``None`` when there is no container to check.
     """
     from oduflow.docker_ops.production_ops import production_owning_workspace
 
     owner = production_owning_workspace(team, env_name)
     if owner is None:
-        labels = container_labels
-        if labels is None and client is not None:
-            try:
-                labels = (
-                    client.containers.get(
-                        get_resource_name(
-                            env_name, "odoo", settings.prefix, team.team_id
-                        )
-                    ).labels
-                    or {}
-                )
-            except (docker.errors.NotFound, docker.errors.APIError):
-                labels = None
-        if not labels or labels.get("oduflow.prod") != "true":
+        if not container_labels or container_labels.get("oduflow.prod") != "true":
             return
-        owner = labels.get("oduflow.prod_name") or env_name
+        owner = container_labels.get("oduflow.prod_name") or env_name
     raise ConflictError(
         f"'{env_name}' resolves onto production '{owner}': they share a "
         "container, workspace directory and database. Dev environments "
@@ -1987,22 +1971,29 @@ def _cleanup_old_environment(
     # The rmtree below is the most destructive step of the dev create path,
     # and it runs before the clone — so a name that folds onto a production
     # would cost it its data without even needing the branch to exist.
-    _reject_production_target(settings, team, env_name, verb="replace", client=client)
     odoo_container_name = get_resource_name(
         env_name, "odoo", settings.prefix, team.team_id
     )
     try:
         old = client.containers.get(odoo_container_name)
-        old.stop()
-        old.remove(v=True)
-        logger.info("Removed old container %s", odoo_container_name)
     except docker.errors.NotFound:
-        pass
-    except docker.errors.APIError:
+        old = None
+    _reject_production_target(
+        team,
+        env_name,
+        verb="replace",
+        container_labels=old.labels if old is not None else None,
+    )
+    if old is not None:
         try:
-            old.remove(v=True, force=True)
-        except Exception:
+            old.stop()
+            old.remove(v=True)
+            logger.info("Removed old container %s", odoo_container_name)
+        except docker.errors.NotFound:
             pass
+        except docker.errors.APIError:
+            with contextlib.suppress(Exception):
+                old.remove(v=True, force=True)
 
     env_db = get_db_name(env_name, team.team_id)
 
@@ -2726,9 +2717,7 @@ def adopt_existing_environment(
     labels = container.labels
     # Adopting means starting what was found: on a production that would undo
     # a deliberate stop_production and hand a dev caller its URL.
-    _reject_production_target(
-        settings, team, env_name, verb="adopt", container_labels=labels
-    )
+    _reject_production_target(team, env_name, verb="adopt", container_labels=labels)
     current_branch = labels.get("oduflow.git_branch", env_name)
     if branch and branch != current_branch:
         raise ConflictError(
@@ -4509,35 +4498,31 @@ def delete_environment(
     if _target == _ws_root or os.path.commonpath([_ws_root, _target]) != _ws_root:
         raise NotFoundError(f"Environment '{env_name}' does not exist.")
 
-    container_exists = True
-    container_labels: dict[str, str] = {}
     try:
         existing = client.containers.get(odoo_container_name)
-        # Defence in depth on top of team-scoped names: never stop/remove a
-        # container that belongs to another team (issue #39). Treat it as
-        # absent so this team's own DB/workspace/port are still cleaned up.
-        label = existing.labels.get(settings.team_label)
-        if label is not None and label != team.team_id:
-            container_exists = False
-        else:
-            container_labels = dict(existing.labels or {})
     except docker.errors.NotFound:
-        container_exists = False
-
-    if not container_exists and not os.path.exists(workspace_path):
-        raise NotFoundError(f"Environment '{env_name}' does not exist.")
+        existing = None
+    container_labels = dict(existing.labels or {}) if existing is not None else {}
 
     # Before the first irreversible step: a production is deleted through
     # delete_production, which keeps its record, tombstone and retained
     # database consistent. Covers the dashboard route too, which reaches this
     # function without the MCP tool's namespace check.
     _reject_production_target(
-        settings,
         team,
         env_name,
         verb="delete",
-        container_labels=container_labels if container_exists else None,
+        container_labels=container_labels,
     )
+
+    # Never stop/remove a container that belongs to another team (issue #39).
+    # Its labels cannot guide branch deletion either.
+    label = container_labels.get(settings.team_label)
+    if label is not None and label != team.team_id:
+        existing = None
+        container_labels = {}
+    if existing is None and not os.path.exists(workspace_path):
+        raise NotFoundError(f"Environment '{env_name}' does not exist.")
 
     warnings: list[str] = []
 
@@ -4560,11 +4545,10 @@ def delete_environment(
     if team.hostname_registry_path or team.data_dir:
         release_hostname(_hostname_registry_path(team), env_name)
 
-    if container_exists:
+    if existing is not None:
         try:
-            container = client.containers.get(odoo_container_name)
-            container.stop()
-            container.remove(v=True)
+            existing.stop()
+            existing.remove(v=True)
         except docker.errors.NotFound:
             pass
 
@@ -4647,6 +4631,13 @@ def recreate_environment(
     Shared by the dashboard Recreate action and the MCP tool; the caller holds
     the environment lock.
     """
+    if is_prod_env_name(env_name):
+        raise ConflictError(
+            f"Environment '{env_name}' uses a name reserved for production. "
+            "Ask an operator to migrate the development environment to a "
+            "name outside the production namespace."
+        )
+
     from oduflow.docker_ops import system_ops
     from oduflow.docker_ops.client import get_client as _get_client
 
