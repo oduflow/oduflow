@@ -110,10 +110,9 @@ from oduflow.locking import (
     volume_lock_key,
 )
 from oduflow.naming import (
-    PROD_ENV_PREFIX,
+    is_prod_env_name,
     parse_env_vars,
     parse_service_command,
-    slugify_branch,
     validate_env_hostname,
     validate_env_name,
     validate_template_name,
@@ -992,10 +991,10 @@ async def _run_exec_pty(
 def _validate_dev_env_name(env_name: str) -> str:
     """Validate a dev environment name without entering production namespace."""
     validate_env_name(env_name)
-    if slugify_branch(env_name).startswith(PROD_ENV_PREFIX):
+    if is_prod_env_name(env_name):
         raise ValueError(
             f"'{env_name}' is a production environment. Use the production "
-            "deployment workflow instead of dev module operations."
+            "deployment workflow instead of the dev environment operations."
         )
     return env_name
 
