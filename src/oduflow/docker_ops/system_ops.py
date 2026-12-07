@@ -7555,8 +7555,9 @@ def finalize_imported_template(
     token: str = "",
 ) -> dict[str, object]:
     """Publish a staged Odoo.sh import, keeping the upload available on rollback."""
-    client = get_client()
-    prepare_template_import(client, settings, team, template_name)
+    if template_publication_pending(team, template_name):
+        # Recovery can return files to staging or complete the receipt.
+        recover_template_publication(settings, team, template_name)
     receipt = import_publication_receipt(staging_dir, token)
     if os.path.isfile(receipt):
         with open(receipt) as f:
@@ -7594,6 +7595,8 @@ def finalize_imported_template(
         and os.path.isfile(os.path.join(staging_dir, ".filestore-promoted"))
     )
 
+    client = get_client()
+    prepare_template_import(client, settings, team, template_name)
     restored = restore_import_database(
         settings, team, template_name, dump_path=dump_source
     )
