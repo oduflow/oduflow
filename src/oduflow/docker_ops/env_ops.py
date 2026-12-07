@@ -4297,12 +4297,19 @@ def unprotect_environment(
 
 
 def require_environment(settings: Settings, team: TeamSettings, env_name: str) -> None:
-    """Raise NotFoundError unless the team owns an environment by that name."""
+    """Raise NotFoundError unless the team owns an environment by that name.
+
+    The name must match exactly. Container names fold ``/`` to ``-``, so a
+    lookup alone would accept ``feature-x`` for ``feature/x``, or ``prod/shop``
+    for a production (which carries no branch label).
+    """
     client = get_client()
     container_name = get_resource_name(env_name, "odoo", settings.prefix, team.team_id)
     try:
-        client.containers.get(container_name)
+        container = client.containers.get(container_name)
     except docker.errors.NotFound:
+        raise NotFoundError(f"Environment '{env_name}' does not exist.")
+    if container.labels.get(settings.branch_label) != env_name:
         raise NotFoundError(f"Environment '{env_name}' does not exist.")
 
 

@@ -288,9 +288,10 @@ def test_call_scoped_no_env_param_not_injected(monkeypatch, tool_name):
     assert "env_name" not in ctx.message.arguments
 
 
-def test_call_scoped_rejects_non_allowlisted(monkeypatch):
+@pytest.mark.parametrize("tool_name", ["delete_environment", "share_environment"])
+def test_call_scoped_rejects_non_allowlisted(monkeypatch, tool_name):
     _scope(monkeypatch, "main", None)
-    ctx = _Ctx("delete_environment", {})
+    ctx = _Ctx(tool_name, {})
     with pytest.raises(ToolError):
         _run(_middleware().on_call_tool(ctx, _call_next))
 

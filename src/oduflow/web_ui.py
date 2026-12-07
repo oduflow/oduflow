@@ -5750,7 +5750,7 @@ def _build_routes(
             # The MCP endpoint is advertised on the same public origin as share
             # links: the team's own hostname in traefik mode, and the actual
             # request origin (including an upstream tunnel) in port mode.
-            base = _public_base_url(request, settings, team)
+            base = env_share.dashboard_base_url(settings, team, str(request.base_url))
             url = f"{base}/mcp/{quote(branch, safe='/')}"
             return JSONResponse(
                 {"ok": True, "result": {"url": url, "token": token}},
@@ -5764,16 +5764,6 @@ def _build_routes(
                 {"ok": False, "error": "Internal server error."}, status_code=500
             )
 
-    def _public_base_url(
-        request: Request, settings: Settings, team: TeamSettings
-    ) -> str:
-        """Origin share links and MCP endpoints should be opened on. In traefik
-        mode that is the team's own hostname (the env pages are served there);
-        port mode keeps the configured base or the request's own."""
-        if settings.routing_mode == "traefik":
-            return f"{settings.public_scheme_for(team)}://{team.hostname}"
-        return str(request.base_url).rstrip("/")
-
     def _share_payload(
         request: Request,
         settings: Settings,
@@ -5783,11 +5773,10 @@ def _build_routes(
     ) -> dict[str, Any]:
         if not record:
             return {"shared": False, "url": None, "created_at": None}
-        page = ui_scope.PAGE_PREFIX + quote(branch, safe="/")
-        key = quote(str(record["secret"]), safe="")
+        base = env_share.dashboard_base_url(settings, team, str(request.base_url))
         return {
             "shared": True,
-            "url": f"{_public_base_url(request, settings, team)}{page}?key={key}",
+            "url": env_share.share_url(base, branch, str(record["secret"])),
             "created_at": record.get("created_at"),
         }
 
