@@ -188,9 +188,18 @@ def start_reaper(
     locks: LockManager,
     interval: float = SWEEP_INTERVAL_SECONDS,
 ) -> threading.Thread | None:
-    """Start the background sweep thread. Returns None when both behaviors
-    are disabled in the config at startup."""
+    """Start the background sweep thread if any lifecycle policy is enabled."""
     settings = get_settings()
+    overrides = {
+        t.team_id: t.auto_stop_hours
+        for t in settings.teams.values()
+        if t.auto_stop_hours is not None
+    }
+    if overrides:
+        logger.info(
+            "Per-team auto-stop overrides (hours, 0 = off): %s",
+            ", ".join(f"{tid}={h}" for tid, h in sorted(overrides.items())),
+        )
     if (
         not settings.auto_stop_enabled
         and settings.auto_delete_hours <= 0
@@ -216,16 +225,6 @@ def start_reaper(
         settings.auto_delete_hours,
         int(interval),
     )
-    overrides = {
-        t.team_id: t.auto_stop_hours
-        for t in settings.teams.values()
-        if t.auto_stop_hours is not None
-    }
-    if overrides:
-        logger.info(
-            "Per-team auto-stop overrides (hours, 0 = off): %s",
-            ", ".join(f"{tid}={h}" for tid, h in sorted(overrides.items())),
-        )
     if settings.auto_delete_hours > 0:
         logger.warning(
             "auto_delete_hours=%d is ENABLED: unprotected environments stopped "

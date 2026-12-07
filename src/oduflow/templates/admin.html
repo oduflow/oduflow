@@ -203,6 +203,8 @@
   .field-key { color: var(--text-dim); font-family: var(--font-mono); font-size: var(--text-2xs); }
   .field-body { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
   .field-help { color: var(--text-dim); font-size: var(--text-xs); line-height: 1.45; }
+  .field-error { color: var(--red); }
+  .field-error:empty { position: absolute; }
   .field-note { color: var(--text-dim); font-size: var(--text-xs); line-height: 1.45; }
   .field-note::before { content: "Note: "; font-weight: 600; color: var(--text); }
   .field.edited .field-label label::after { content: " ·"; color: var(--accent); }
@@ -784,10 +786,20 @@ function renderField(f, path, opts) {
     control = '<input class="text-input mono" id="' + id + '" value="' + esc(val === undefined ? '' : val) + '" placeholder="' + esc(ph) + '" ' +
       'spellcheck="false" autocomplete="off" onchange="onText(this, ' + esc(JSON.stringify(path)) + ')">';
   } else if (f.kind === 'int' || f.kind === 'float') {
-    control = '<input class="text-input mono" type="number" id="' + id + '"' + (f.kind === 'float' ? ' step="any"' : ' step="1"') +
+    var isFloat = f.kind === 'float';
+    var numberHandler = 'onNumber(this, ' + esc(JSON.stringify(path)) + ', ' + isFloat + ')';
+    control = '<input class="text-input mono" type="number" id="' + id + '"' + (isFloat ? ' step="any"' : ' step="1"') +
       (f.minimum !== undefined ? ' min="' + f.minimum + '"' : '') +
       ' value="' + esc(val === undefined ? '' : val) + '" placeholder="' + esc(f.placeholder || (defaultText(f) ? 'Default: ' + defaultText(f) : '')) + '"' +
-      ' onchange="onNumber(this, ' + esc(JSON.stringify(path)) + ', ' + (f.kind === 'float') + ')">';
+      ' onchange="' + numberHandler + '"';
+    // An incomplete number can expose an empty value without firing change.
+    if (!isFloat) {
+      control += ' onblur="if (this.validity.badInput) ' + numberHandler + '"' +
+        ' oninput="this.nextElementSibling.textContent = \'\'" aria-describedby="' + id + '-error">' +
+        '<div class="field-help field-error" id="' + id + '-error" role="status"></div>';
+    } else {
+      control += '>';
+    }
   } else if (f.kind === 'bool') {
     var sel = val === undefined ? '' : (val ? 'true' : 'false');
     control = '<select class="text-input" id="' + id + '" onchange="onBool(this, ' + esc(JSON.stringify(path)) + ')">' +
@@ -877,12 +889,31 @@ function onText(el, path) {
   if (v === '') draftPut(path, null, true); else draftPut(path, v, false);
   markEdited(el, path);
 }
+function isWholeNumberText(value) {
+  // valueAsNumber can round a fraction or underflow to a whole number.
+  var [coefficient, exponent = '0'] = value.toLowerCase().split('e');
+  var [whole, fraction = ''] = coefficient.replace(/^[-+]/, '').split('.');
+  var digits = (whole + fraction).replace(/0+$/, '');
+  return digits === '' || digits.length <= whole.length + Number(exponent);
+}
 function onNumber(el, path, isFloat) {
   var v = el.value.trim();
-  if (v === '') { draftPut(path, null, true); markEdited(el, path); return; }
-  var n = isFloat ? parseFloat(v) : parseInt(v, 10);
-  if (isNaN(n)) { showToast('Enter a number', true); return; }
-  draftPut(path, n, false); markEdited(el, path);
+  var n = isFloat ? parseFloat(v) : el.valueAsNumber;
+  if (!isFloat && (el.validity.badInput || !el.validity.valid ||
+      (v !== '' && (!Number.isSafeInteger(n) || !isWholeNumberText(v))))) {
+    el.nextElementSibling.textContent = el.validationMessage ||
+      'Enter a whole number in the safe integer range.';
+    el.value = el.dataset.previousValue ?? el.defaultValue;
+    return;
+  }
+  if (v === '') {
+    draftPut(path, null, true);
+  } else {
+    if (isNaN(n)) { showToast('Enter a number', true); return; }
+    draftPut(path, n, false);
+  }
+  if (!isFloat) el.dataset.previousValue = v;
+  markEdited(el, path);
 }
 function onBool(el, path) {
   if (el.value === '') draftPut(path, null, true); else draftPut(path, el.value === 'true', false);

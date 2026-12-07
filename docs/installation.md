@@ -549,7 +549,7 @@ Each `[team.*]` section defines an isolated team with its own workspaces, templa
 | `db_quota_gb` | `50` | Combined size cap for the team's environment and template PostgreSQL databases. `0` disables the check |
 | `disk_quota_gb` | `0` | Kernel-enforced cap for team files and databases when the data filesystem supports XFS project quotas. `0` disables it |
 | `public_scheme` | *(empty — global value)* | Per-team override of `[routing].public_scheme` (`http` or `https`) for the URLs handed out for this team. Lets one `tls = false` deployment mix a plain-HTTP LAN team with a team fronted by a TLS-terminating upstream such as a Cloudflare tunnel — see [Traefik routing](traefik.md#mixing-http-and-https-teams-in-one-deployment). Same wire-reality rules as the global setting: `https` is rejected in port mode, `http` is rejected with `tls = true` or `tls = {}` |
-| `auto_stop_hours` | *(unset — global value)* | Per-team override of `[lifecycle].auto_stop_hours`: hours without work before this team's environments are auto-stopped. Unset uses the global value; `0` disables auto-stop for this team only. Must be a whole number `>= 0`. Applies live on the next sweep (a restart is needed only if every team resolved to auto-stop off at startup) |
+| `auto_stop_hours` | *(unset — global value)* | Per-team override of `[lifecycle].auto_stop_hours`: hours without work before this team's environments are auto-stopped. Unset uses the global value. `0` disables auto-stop for this team only. Must be a whole number `>= 0`. See [applying lifecycle settings](#applying-lifecycle-settings) below |
 | `[team.X.agent_env]` | *(empty)* | Sub-table of environment variables injected into the team's agent container — provider credentials (`CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENCODE_API_KEY`, or any provider-specific OpenCode variable) and custom vars |
 | `[team.X.image_registry]` | *(absent — default limits, no publishing)* | Sub-table for the container image build MCP tools. Building works without it; the section tunes the build limits, enables publishing, and can switch building off. Its keys are documented under [Image registry settings](#image-registry-settings) |
 
@@ -571,6 +571,20 @@ team_{ID}/
 ├── .git-credentials      # Git credentials for this team
 └── agent_guides/         # AI agent guides (markdown)
 ```
+
+### Applying lifecycle settings
+
+After editing `oduflow.toml` by hand, refresh the Server settings console
+(`/admin`) and click **Apply now** when offered. This button appears when
+all pending changes are marked **Live**. You can also restart Oduflow to
+load the file. Saving through the console applies **Live** changes as
+part of the save when they are valid with the running configuration.
+
+The reaper starts if, at Oduflow startup, any team has a positive effective
+auto-stop threshold (its own override or the inherited global value), or
+if global `auto_delete_hours` or `prod_purge_hours` is positive. A running
+reaper uses applied thresholds on its next sweep. If all three policies
+were inactive at startup, restart Oduflow after enabling one.
 
 ### Image registry settings
 

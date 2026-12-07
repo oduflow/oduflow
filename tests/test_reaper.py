@@ -591,10 +591,14 @@ class TestPerTeamAutoStop:
         assert result is not None
         thread.assert_called_once()
 
-    def test_start_reaper_off_when_every_team_resolves_to_zero(self, tmp_path):
+    def test_start_reaper_off_when_every_team_resolves_to_zero(self, tmp_path, caplog):
         team = TeamSettings(team_id="1", data_dir=str(tmp_path), auto_stop_hours=0)
         settings = _settings(tmp_path, team, stop_hours=48, delete_hours=0)
-        with patch("threading.Thread") as thread:
+        with (
+            caplog.at_level("INFO", logger=reaper.logger.name),
+            patch("threading.Thread") as thread,
+        ):
             result = reaper.start_reaper(lambda: settings, LockManager())
         assert result is None
         thread.assert_not_called()
+        assert "Per-team auto-stop overrides (hours, 0 = off): 1=0" in caplog.messages

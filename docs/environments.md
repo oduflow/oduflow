@@ -555,6 +555,17 @@ section); leaving it empty falls back to the global value. Auto-delete and
 production purge stay global. Protecting an environment is still the way to
 exempt a single environment while the rest of the team keeps its threshold.
 
+After editing `oduflow.toml` by hand, refresh `/admin` and click **Apply now**
+when offered, or restart Oduflow. Saving through the console applies
+changes marked **Live** as part of the save when they are valid with the
+running configuration.
+
+The reaper uses applied thresholds on its next sweep. The thread starts
+when Oduflow starts with a positive effective auto-stop threshold for any
+team, a positive global `auto_delete_hours`, or a positive global
+`prod_purge_hours`. If all three policies were inactive at startup,
+restart Oduflow after enabling one.
+
 `prod_purge_hours` concerns [productions](production.md#deleting-a-production),
 not dev environments: it reclaims the database and files that
 `delete_production` keeps on disk.
