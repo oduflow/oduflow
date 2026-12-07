@@ -63,7 +63,7 @@ user = "odoo"
 # password auto-generated on first launch. Set explicitly to override.
 # PostgreSQL 15-17. A newer major upgrades existing clusters on the next start:
 # https://docs.oduflow.dev/installation/#upgrading-postgresql
-image = "pgvector/pgvector:0.8.7-pg16-bookworm"
+image = "pgvector/pgvector:0.8.7-pg16-trixie"
 # For PostgreSQL 17, comment out the line above and uncomment the next line.
 # image = "pgvector/pgvector:0.8.7-pg17-bookworm"
 

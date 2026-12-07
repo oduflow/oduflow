@@ -167,10 +167,30 @@ output, including under `--force`.
 
 Oduflow supports PostgreSQL 15, 16 and 17; Odoo 20 needs 16 or newer, and the
 `postgres:18` images use a different data layout. New installations use
-`pgvector/pgvector:0.8.7-pg16-bookworm`. An existing cluster keeps its major version until you raise
+`pgvector/pgvector:0.8.7-pg16-trixie`. An existing cluster keeps its major version until you raise
 `[database].image`: a newer default never upgrades a cluster. If
 `oduflow.toml` has no `image` key while a cluster holds older data, startup
 asks you to set the key explicitly, to keep the cluster or to upgrade it.
+
+For an existing development or production volume, use an image with the same
+collation versions as the volume. Recreated PostgreSQL containers check the
+catalog's recorded and actual database collation versions before joining the
+application networks. If you initialized the volume with Bookworm, pin a
+compatible image in `[database].image`, such as
+`pgvector/pgvector:0.8.7-pg16-bookworm`. A planned change of collation
+requires rebuilding affected objects before refreshing their recorded
+versions. Oduflow keeps the version recorded by PostgreSQL.
+
+Managed restores support pgvector in schema `public`. If an archive declares
+the extension in another schema, move it to `public` on the source
+database and take a new dump. Ordinary dumps, including dumps containing a
+table called `public.vector`, restore without preinstalling pgvector.
+
+To replace a published template and keep a recoverable copy of its files,
+import from an Odoo.sh upload, an S3 source or a local path outside the
+published template. When refreshing from the template's own directory,
+Oduflow can roll back its database and metadata changes. Files previously
+overwritten by an external sync are already the refresh inputs.
 
 Both clusters are upgraded together. Prepare the server first:
 
@@ -334,7 +354,7 @@ mode = "port"               # "port" (direct host port) | "traefik" (reverse pro
 [database]
 user = "odoo"               # PostgreSQL user for the shared database container
 # password = "..."          # auto-generated on first launch; set explicitly to override
-image = "pgvector/pgvector:0.8.7-pg16-bookworm"  # PostgreSQL Docker image (15-17; a newer major upgrades)
+image = "pgvector/pgvector:0.8.7-pg16-trixie"  # PostgreSQL Docker image (15-17; a newer major upgrades)
 
 # ── Storage ───────────────────────────────────────────
 [storage]
@@ -456,7 +476,7 @@ port_range = [50000, 50100]          # port range for Odoo containers [start, en
 |---|---|---|
 | `[database].user` | `odoo` | PostgreSQL user for the shared database container |
 | `[database].password` | *(generated)* | PostgreSQL password. The bundled config omits it and one is auto-generated on first launch; set explicitly to override |
-| `[database].image` | `pgvector/pgvector:0.8.7-pg16-bookworm` | PostgreSQL Docker image for both the development and production clusters: PostgreSQL 15, 16 or 17. A newer major than a cluster's data upgrades it on the next start (see [Upgrading PostgreSQL](#upgrading-postgresql)); an older one is refused |
+| `[database].image` | `pgvector/pgvector:0.8.7-pg16-trixie` | PostgreSQL Docker image for both the development and production clusters: PostgreSQL 15, 16 or 17. A newer major than a cluster's data upgrades it on the next start (see [Upgrading PostgreSQL](#upgrading-postgresql)); an older one is refused |
 
 ### Storage settings
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import gzip
 import hashlib
 import io
@@ -16,6 +17,7 @@ import stat
 import subprocess
 import sys
 import tarfile
+import tempfile
 import threading
 import time
 import uuid
@@ -33,6 +35,7 @@ from oduflow.docker_ops.client import (
     container_env,
     get_client,
     get_odoo_uid_gid,
+    run_for_output,
 )
 from oduflow.docker_ops.stats import default_env_limits
 from oduflow.errors import (
@@ -50,6 +53,7 @@ from oduflow.fsutil import (
 from oduflow.module_versions import odoo_series
 from oduflow.naming import (
     PROD_ENV_PREFIX,
+    TEMPLATE_SCRATCH_DB_RE,
     get_db_name,
     get_service_database_name,
     get_tablespace_name,
@@ -1215,9 +1219,11 @@ def get_team_db_usage_bytes(
     rows = _exec_sql(
         client,
         settings,
-        "SELECT datname, pg_database_size(datname) FROM pg_database "
-        "WHERE NOT datistemplate;",
+        "SELECT d.datname, pg_database_size(d.datname), t.spcname FROM pg_database d "
+        "JOIN pg_tablespace t ON t.oid = d.dattablespace "
+        "WHERE NOT d.datistemplate OR starts_with(d.datname, 'oduflow$tpl_');",
     )
+    tablespace = get_tablespace_name(team.team_id)
     prefixes = (
         f"oduflow_{team.team_id}_",
         f"oduflow_template_{team.team_id}_",
@@ -1228,10 +1234,14 @@ def get_team_db_usage_bytes(
     }
     total = 0
     for line in rows.splitlines():
-        name, _, size = line.partition("|")
+        name, _, rest = line.partition("|")
+        size, _, placement = rest.partition("|")
         if not size.strip().isdigit():
             continue
-        if name.startswith(prefixes) or name in service_databases:
+        if TEMPLATE_SCRATCH_DB_RE.fullmatch(name):
+            if placement == tablespace:
+                total += int(size)
+        elif name.startswith(prefixes) or name in service_databases:
             total += int(size)
     return total
 
@@ -3580,6 +3590,33 @@ def enable_vector_in_empty_database(
     return True
 
 
+def database_uses_vector(
+    client: DockerClient,
+    settings: Settings,
+    database: str,
+    *,
+    container_name: str | None = None,
+) -> bool:
+    """Read the extension's schema from the source database's catalog."""
+    output = _exec_sql(
+        client,
+        settings,
+        "SELECT coalesce(json_agg(n.nspname), '[]'::json) FROM pg_catalog.pg_extension e "
+        "JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) e.extnamespace "
+        "WHERE e.extname OPERATOR(pg_catalog.=) 'vector'::pg_catalog.name;",
+        db=database,
+        container_name=container_name,
+    )
+    schemas = _json_answer(output, list)
+    if schemas is None:
+        raise PrerequisiteNotMetError(
+            f"Could not inspect extensions in PostgreSQL database {database!r}."
+        )
+    for schema in schemas:
+        pgvector.require_public_schema(schema)
+    return bool(schemas)
+
+
 def _create_load_db(
     client: DockerClient,
     settings: Settings,
@@ -3588,6 +3625,7 @@ def _create_load_db(
     *,
     tablespace: str | None = None,
     container_name: str | None = None,
+    prepare_vector: bool = False,
 ) -> bool:
     """Create the empty *database* for the non-superuser *owner* to restore into.
 
@@ -3604,9 +3642,16 @@ def _create_load_db(
         container_name=container_name,
     )
     restrict_database_access(client, settings, database, container_name=container_name)
-    has_vector = enable_vector_in_empty_database(
+    has_vector = prepare_vector and enable_vector_in_empty_database(
         client, settings, database, container_name=container_name
     )
+    if prepare_vector and not has_vector:
+        host = container_name or settings.shared_db_container
+        major = _server_version_num(settings, client.containers.get(host)) // 10000
+        raise PrerequisiteNotMetError(
+            f"This dump requires pgvector. The running {host} container does not provide "
+            f'the "vector" extension. Use a compatible pgvector image for PostgreSQL {major}.'
+        )
     _exec_sql(
         client,
         settings,
@@ -3712,7 +3757,7 @@ def _template_restore_command(
     database: str,
     strict: bool,
     jobs: int | None = None,
-    has_vector: bool = False,
+    filter_vector_comment: bool = False,
 ) -> list[str]:
     """The client command restoring the dump mounted in a restore client.
 
@@ -3737,7 +3782,7 @@ def _template_restore_command(
                 jobs = _pg_restore_jobs()
             if jobs > 1:
                 tool += ["-j", str(jobs)]
-        if has_vector:
+        if filter_vector_comment:
             return pgvector.archive_command(tool, _RESTORE_CLIENT_DUMP, gzipped=gzipped)
     if gzipped:
         if text_dump:
@@ -3750,6 +3795,73 @@ def _template_restore_command(
     if text_dump:
         return [*tool, "-f", _RESTORE_CLIENT_DUMP]
     return [*tool, _RESTORE_CLIENT_DUMP]
+
+
+def _dump_vector(
+    client: DockerClient,
+    image: str,
+    path: str,
+    *,
+    text_dump: bool,
+    gzipped: bool,
+) -> pgvector.DumpVector:
+    """Inspect a dump using the same client image that will restore it."""
+    if text_dump:
+        return pgvector.inspect_sql(path, gzipped=gzipped)
+
+    def inspect(command: list[str]) -> bytes:
+        try:
+            return run_for_output(
+                client,
+                image,
+                command[1:],
+                entrypoint=command[0],
+                network_mode="none",
+                user=_restore_client_user(path),
+                volumes={
+                    os.path.abspath(path): {"bind": _RESTORE_CLIENT_DUMP, "mode": "ro"}
+                },
+                cap_drop=["ALL"],
+                security_opt=["no-new-privileges"],
+            )
+        except docker.errors.ContainerError as exc:
+            err = exc.stderr or b""
+            if isinstance(err, bytes):
+                err = err.decode(errors="replace")
+            raise ExternalCommandError(
+                "pg_restore --list", exc.exit_status, err[-2000:]
+            ) from exc
+
+    archive = shlex.quote(_RESTORE_CLIENT_DUMP)
+    listing = f"pg_restore --list {archive}"
+    if gzipped:
+        listing = f"gzip -dc {archive} | pg_restore --list"
+        toc = inspect(["sh", "-c", listing])
+    else:
+        toc = inspect(["pg_restore", "--list", _RESTORE_CLIENT_DUMP])
+    if not pgvector.archive_declares_vector(toc):
+        return pgvector.DumpVector()
+
+    # The TOC names the extension, but omits its schema. Ask pg_restore to
+    # emit only that entry. This helper has no database credentials or network.
+    restore = 'pg_restore --schema-only --use-list="$toc" --file=-'
+    restore = f"gzip -dc {archive} | {restore}" if gzipped else f"{restore} {archive}"
+    sql = inspect(
+        [
+            "sh",
+            "-ec",
+            """toc=$(mktemp); trap 'rm -f "$toc"' EXIT; """
+            f"({listing}) | sed -nE '/^[0-9]+; [0-9]+ [0-9]+ EXTENSION - vector[[:space:]]*$/p' "
+            '> "$toc"; test -s "$toc"; ' + restore,
+        ]
+    )
+    if not pgvector.sql_declares_vector(iter(sql.splitlines(keepends=True))):
+        raise PrerequisiteNotMetError(
+            "The dump's pgvector TOC entry has no CREATE EXTENSION statement."
+        )
+    return pgvector.DumpVector(
+        required=True, filter_comment=pgvector.archive_vector_comment(toc)
+    )
 
 
 def _restore_client_user(dump_path: str) -> str:
@@ -3850,6 +3962,7 @@ def restore_archive_as_role(
     container_name: str | None = None,
     jobs: int = 1,
     label: str = "pg_restore",
+    vector: pgvector.DumpVector | None = None,
 ) -> None:
     """Restore a ``pg_dump -Fc`` archive into *database* as its owner *role*.
 
@@ -3875,26 +3988,36 @@ def restore_archive_as_role(
             "PostgreSQL superuser: the database has no scoped role."
         )
     host = container_name or settings.shared_db_container
+    db_container = client.containers.get(host)
+    if vector is None:
+        vector = _dump_vector(
+            client,
+            _container_image(db_container, settings.postgres_image),
+            dump_path,
+            text_dump=False,
+            gzipped=False,
+        )
+        has_vector = database_uses_vector(
+            client, settings, database, container_name=host
+        )
+        if vector.required != has_vector:
+            raise PrerequisiteNotMetError(
+                "The archive and destination database disagree about pgvector. "
+                "Check the target image and retry from a fresh source dump."
+            )
+
     exit_code, output = _run_restore_client(
         client,
         settings,
         team,
-        client.containers.get(host),
+        db_container,
         _template_restore_command(
             text_dump=False,
             gzipped=False,
             database=database,
             strict=False,
             jobs=jobs,
-            has_vector=_exec_sql(
-                client,
-                settings,
-                "SELECT 1 FROM pg_catalog.pg_extension WHERE extname = 'vector';",
-                db=database,
-                user=role,
-                container_name=container_name,
-            )
-            == "1",
+            filter_vector_comment=vector.filter_comment,
         ),
         role=role,
         password=password,
@@ -3980,6 +4103,62 @@ def sweep_pg_exchange(settings: Settings) -> int:
     return removed
 
 
+def _pg_startup_network(client: DockerClient, name: str, labels: dict[str, str]) -> Any:
+    network = f"{name}-startup"
+    try:
+        return client.networks.get(network)
+    except docker.errors.NotFound:
+        return client.networks.create(network, internal=True, labels=labels)
+
+
+def _require_matching_collations(
+    client: DockerClient, settings: Settings, container_name: str
+) -> None:
+    _wait_pg_ready(client, settings, container_name=container_name)
+    output = _exec_sql(
+        client,
+        settings,
+        "SELECT coalesce(json_agg(datname ORDER BY datname), '[]'::json) FROM pg_database "
+        "WHERE datallowconn AND datcollversion IS DISTINCT FROM "
+        "pg_database_collation_actual_version(oid);",
+        container_name=container_name,
+    )
+    mismatches = _json_answer(output, list)
+    if mismatches is None:
+        raise PrerequisiteNotMetError(
+            f"Could not verify PostgreSQL collations in {container_name}."
+        )
+    if mismatches:
+        raise PrerequisiteNotMetError(
+            f"PostgreSQL collation versions differ in {container_name}: {', '.join(mismatches)}. "
+            "Choose a compatible [database].image for the existing volume, or migrate and "
+            "rebuild dependent indexes before refreshing the collation versions."
+        )
+
+
+def _admit_pg_container(
+    client: DockerClient, settings: Settings, container: Any, name: str
+) -> None:
+    """Check a new container on an isolated network before connecting apps."""
+    container.reload()
+    startup_network = f"{name}-startup"
+    networks = container.attrs["NetworkSettings"]["Networks"]
+    isolated = startup_network in networks
+    try:
+        _require_matching_collations(client, settings, name)
+    except Exception:
+        if isolated and settings.shared_network not in networks:
+            # Preserve the named volume and let a compatible image recreate
+            # the container on the next attempt.
+            container.remove(force=True)
+        raise
+    if isolated:
+        if settings.shared_network not in networks:
+            client.networks.get(settings.shared_network).connect(container)
+        client.networks.get(startup_network).disconnect(container)
+        client.networks.get(startup_network).remove()
+
+
 def _ensure_pg_container(
     client: DockerClient, settings: Settings, system_labels: dict[str, str]
 ) -> None:
@@ -4010,15 +4189,21 @@ def _ensure_pg_container(
         db_container = client.containers.get(settings.shared_db_container)
         if db_container.status != "running":
             db_container.start()
+        _admit_pg_container(
+            client, settings, db_container, settings.shared_db_container
+        )
         return
     except docker.errors.NotFound:
         pass
 
-    client.containers.run(
+    startup_network = _pg_startup_network(
+        client, settings.shared_db_container, system_labels
+    )
+    db_container = client.containers.run(
         settings.postgres_image,
         name=settings.shared_db_container,
         detach=True,
-        network=settings.shared_network,
+        network=startup_network.name,
         volumes={
             settings.shared_db_volume: {
                 "bind": "/var/lib/postgresql/data",
@@ -4039,6 +4224,7 @@ def _ensure_pg_container(
         labels=system_labels,
         restart_policy={"Name": "unless-stopped"},
     )
+    _admit_pg_container(client, settings, db_container, settings.shared_db_container)
     logger.info("Created container %s", settings.shared_db_container)
 
 
@@ -4143,6 +4329,7 @@ def _ensure_prod_pg_container(
         conf_path = _prod_pg_conf_path(settings)
         if os.path.isfile(conf_path):
             _warn_stale_prod_pg_conf(settings, conf_path)
+        _admit_pg_container(client, settings, db_container, settings.prod_db_container)
         return
     except docker.errors.NotFound:
         pass
@@ -4150,11 +4337,14 @@ def _ensure_prod_pg_container(
     conf_path = _ensure_prod_pg_conf(settings)
     os.makedirs(walg.bin_host_dir(settings), exist_ok=True)
     os.makedirs(walg.conf_host_dir(settings), exist_ok=True)
-    client.containers.run(
+    startup_network = _pg_startup_network(
+        client, settings.prod_db_container, system_labels
+    )
+    db_container = client.containers.run(
         settings.postgres_image,
         name=settings.prod_db_container,
         detach=True,
-        network=settings.shared_network,
+        network=startup_network.name,
         volumes={
             settings.prod_db_volume: {
                 "bind": "/var/lib/postgresql/data",
@@ -4175,6 +4365,7 @@ def _ensure_prod_pg_container(
         labels={**system_labels, "oduflow.prod": "true"},
         restart_policy={"Name": "unless-stopped"},
     )
+    _admit_pg_container(client, settings, db_container, settings.prod_db_container)
     logger.info("Created container %s", settings.prod_db_container)
 
 
@@ -4489,7 +4680,6 @@ def _container_output(output: bytes | str) -> str:
 
 def _install_pg_hba_content(container: Any, hba_path: str, content: str) -> None:
     """Atomically install *content* at the active HBA path in the PG volume."""
-    import tempfile
 
     destination_dir = os.path.dirname(hba_path)
     staged_name = f".pg_hba.oduflow-{uuid.uuid4().hex}"
@@ -4717,6 +4907,7 @@ def init_system(
     _ensure_pg_container(client, settings, system_labels)
 
     _wait_pg_ready(client, settings)
+    recover_template_publications(client, settings)
 
     for team in settings.teams.values():
         ensure_team_network(client, settings, team)
@@ -4826,12 +5017,8 @@ def restore_import_database(
 ) -> dict[str, Any]:
     """Restore and validate a staged upload before replacing the published DB."""
     client = get_client()
-    tpl_db = get_template_db_name(template_name, team.team_id)
-    # Keep the published database usable while validating the incoming one.
-    # Per-template locks serialize attempts. Stable scratch names let the next
-    # attempt reclaim either database left by a server crash.
-    incoming, previous = _template_scratch_databases(team, template_name)
-    _discard_import_database(client, settings, previous)
+    incoming, _ = _template_scratch_databases(team, template_name)
+    _discard_import_database(client, settings, team, incoming)
     try:
         result = _load_template_database(
             client,
@@ -4848,74 +5035,14 @@ def restore_import_database(
             result["manifest"] = _read_template_manifest_from_db(
                 client, settings, team, incoming
             )
-        swap = ""
-        replaced_metadata = None
-        replacing = _db_exists(client, settings, tpl_db)
-        if replacing:
-            # Once the database changes, a crashed promotion must not let
-            # the previous source ETag skip the next restore, nor its sync
-            # snapshot describe the new data.
-            replaced_metadata = _forget_published_source(team, template_name)
-            swap = f'ALTER DATABASE "{tpl_db}" RENAME TO "{previous}"; '
-        # A single transaction: if a clone is using the published template,
-        # a failed rename leaves it intact, and so its metadata.
-        try:
-            _exec_sql(
-                client,
-                settings,
-                swap + f'ALTER DATABASE "{incoming}" RENAME TO "{tpl_db}";',
-            )
-        except BaseException:
-            if replaced_metadata is not None:
-                atomic_write_private_json(
-                    team.get_template_metadata_path(template_name), replaced_metadata
-                )
-            raise
     except BaseException:
         try:
-            _discard_import_database(client, settings, incoming)
+            _discard_import_database(client, settings, team, incoming)
         except Exception:
             logger.exception("Could not remove failed import database %s", incoming)
         raise
-    if replacing:
-        try:
-            _discard_import_database(client, settings, previous)
-        except Exception:
-            logger.exception(
-                "Could not retire replaced database %s; the next import will retry",
-                previous,
-            )
-    result["template_db"] = tpl_db
-    result["database_created"] = not replacing
+    result["template_db"] = get_template_db_name(template_name, team.team_id)
     return result
-
-
-def _forget_published_source(
-    team: TeamSettings, template_name: str
-) -> dict[str, Any] | None:
-    """Drop what ties the metadata to the published database's source.
-
-    Returns the metadata as it was when anything was dropped, for a failed
-    swap to put back.
-    """
-    from oduflow.template_generations import TEMPLATE_SNAPSHOT_KEY
-
-    path = team.get_template_metadata_path(template_name)
-    try:
-        with open(path) as f:
-            metadata = json.load(f)
-    except (OSError, ValueError):
-        # Nothing readable to trust; the import rewrites it anyway.
-        return None
-    if not isinstance(metadata, dict):
-        return None
-    keys = [k for k in ("source_dump_etag", TEMPLATE_SNAPSHOT_KEY) if k in metadata]
-    if not keys:
-        return None
-    atomic_write_private_json(
-        path, {k: v for k, v in metadata.items() if k not in keys}
-    )
-    return metadata
 
 
 def _template_scratch_databases(
@@ -4927,21 +5054,31 @@ def _template_scratch_databases(
     )
 
 
-def discard_template_scratch_databases(
-    client: DockerClient, settings: Settings, team: TeamSettings, template_name: str
-) -> None:
-    """Drop what a crashed or failed import of *template_name* left behind."""
-    for database in _template_scratch_databases(team, template_name):
-        try:
-            _discard_import_database(client, settings, database)
-        except Exception:
-            logger.exception("Could not remove import scratch database %s", database)
-
-
 def _discard_import_database(
-    client: DockerClient, settings: Settings, database: str
+    client: DockerClient,
+    settings: Settings,
+    team: TeamSettings,
+    database: str,
+    *,
+    previous_oid: str = "",
 ) -> None:
     if _db_exists(client, settings, database):
+        tablespace = get_tablespace_name(team.team_id).replace("'", "''")
+        ownership = (
+            f"d.oid = {int(previous_oid)}"
+            if previous_oid
+            else f"t.spcname = '{tablespace}'"
+        )
+        owned = _exec_sql(
+            client,
+            settings,
+            "SELECT 1 FROM pg_database d JOIN pg_tablespace t ON t.oid = d.dattablespace "
+            f"WHERE d.datname = '{database}' AND {ownership};",
+        )
+        if owned != "1":
+            raise ConflictError(
+                f"Could not verify ownership of import database {database!r}."
+            )
         stale_loader = _stale_template_loader(client, settings, database)
         _exec_sql(client, settings, f'ALTER DATABASE "{database}" IS_TEMPLATE false;')
         _exec_sql(client, settings, f'DROP DATABASE "{database}" WITH (FORCE);')
@@ -4950,48 +5087,318 @@ def _discard_import_database(
     _retire_stale_template_loaders(client, settings, database)
 
 
+def discard_template_scratch_databases(
+    client: DockerClient, settings: Settings, team: TeamSettings, template_name: str
+) -> None:
+    for database in _template_scratch_databases(team, template_name):
+        _discard_import_database(client, settings, team, database)
+
+
+def _template_publication_dir(team: TeamSettings, name: str) -> pathlib.Path:
+    key = get_template_scratch_db_name(name, team.team_id, "import").rsplit("_", 1)[1]
+    return pathlib.Path(team.data_dir, ".template-publications", key)
+
+
 @contextlib.contextmanager
-def publishing_new_template(
+def template_snapshot_lock(
+    team: TeamSettings, name: str, *, publishing: bool = False
+) -> Iterator[None]:
+    """Serialize a DB+files publish against readers that consume both."""
+    directory = _template_publication_dir(team, name)
+    directory.parent.mkdir(parents=True, exist_ok=True)
+    with (directory.parent / (directory.name + ".lock")).open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX if publishing else fcntl.LOCK_SH)
+        if not publishing and (directory / "journal.json").exists():
+            raise ConflictError(
+                f"Template {name!r} has an unfinished import. Retry the import to recover it."
+            )
+        yield
+
+
+def _publication_db_lock(database: str) -> str:
+    key = int.from_bytes(
+        hashlib.sha256(database.encode()).digest()[:8], "big", signed=True
+    )
+    return f"SELECT pg_advisory_xact_lock({key}); "
+
+
+def _publication_swap(
+    client: DockerClient, settings: Settings, old: str, staged: str, backup: str
+) -> None:
+    # One transaction and a database-side lock for recovery if psql outlives
+    # a killed Oduflow process while PostgreSQL is still committing the swap.
+    rename = (
+        f'ALTER DATABASE "{_quote_ident(old)}" RENAME TO "{_quote_ident(backup)}"; '
+        if backup
+        else ""
+    )
+    _exec_sql(
+        client,
+        settings,
+        _publication_db_lock(old)
+        + rename
+        + f'ALTER DATABASE "{_quote_ident(staged)}" RENAME TO "{_quote_ident(old)}";',
+    )
+
+
+def _rollback_template_publication(
+    client: DockerClient, settings: Settings, team: TeamSettings, state: dict[str, Any]
+) -> None:
+    name = state["template"]
+    directory = _template_publication_dir(team, name)
+    live_dir = pathlib.Path(team.get_template_dir(name))
+    for part, source, existed in reversed(state["parts"]):
+        live = live_dir / part
+        backup = directory / part
+        if source and not os.path.lexists(source) and os.path.lexists(live):
+            os.replace(live, source)
+        elif not existed or os.path.lexists(backup):
+            if live.is_dir() and not live.is_symlink():
+                shutil.rmtree(live)
+            else:
+                live.unlink(missing_ok=True)
+        if os.path.lexists(backup):
+            os.replace(backup, live)
+    if not state["had_dir"] and live_dir.exists():
+        live_dir.rmdir()
+    if state["reload_db"]:
+        incoming, previous = _template_scratch_databases(team, name)
+        live_db = get_template_db_name(name, team.team_id)
+        _exec_sql(client, settings, _publication_db_lock(live_db))
+        if _db_exists(client, settings, previous):
+            _publication_swap(client, settings, live_db, previous, incoming)
+        elif not state["replacing"] and not _db_exists(client, settings, incoming):
+            if _db_exists(client, settings, live_db):
+                _exec_sql(
+                    client,
+                    settings,
+                    f'ALTER DATABASE "{live_db}" RENAME TO "{incoming}";',
+                )
+
+
+def _finish_template_publication(
+    client: DockerClient, settings: Settings, team: TeamSettings, state: dict[str, Any]
+) -> None:
+    directory = _template_publication_dir(team, state["template"])
+    if state["reload_db"]:
+        _, previous = _template_scratch_databases(team, state["template"])
+        _discard_import_database(
+            client, settings, team, previous, previous_oid=state["previous_oid"]
+        )
+    if state.get("receipt"):
+        receipt, result = state["receipt"]
+        atomic_write_private_json(receipt, result)
+    # Once the journal is removed, only retired files remain in this directory.
+    (directory / "journal.json").unlink()
+    shutil.rmtree(directory, ignore_errors=True)
+
+
+def _recover_template_publication(
+    client: DockerClient, settings: Settings, team: TeamSettings, name: str
+) -> None:
+    directory = _template_publication_dir(team, name)
+    journal = directory / "journal.json"
+    try:
+        state = json.loads(journal.read_text())
+    except FileNotFoundError:
+        return
+    if state["template"] != name:
+        raise ConflictError(f"Unexpected publication journal for template {name!r}.")
+    from oduflow.docker_ops import env_ops
+
+    with env_ops.remount_template_overlays(
+        client, settings, team, name, interrupted=state.get("overlays", {})
+    ) as remount:
+        if remount.failures:
+            raise ConflictError(
+                f"Could not unmount all overlays for template {name!r}."
+            )
+        if not state["committed"]:
+            _rollback_template_publication(client, settings, team, state)
+    if remount.failures:
+        raise ConflictError(f"Could not recover all overlays for template {name!r}.")
+    if state["committed"]:
+        _finish_template_publication(client, settings, team, state)
+    else:
+        journal.unlink()
+        shutil.rmtree(directory, ignore_errors=True)
+
+
+def template_publication_pending(team: TeamSettings, name: str) -> bool:
+    return (_template_publication_dir(team, name) / "journal.json").exists()
+
+
+def recover_template_publication(
+    settings: Settings, team: TeamSettings, name: str
+) -> None:
+    with template_snapshot_lock(team, name, publishing=True):
+        if template_publication_pending(team, name):
+            _recover_template_publication(get_client(), settings, team, name)
+
+
+def import_publication_receipt(staging: str, token: str) -> str:
+    key = hashlib.sha256(token.encode()).hexdigest()
+    return os.path.join(staging, f".publication-{key}.json")
+
+
+def recover_template_publications(client: DockerClient, settings: Settings) -> None:
+    """Resolve interrupted publications before startup reconciles overlay mounts."""
+    for team in settings.teams.values():
+        root = pathlib.Path(team.data_dir, ".template-publications")
+        for journal in root.glob("*/journal.json"):
+            try:
+                name = json.loads(journal.read_text())["template"]
+            except FileNotFoundError:
+                continue
+            with template_snapshot_lock(team, name, publishing=True):
+                _recover_template_publication(client, settings, team, name)
+
+
+def prepare_template_import(
+    client: DockerClient, settings: Settings, team: TeamSettings, name: str
+) -> None:
+    """Recover and reclaim only this template's scratch DBs before quota admission."""
+    with template_snapshot_lock(team, name, publishing=True):
+        _recover_template_publication(client, settings, team, name)
+        discard_template_scratch_databases(client, settings, team, name)
+
+
+@contextlib.contextmanager
+def publish_imported_template(
     client: DockerClient,
     settings: Settings,
     team: TeamSettings,
     name: str,
-    restored: dict[str, Any],
     *,
-    upload_dir: str | None = None,
-) -> Iterator[None]:
-    """Undo a fresh import if its filestore, manifest or addons cannot publish."""
-    directory = team.get_template_dir(name)
-    fresh = restored.get("database_created") and not os.path.exists(directory)
-    try:
-        yield
-    except BaseException:
-        if fresh:
-            if upload_dir is not None:
-                # Finalize may already have moved some of the upload. Put
-                # those artifacts back so the same upload token can retry.
-                # A filestore came from the upload only under its marker;
-                # otherwise finalize created it empty and it goes with the
-                # directory below.
-                parts = ["metadata.json", "dump.sql.gz"]
-                if os.path.isfile(os.path.join(upload_dir, ".filestore-promoted")):
-                    parts.append("filestore")
-                for part in parts:
-                    live = os.path.join(directory, part)
-                    staged = os.path.join(upload_dir, part)
-                    if os.path.exists(live) and not os.path.exists(staged):
-                        os.replace(live, staged)
-                # Everything is back in staging, so nothing live may stand in
-                # for a missing upload any more.
-                for marker in (".promoted", ".filestore-promoted"):
-                    with contextlib.suppress(FileNotFoundError):
-                        os.remove(os.path.join(upload_dir, marker))
-            _discard_import_database(
-                client, settings, get_template_db_name(name, team.team_id)
+    reload_db: bool,
+    dump: str | None,
+    filestore: str | None,
+    receipt: str | None = None,
+    result: dict[str, object] | None = None,
+) -> Iterator[Any]:
+    """Promote DB and files, with the old snapshot available for rollback."""
+    from oduflow.docker_ops import env_ops
+
+    live_dir = pathlib.Path(team.get_template_dir(name))
+    sources: dict[str, str | None] = {"metadata.json": None}
+    if filestore or not (live_dir / "filestore").is_dir():
+        sources["filestore"] = filestore
+    if dump is not None:
+        for part in (
+            "dump.pgdump",
+            "dump.sql",
+            "dump.pgdump.gz",
+            "dump.sql.gz",
+            "db.dump",
+            "db.dump.gz",
+        ):
+            sources[part] = dump if part == os.path.basename(dump) else None
+
+    with template_snapshot_lock(team, name, publishing=True):
+        directory = _template_publication_dir(team, name)
+        journal = directory / "journal.json"
+        if journal.exists():
+            raise ConflictError(f"Template {name!r} has an unfinished publication.")
+        if directory.is_dir():
+            shutil.rmtree(directory)
+        directory.mkdir(mode=0o700)
+
+        incoming, previous = _template_scratch_databases(team, name)
+        live_db = get_template_db_name(name, team.team_id)
+        previous_oid = ""
+        if reload_db:
+            previous_oid = _exec_sql(
+                client,
+                settings,
+                "SELECT oid FROM pg_database WHERE datname = '"
+                + live_db.replace("'", "''")
+                + "';",
             )
-            if os.path.isdir(directory):
-                shutil.rmtree(directory)
-        raise
+            if previous_oid and not previous_oid.isdecimal():
+                raise ConflictError(
+                    f"Could not identify published database {live_db!r}."
+                )
+        state: dict[str, Any] = {
+            "template": name,
+            "had_dir": live_dir.is_dir(),
+            "parts": [
+                (part, source, os.path.lexists(live_dir / part))
+                for part, source in sources.items()
+            ],
+            "reload_db": reload_db,
+            "replacing": bool(previous_oid),
+            "previous_oid": previous_oid,
+            "committed": False,
+        }
+        atomic_write_private_json(str(journal), state)
+
+        def record_overlays(overlays: dict[str, bool]) -> None:
+            state["overlays"] = overlays
+            atomic_write_private_json(str(journal), state)
+
+        rolled_back = False
+        remount = None
+        try:
+            with env_ops.remount_template_overlays(
+                client, settings, team, name, before_unmount=record_overlays
+            ) as remount:
+                if remount.failures:
+                    raise ConflictError(
+                        f"Could not unmount all overlays for template {name!r}."
+                    )
+                try:
+                    live_dir.mkdir(parents=True, exist_ok=True)
+                    for part, source, existed in state["parts"]:
+                        live = live_dir / part
+                        if existed:
+                            os.replace(live, directory / part)
+                        if source is not None:
+                            os.replace(source, live)
+                    if reload_db:
+                        _publication_swap(
+                            client,
+                            settings,
+                            live_db,
+                            incoming,
+                            previous if previous_oid else "",
+                        )
+                    yield remount
+                    if receipt is not None:
+                        state["receipt"] = [receipt, result]
+                    state["committed"] = True
+                    atomic_write_private_json(str(journal), state)
+                except BaseException:
+                    _rollback_template_publication(client, settings, team, state)
+                    rolled_back = True
+                    raise
+        except BaseException:
+            if (remount is None and not state.get("overlays")) or (
+                rolled_back and remount is not None and not remount.failures
+            ):
+                journal.unlink()
+                shutil.rmtree(directory, ignore_errors=True)
+            raise
+        _finish_template_publication(client, settings, team, state)
+
+
+@contextlib.contextmanager
+def _inspected_template_dump(
+    client: DockerClient, settings: Settings, team: TeamSettings, image: str, path: str
+) -> Iterator[tuple[str, pgvector.DumpVector]]:
+    text_dump = _is_text_dump(path)
+    gzipped = path.endswith(".gz")
+    try:
+        vector = _dump_vector(client, image, path, text_dump=text_dump, gzipped=gzipped)
+    except ExternalCommandError as exc:
+        if text_dump or not _is_pg_restore_archive_version_error(str(exc)):
+            raise
+        # The helper only converts to SQL and never connects to a server.
+        with _converted_sql_dump(
+            client, settings, team, path, is_gzipped=gzipped
+        ) as sql:
+            yield sql, pgvector.inspect_sql(sql, gzipped=False)
+    else:
+        yield path, vector
 
 
 def _load_template_database(
@@ -5012,10 +5419,53 @@ def _load_template_database(
         raise NotFoundError(f"Dump file not found: {resolved_dump}")
 
     _wait_pg_ready(client, settings)
+    image = _container_image(
+        client.containers.get(settings.shared_db_container), settings.postgres_image
+    )
+    text_dump = _is_text_dump(resolved_dump)
+    gzipped = resolved_dump.endswith(".gz")
+    with _inspected_template_dump(client, settings, team, image, resolved_dump) as (
+        restore_dump,
+        vector,
+    ):
+        result = _restore_template_database(
+            client,
+            settings,
+            team,
+            template_name,
+            tpl_db,
+            dump_path,
+            resolved_dump=resolved_dump,
+            restore_dump=restore_dump,
+            vector=vector,
+            use_psql=text_dump,
+            is_gzipped=gzipped,
+            persist_dump=persist_dump,
+            strict=strict,
+            update_sizes=update_sizes,
+        )
+        if restore_dump != resolved_dump and dump_path is None:
+            _keep_converted_dump(restore_dump, resolved_dump)
+        return result
 
-    is_gzipped = resolved_dump.endswith(".gz")
-    use_psql = _is_text_dump(resolved_dump)
 
+def _restore_template_database(
+    client: DockerClient,
+    settings: Settings,
+    team: TeamSettings,
+    template_name: str,
+    tpl_db: str,
+    dump_path: str | None,
+    *,
+    resolved_dump: str,
+    restore_dump: str,
+    vector: pgvector.DumpVector,
+    use_psql: bool,
+    is_gzipped: bool,
+    persist_dump: bool,
+    strict: bool,
+    update_sizes: bool,
+) -> dict[str, Any]:
     if _db_exists(client, settings, tpl_db):
         stale_loader = _stale_template_loader(client, settings, tpl_db)
         _exec_sql(
@@ -5044,7 +5494,7 @@ def _load_template_database(
                 gzipped=gzipped,
                 database=tpl_db,
                 strict=strict,
-                has_vector=has_vector,
+                filter_vector_comment=vector.filter_comment,
             ),
             role=loader,
             password=loader_password,
@@ -5073,10 +5523,16 @@ def _load_template_database(
                 return 1, output
         return exit_code, output
 
-    restore_tool = "psql" if use_psql else "pg_restore"
+    converted = restore_dump != resolved_dump
+    restore_tool = "psql" if use_psql or converted else "pg_restore"
     try:
         has_vector = _create_load_db(
-            client, settings, tpl_db, loader, tablespace=ts_name
+            client,
+            settings,
+            tpl_db,
+            loader,
+            tablespace=ts_name,
+            prepare_vector=vector.required,
         )
 
         logger.info(
@@ -5084,69 +5540,17 @@ def _load_template_database(
         )
         restore_start = time.monotonic()
         exit_code, output_str = restore(
-            resolved_dump, text_dump=use_psql, gzipped=is_gzipped
+            restore_dump,
+            text_dump=use_psql or converted,
+            gzipped=is_gzipped and not converted,
         )
         restore_elapsed = time.monotonic() - restore_start
-
-        if (
-            exit_code != 0
-            and restore_tool == "pg_restore"
-            and _is_pg_restore_archive_version_error(output_str)
-        ):
-            logger.warning(
-                "pg_restore of %s cannot read dump archive; retrying with %s helper",
-                settings.shared_db_container,
-                _PG_RESTORE_HELPER_IMAGE,
-            )
-            _exec_sql(
-                client,
-                settings,
-                f'DROP DATABASE IF EXISTS "{tpl_db}" WITH (FORCE);',
-            )
-            has_vector = _create_load_db(
-                client, settings, tpl_db, loader, tablespace=ts_name
-            )
-            helper_start = time.monotonic()
-            # The helper only rewrites the archive as SQL; it connects to
-            # nothing. Loading that SQL is the same restricted restore.
-            with _converted_sql_dump(
-                client, settings, team, resolved_dump, is_gzipped=is_gzipped
-            ) as converted_sql:
-                exit_code, output_str = restore(
-                    converted_sql, text_dump=True, gzipped=False
-                )
-                restore_tool = "psql"
-                if exit_code == 0 and dump_path is None:
-                    _keep_converted_dump(converted_sql, resolved_dump)
-            restore_elapsed += time.monotonic() - helper_start
 
         output_str = _summarize_restore_output(output_str)
         if exit_code != 0:
             logger.error(
                 "DB restore failed after %.1fs: %s", restore_elapsed, output_str
             )
-            missing_type = not has_vector and any(
-                reason in output_str
-                for reason in (
-                    'type "public.vector" does not exist',
-                    'type "vector" does not exist',
-                )
-            )
-            if (
-                missing_type
-                or 'extension "vector" is not available' in output_str
-                or re.search(
-                    r'could not open extension control file "[^"\n]*/vector\.control": No such file',
-                    output_str,
-                )
-            ):
-                major = _server_version_num(settings, db_container) // 10000
-                raise PrerequisiteNotMetError(
-                    f"This dump requires pgvector. The running {settings.shared_db_container} "
-                    f'container does not provide the "vector" extension. Use a pgvector '
-                    f"image for PostgreSQL {major}, recreate the container with its existing "
-                    "data volume, then retry the import."
-                )
             if 'permission denied to create extension "vector"' in output_str:
                 raise PrerequisiteNotMetError(
                     "PostgreSQL refused to create the vector extension with the restore role. "
@@ -5870,6 +6274,8 @@ def template_is_ready(
     directory is not enough: a publish that failed halfway can leave one behind,
     and a stale database can outlive its directory.
     """
+    if template_publication_pending(team, template_name):
+        return False
     if not os.path.isfile(team.get_template_metadata_path(template_name)):
         return False
     tpl_db = get_template_db_name(template_name, team.team_id)
@@ -6723,10 +7129,15 @@ def import_template(
     # master password without transport encryption.
     assert_allowed_url(base, require_https=False, allow_private=True)
 
+    if not template_publication_pending(team, template_name) and os.path.exists(
+        template_dir
+    ):
+        raise ConflictError(f"Template directory already exists: {template_dir}")
+    client = get_client()
+    prepare_template_import(client, settings, team, template_name)
     if os.path.exists(template_dir):
         raise ConflictError(f"Template directory already exists: {template_dir}")
 
-    client = get_client()
     if _db_exists(client, settings, tpl_db):
         raise ConflictError(f"Template database already exists: {tpl_db}")
 
@@ -6781,22 +7192,15 @@ def import_template(
     )
 
     download_start = time.monotonic()
-    # Unique per call: imports lock per *template* (locking.template_lock_key),
-    # not per team, so two imports into different templates run concurrently
-    # and must not share one download path. Removed in the finally below, which
-    # opens before the file is created and closes after the last read of it: the
-    # path is unique, so nothing would ever overwrite a leftover, and any failure
-    # in between — a quota-exhausted makedirs right after writing gigabytes, say
-    # — would orphan it permanently.
-    tmp_backup = os.path.join(
-        team.data_dir, f"tmp_odoo_backup.{uuid.uuid4().hex}.{backup_format}"
-    )
     os.makedirs(team.data_dir, exist_ok=True)
-
-    manifest = {}
-    affected_envs: list[str] = []
-    remount_failures: list[tuple[str, str]] = []
-    pinned_envs: list[str] = []
+    # The per-template lock serializes pulls. Reclaim its own files from an
+    # interrupted download after any pending publication has been recovered.
+    key = _template_publication_dir(team, template_name).name
+    staging = os.path.join(team.data_dir, f".http-template-{key}")
+    shutil.rmtree(staging, ignore_errors=True)
+    os.mkdir(staging, 0o700)
+    tmp_backup = os.path.join(staging, f"backup.{backup_format}")
+    manifest: dict[str, Any] = {}
     try:
         try:
             with urllib.request.urlopen(req, timeout=600) as resp:
@@ -6824,102 +7228,58 @@ def import_template(
             "Backup downloaded in %.1fs (%.1f MB)", download_elapsed, backup_size_mb
         )
 
-        # 3. Stage dump/filestore files
-        from oduflow.docker_ops import env_ops
-
-        template_sql_path = os.path.join(
-            template_dir, "dump.pgdump" if without_filestore else "dump.sql"
+        staged_dump = os.path.join(
+            staging, "dump.pgdump" if without_filestore else "dump.sql"
         )
-        template_filestore_path = team.get_template_filestore_path(template_name)
-
-        os.makedirs(template_dir, exist_ok=True)
-
-        # Swap the template's filestore (the overlay lower layer) non-destructively:
-        # live overlay envs are unmounted (keeping their upper deltas) and remounted
-        # against the new lower on exit. See issue #2.
-        with env_ops.remount_template_overlays(
-            client, settings, team, template_name
-        ) as remount:
-            if without_filestore:
-                shutil.copy2(tmp_backup, template_sql_path)
-                logger.info("Saved DB-only dump to %s", template_sql_path)
-            else:
-                # Same unpacking (and the same zip-slip guard) as an archive
-                # imported from a bucket — one definition for both doors.
-                manifest = template_import.extract_odoo_backup_zip(
-                    tmp_backup, template_sql_path, template_filestore_path
-                )
-
-            # chown the new lower layer so the odoo user can read it through the
-            # overlay once it is remounted.
-            major = manifest.get("major_version", "")
-            if major:
-                try:
-                    uid_gid = get_odoo_uid_gid(client, f"odoo:{major}")
-                    uid_str, gid_str = uid_gid.split(":")
-                    chown_recursive(
-                        template_filestore_path,
-                        int(uid_str),
-                        int(gid_str),
-                        client,
-                        f"odoo:{major}",
-                    )
-                    logger.info("Template filestore chowned to %s", uid_gid)
-                except Exception as exc:  # noqa: BLE001 - chown is best-effort
-                    logger.warning("Could not chown template filestore: %s", exc)
-        affected_envs = remount.affected
-        remount_failures = remount.failures
-        pinned_envs = remount.pinned
-    finally:
-        if os.path.exists(tmp_backup):
+        staged_fs = None
+        if without_filestore:
+            os.replace(tmp_backup, staged_dump)
+        else:
+            staged_fs = os.path.join(staging, "filestore")
+            manifest = template_import.extract_odoo_backup_zip(
+                tmp_backup, staged_dump, staged_fs
+            )
             os.remove(tmp_backup)
 
-    # 4. Determine Odoo image from manifest
-    major_version = manifest.get("major_version", "")
-    odoo_image = f"odoo:{major_version}" if major_version else ""
-
-    # 5. Save metadata.json
-    includes_filestore = _filestore_present(
-        team.get_template_filestore_path(template_name)
-    )
-    metadata = {
-        "odoo_image": odoo_image,
-        "repo_url": "",
-        "source_url": base,
-        "source_db": db_name,
-        "odoo_version": manifest.get("version", ""),
-        "pg_version": manifest.get("pg_version", ""),
-        "modules": manifest.get("modules", {}),
-        "includes_filestore": includes_filestore,
-        # No source_commit: an imported database has no branch of ours behind
-        # it, so the lineage check has nothing to compare against and is skipped.
-        "snapshot_at": _utc_now_iso(),
-    }
-    _update_template_sizes(team, settings, template_name, metadata)
-    logger.info("Metadata saved for template %s", template_name)
-
-    # 6. Load dump into PostgreSQL
-    result = reload_template(settings, team, template_name=template_name)
-    # DB-only dumps carry no manifest, and a hand-built ZIP may omit it: in
-    # both cases read version/modules from the restored database instead.
-    if not manifest:
-        manifest = _read_template_manifest_from_db(
-            client, settings, team, str(result["template_db"])
+        result = restore_import_database(
+            settings, team, template_name, staged_dump, read_manifest=not manifest
         )
-        major_version = manifest.get("major_version", "")
-        odoo_image = f"odoo:{major_version}" if major_version else ""
-        metadata.update(
-            {
-                "odoo_image": odoo_image,
-                "odoo_version": manifest.get("version", ""),
-                "pg_version": manifest.get("pg_version", ""),
-                "modules": manifest.get("modules", {}),
-            }
-        )
-        _update_template_sizes(team, settings, template_name, metadata)
-        logger.info(
-            "Metadata updated from restored template DB %s", result["template_db"]
-        )
+        if not manifest:
+            manifest = result["manifest"]
+        major = manifest.get("major_version", "")
+        odoo_image = f"odoo:{major}" if major else ""
+        live_fs = team.get_template_filestore_path(template_name)
+        with publish_imported_template(
+            client,
+            settings,
+            team,
+            template_name,
+            reload_db=True,
+            dump=staged_dump,
+            filestore=staged_fs,
+        ) as remount:
+            if odoo_image and staged_fs:
+                template_import._chown_filestore(client, odoo_image, live_fs)
+            includes_filestore = _filestore_present(live_fs)
+            _update_template_sizes(
+                team,
+                settings,
+                template_name,
+                {
+                    "odoo_image": odoo_image,
+                    "repo_url": "",
+                    "source_url": base,
+                    "source_db": db_name,
+                    "odoo_version": manifest.get("version", ""),
+                    "pg_version": manifest.get("pg_version", ""),
+                    "modules": manifest.get("modules", {}),
+                    "includes_filestore": includes_filestore,
+                    "snapshot_at": _utc_now_iso(),
+                },
+            )
+    finally:
+        if not template_publication_pending(team, template_name):
+            shutil.rmtree(staging, ignore_errors=True)
 
     return {
         "status": "imported",
@@ -6932,9 +7292,9 @@ def import_template(
         "restore_seconds": result.get("restore_seconds", 0),
         "zip_size_mb": round(backup_size_mb, 1),
         "includes_filestore": includes_filestore,
-        "affected_envs": affected_envs,
-        "remount_failures": remount_failures,
-        "pinned_envs": pinned_envs,
+        "affected_envs": remount.affected,
+        "remount_failures": remount.failures,
+        "pinned_envs": remount.pinned,
     }
 
 
@@ -7192,173 +7552,110 @@ def finalize_imported_template(
     *,
     addon_error_policy: str = "strict",
     without_filestore: bool = False,
+    token: str = "",
 ) -> dict[str, object]:
-    """Promote a fully-staged push import into the live template and load it.
+    """Publish a staged Odoo.sh import, keeping the upload available on rollback."""
+    client = get_client()
+    prepare_template_import(client, settings, team, template_name)
+    receipt = import_publication_receipt(staging_dir, token)
+    if os.path.isfile(receipt):
+        with open(receipt) as f:
+            completed: dict[str, object] = json.load(f)
+        return completed
 
-    The push-based Odoo.sh import uploads into ``staging_dir`` (metadata.json,
-    dump.sql.gz, filestore/); nothing touches the live template until now.
-    This mirrors the tail of :func:`import_template`: within the overlay
-    remount guard (live envs keep their upper deltas), swap the staged
-    filestore/dump/metadata into the template directory, chown the filestore
-    for the odoo user, then refresh sizes and restore the dump into the
-    template DB. The staging directory is removed on success.
-
-    ``without_filestore`` is the database-only import: a staged filestore/
-    (chunks left by an earlier, interrupted full upload) is not promoted, and
-    the live filestore stays as it is — like the other database-only imports.
-    The result's ``filestore`` says which happened: ``imported``, ``kept`` (an
-    existing template's filestore) or ``none``.
-    """
-    from oduflow.docker_ops import env_ops
-
-    os.makedirs(staging_dir, exist_ok=True)
-    promoted_marker = os.path.join(staging_dir, ".promoted")
-    # Only when the live filestore is this import's: a database-only finalize
-    # keeps an older one, which a retry must not count as uploaded chunks.
-    filestore_marker = os.path.join(staging_dir, ".filestore-promoted")
     staged_meta = os.path.join(staging_dir, "metadata.json")
     staged_dump = os.path.join(staging_dir, "dump.sql.gz")
     staged_fs = os.path.join(staging_dir, "filestore")
-    tpl_dir = team.get_template_dir(template_name)
-    live_meta = team.get_template_metadata_path(template_name)
-    live_dump = os.path.join(tpl_dir, "dump.sql.gz")
-    promoted = os.path.isfile(promoted_marker)
-    if not (
-        os.path.isfile(staged_meta) or (promoted and os.path.isfile(live_meta))
-    ) or not (os.path.isfile(staged_dump) or (promoted and os.path.isfile(live_dump))):
+    # Older versions could move part of the upload before being interrupted.
+    legacy = os.path.isfile(os.path.join(staging_dir, ".promoted"))
+    metadata_source = staged_meta
+    dump_source = staged_dump
+    if legacy:
+        if not os.path.isfile(staged_meta):
+            metadata_source = team.get_template_metadata_path(template_name)
+        if not os.path.isfile(staged_dump):
+            dump_source = os.path.join(
+                team.get_template_dir(template_name), "dump.sql.gz"
+            )
+    if not os.path.isfile(metadata_source) or not os.path.isfile(dump_source):
         raise PrerequisiteNotMetError(
             "Manifest and SQL dump must be uploaded before finalize."
         )
-    metadata_source = staged_meta if os.path.isfile(staged_meta) else live_meta
-    try:
-        with open(metadata_source) as f:
-            major_version = str(json.load(f).get("odoo_version") or "")
-    except (OSError, ValueError):
-        major_version = ""
-
-    client = get_client()
-    template_filestore_path = team.get_template_filestore_path(template_name)
-
-    # Restore before moving any uploaded files. A failed restore can be retried
-    # with the same token; previous releases may already have promoted files.
-    result = restore_import_database(
-        settings,
-        team,
-        template_name=template_name,
-        dump_path=staged_dump if os.path.isfile(staged_dump) else live_dump,
+    with open(metadata_source) as f:
+        metadata = json.load(f)
+    major_version = str(metadata.get("odoo_version") or "")
+    live_filestore = team.get_template_filestore_path(template_name)
+    incoming_fs = (
+        staged_fs if not without_filestore and os.path.isdir(staged_fs) else None
+    )
+    legacy_filestore = (
+        legacy
+        and not without_filestore
+        and os.path.isfile(os.path.join(staging_dir, ".filestore-promoted"))
     )
 
-    with publishing_new_template(
-        client, settings, team, template_name, result, upload_dir=staging_dir
-    ):
-        # Written before promotion so a crash after any individual rename can be
-        # retried from the mix of remaining staged and already-live artifacts.
-        open(promoted_marker, "a").close()
-        with env_ops.remount_template_overlays(
-            client, settings, team, template_name
-        ) as remount:
-            os.makedirs(tpl_dir, exist_ok=True)
+    restored = restore_import_database(
+        settings, team, template_name, dump_path=dump_source
+    )
+    addon_warnings: list[dict[str, str]] = []
+    wired = _wire_imported_addons(
+        team,
+        staging_dir,
+        major_version,
+        addon_error_policy=addon_error_policy,
+        addon_warnings=addon_warnings,
+    )
+    if wired:
+        existing = _normalize_extra_addons(metadata.get("extra_addons", {}))
+        metadata["extra_addons"] = {**existing, **wired}
 
-            # Swap filestore (the overlay lower layer) while envs are unmounted.
-            filestore_created = False
-            if not without_filestore and os.path.isdir(staged_fs):
-                # Before the swap, like .promoted: until the rename the upload
-                # status still reads the staged filestore/, which it prefers.
-                open(filestore_marker, "a").close()
-                if os.path.exists(template_filestore_path):
-                    shutil.rmtree(template_filestore_path)
-                os.rename(staged_fs, template_filestore_path)
-            elif not os.path.isdir(template_filestore_path):
-                os.makedirs(template_filestore_path, exist_ok=True)
-                filestore_created = True
-            filestore_imported = os.path.isfile(filestore_marker)
-
-            # Swap dump: drop stale dumps under other names so
-            # get_template_sql_path resolves to the new gzip'd SQL dump.
-            if os.path.isfile(staged_dump):
-                for stale in (
-                    "dump.pgdump",
-                    "dump.sql",
-                    "dump.pgdump.gz",
-                    "dump.sql.gz",
-                ):
-                    stale_path = os.path.join(tpl_dir, stale)
-                    if os.path.isfile(stale_path):
-                        os.remove(stale_path)
-                os.rename(staged_dump, live_dump)
-            if os.path.isfile(staged_meta):
-                os.replace(staged_meta, live_meta)
-
-            # A kept filestore was chowned when it was imported; walking it all
-            # again would only stretch the team-locked window, overlays unmounted.
-            if major_version and (filestore_imported or filestore_created):
-                try:
-                    uid_gid = get_odoo_uid_gid(client, f"odoo:{major_version}")
-                    uid_str, gid_str = uid_gid.split(":")
-                    chown_recursive(
-                        template_filestore_path,
-                        int(uid_str),
-                        int(gid_str),
-                        client,
-                        f"odoo:{major_version}",
-                    )
-                    logger.info("Template filestore chowned to %s", uid_gid)
-                except Exception as exc:  # noqa: BLE001 - chown is best-effort
-                    logger.warning("Could not chown template filestore: %s", exc)
-
-        includes_filestore = _filestore_present(template_filestore_path)
-        if filestore_imported:
-            filestore = "imported"
-        elif includes_filestore:
-            filestore = "kept"
-        else:
-            filestore = "none"
-        with open(live_meta) as f:
-            metadata = json.load(f)
+    result: dict[str, object] = {}
+    with publish_imported_template(
+        client,
+        settings,
+        team,
+        template_name,
+        reload_db=True,
+        dump=staged_dump if dump_source == staged_dump else None,
+        filestore=incoming_fs,
+        receipt=receipt,
+        result=result,
+    ) as remount:
+        filestore_created = not os.path.isdir(live_filestore)
+        os.makedirs(live_filestore, exist_ok=True)
+        if major_version and (incoming_fs or filestore_created):
+            try:
+                image = f"odoo:{major_version}"
+                uid, gid = get_odoo_uid_gid(client, image).split(":")
+                chown_recursive(live_filestore, int(uid), int(gid), client, image)
+            except Exception as exc:  # noqa: BLE001 - chown is best-effort
+                logger.warning("Could not chown template filestore: %s", exc)
+        includes_filestore = _filestore_present(live_filestore)
         metadata["includes_filestore"] = includes_filestore
         _update_template_sizes(team, settings, template_name, metadata)
-
-        # Turn any uploaded/announced addons (Enterprise, Themes, extra repos) into
-        # Oduflow extra-addons repos and record them on the template so environments
-        # created from it mount the same addons-path Odoo.sh ran with. Done after the
-        # DB restore and before staging cleanup. Declared addons are part of the
-        # template contract, so a missing repo/branch keeps the import retryable.
-        addon_warnings: list[dict[str, str]] = []
-        wired = _wire_imported_addons(
-            team,
-            staging_dir,
-            major_version,
-            addon_error_policy=addon_error_policy,
+        result.update(
+            status="imported",
+            template_name=template_name,
+            template_db=restored["template_db"],
+            restore_seconds=restored.get("restore_seconds", 0),
+            includes_filestore=includes_filestore,
+            filestore=(
+                "imported"
+                if incoming_fs or legacy_filestore
+                else "kept"
+                if includes_filestore
+                else "none"
+            ),
+            affected_envs=remount.affected,
+            remount_failures=remount.failures,
+            pinned_envs=remount.pinned,
+            extra_addons=wired,
             addon_warnings=addon_warnings,
         )
-        if wired:
-            meta_path = team.get_template_metadata_path(template_name)
-            try:
-                with open(meta_path) as f:
-                    md = json.load(f)
-                existing = _normalize_extra_addons(md.get("extra_addons", {}))
-                md["extra_addons"] = {**existing, **wired}
-                atomic_write_private_json(meta_path, md, sort_keys=False)
-            except (OSError, ValueError) as exc:
-                raise PrerequisiteNotMetError(
-                    f"Could not record imported addons on the template: {exc}"
-                ) from exc
 
-    shutil.rmtree(staging_dir, ignore_errors=True)
-
-    return {
-        "status": "imported",
-        "template_name": template_name,
-        "template_db": result["template_db"],
-        "restore_seconds": result.get("restore_seconds", 0),
-        "includes_filestore": includes_filestore,
-        "filestore": filestore,
-        "affected_envs": remount.affected,
-        "remount_failures": remount.failures,
-        "pinned_envs": remount.pinned,
-        "extra_addons": wired,
-        "addon_warnings": addon_warnings,
-    }
+    if not token:
+        shutil.rmtree(staging_dir, ignore_errors=True)
+    return result
 
 
 def cleanup_orphans(
@@ -7669,8 +7966,13 @@ def delete_template(
             f"{', '.join(dependent)}. Delete those environments first."
         )
 
+    with template_snapshot_lock(team, template_name, publishing=True):
+        _recover_template_publication(client, settings, team, template_name)
+        for scratch in _template_scratch_databases(team, template_name):
+            if _db_exists(client, settings, scratch):
+                _discard_import_database(client, settings, team, scratch)
+
     tpl_db = get_template_db_name(template_name, team.team_id)
-    discard_template_scratch_databases(client, settings, team, template_name)
     db_exists = _db_exists(client, settings, tpl_db)
     template_dir_path = team.get_template_dir(template_name)
     dir_exists = os.path.isdir(template_dir_path)

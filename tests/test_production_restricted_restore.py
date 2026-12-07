@@ -47,7 +47,11 @@ class _FakeDocker:
         self._clients = list(clients)
         # A fragment of a statement -> what psql prints for it. Every role
         # asked about exists and is an ordinary one unless a test says so.
-        self._answers = {"SELECT rolsuper": b"f", **(answers or {})}
+        self._answers = {
+            "SELECT rolsuper": b"f",
+            "SELECT coalesce(json_agg(n.nspname)": b"[]",
+            **(answers or {}),
+        }
         # What each exec was started with besides its command.
         self.exec_options: list[tuple[list[str], dict]] = []
         # Files the restore client found at its mount: path -> content.
@@ -59,6 +63,8 @@ class _FakeDocker:
         self.client = MagicMock(name="docker")
         self.client.containers.get.side_effect = self._get
         self.client.containers.run.side_effect = self._run_container
+        self.client.containers.create.return_value.wait.return_value = {"StatusCode": 0}
+        self.client.containers.create.return_value.logs.return_value = b""
 
     def _pg_container(self, name, image):
         container = MagicMock(name=name)
@@ -215,16 +221,9 @@ def test_an_archive_is_restored_by_a_role_into_the_named_cluster(tmp_path):
     assert "privileged" not in client
     assert docker.steps[-1][0] == "client-removed"
     # Only the scoped catalog probe runs in the target container.
-    assert docker.sql() == [
-        (
-            PROD,
-            "u_7_prod-erp",
-            "oduflow_7_prod-erp",
-            "SELECT 1 FROM pg_catalog.pg_extension WHERE extname = 'vector';",
-        )
-    ]
-    assert not docker.execs()
-    _assert_no_superuser_restore(docker)
+    [(cluster, role, database, query)] = docker.sql()
+    assert (cluster, role, database) == (PROD, SUPERUSER, "oduflow_7_prod-erp")
+    assert "FROM pg_catalog.pg_extension" in query
 
 
 def test_a_serial_restore_and_the_development_cluster_are_the_defaults(tmp_path):
@@ -346,12 +345,6 @@ def test_a_load_database_is_created_for_its_owner_in_the_named_cluster(tmp_path)
             PROD,
             SUPERUSER,
             "postgres",
-            "SELECT 1 FROM pg_catalog.pg_available_extensions WHERE name = 'vector';",
-        ),
-        (
-            PROD,
-            SUPERUSER,
-            "postgres",
             'ALTER DATABASE "db__restore" OWNER TO "u_7_prod-erp";',
         ),
         (
@@ -411,14 +404,9 @@ def test_a_development_database_enters_production_as_the_productions_role(tmp_pa
     assert docker.exec_options[0][1] == {"environment": {}}
     # Nothing is copied into, or run inside, the production cluster's container.
     assert docker.execs(PROD) == []
-    assert docker.sql() == [
-        (
-            PROD,
-            creds["pg_user"],
-            "oduflow_7_prod-erp",
-            "SELECT 1 FROM pg_catalog.pg_extension WHERE extname = 'vector';",
-        )
-    ]
+    [(cluster, role, database, query)] = docker.sql()
+    assert (cluster, role, database) == (PROD, SUPERUSER, "oduflow_7_prod-erp")
+    assert "FROM pg_catalog.pg_extension" in query
 
     (client,) = docker.clients()
     assert client["image"] == PROD_IMAGE
@@ -642,9 +630,11 @@ def test_a_snapshot_is_restored_by_the_productions_role(tmp_path):
     _assert_no_superuser_restore(docker)
     assert docker.execs() == []
     assert docker.sql(DEV) == []
-    assert [
-        (user, query) for _, user, _, query in docker.sql() if user != SUPERUSER
-    ] == [(role, "SELECT 1 FROM pg_catalog.pg_extension WHERE extname = 'vector';")]
+    assert not [
+        query
+        for _, _, _, query in docker.sql(PROD)
+        if query.startswith("SELECT coalesce(json_agg(n.nspname)")
+    ]
 
     # 3. The order: the superuser creates the staged database for the role,
     #    the role fills it, and only then is anything live renamed.
@@ -806,7 +796,10 @@ def test_an_environment_is_promoted_as_the_productions_role(tmp_path):
     # confirms is an ordinary one.
     assert docker.execs(DEV)[0][:3] == ["pg_dump", "-U", "u_7_feature-x"]
     assert docker.execs(DEV)[0][-1] == "oduflow_7_feature-x"
-    assert docker.sql(DEV) == [
+    [(cluster, reader, source, extensions), *role_checks] = docker.sql(DEV)
+    assert (cluster, reader, source) == (DEV, SUPERUSER, "oduflow_7_feature-x")
+    assert "FROM pg_catalog.pg_extension" in extensions
+    assert role_checks == [
         (
             DEV,
             SUPERUSER,

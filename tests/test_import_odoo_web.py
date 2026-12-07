@@ -892,7 +892,7 @@ def test_finalize_swaps_staging_into_template(tmp_path):
     with open(os.path.join(tpl_dir, "dump.pgdump"), "wb") as f:
         f.write(b"old")
 
-    remount = MagicMock(affected=[], failures=[])
+    remount = MagicMock(affected=[], failures=[], pinned=[])
 
     @contextmanager
     def fake_remount(*a, **kw):
@@ -902,10 +902,10 @@ def test_finalize_swaps_staging_into_template(tmp_path):
 
     with (
         patch.object(system_ops, "get_client"),
+        patch.object(system_ops, "_exec_sql", return_value=""),
         patch.object(env_ops, "remount_template_overlays", fake_remount),
         patch.object(system_ops, "get_odoo_uid_gid", return_value="101:101"),
         patch.object(system_ops, "chown_recursive"),
-        patch.object(system_ops, "_update_template_sizes"),
         patch.object(
             system_ops,
             "restore_import_database",
@@ -942,10 +942,11 @@ def _finalize_with_mocks(settings, team, staging, *, reload_error=None, **kwargs
 
     @contextmanager
     def fake_remount(*a, **kw):
-        yield MagicMock(affected=[], failures=[])
+        yield MagicMock(affected=[], failures=[], pinned=[])
 
     with (
         patch.object(system_ops, "get_client"),
+        patch.object(system_ops, "_exec_sql", return_value=""),
         patch.object(env_ops, "remount_template_overlays", fake_remount),
         patch.object(system_ops, "get_odoo_uid_gid", return_value="101:101"),
         patch.object(system_ops, "chown_recursive") as chown,
@@ -1082,7 +1083,7 @@ def test_finalize_can_retry_after_reload_failure_without_reupload(tmp_path):
     with open(os.path.join(staging, "dump.sql.gz"), "wb") as f:
         f.write(b"gz")
 
-    remount = MagicMock(affected=[], failures=[])
+    remount = MagicMock(affected=[], failures=[], pinned=[])
 
     @contextmanager
     def fake_remount(*a, **kw):
@@ -1096,10 +1097,10 @@ def test_finalize_can_retry_after_reload_failure_without_reupload(tmp_path):
     ]
     with (
         patch.object(system_ops, "get_client"),
+        patch.object(system_ops, "_exec_sql", return_value=""),
         patch.object(env_ops, "remount_template_overlays", fake_remount),
         patch.object(system_ops, "get_odoo_uid_gid", return_value="101:101"),
         patch.object(system_ops, "chown_recursive"),
-        patch.object(system_ops, "_update_template_sizes"),
         patch.object(
             system_ops, "restore_import_database", side_effect=reload_results
         ) as reload,

@@ -99,6 +99,9 @@ def _patch_create_stack(client, **overrides):
         os.makedirs(repo_path, exist_ok=True)
 
     patches = {
+        "database_uses_vector": patch.object(
+            production_ops, "database_uses_vector", return_value=False
+        ),
         "enable_vector": patch.object(
             production_ops, "enable_vector_in_empty_database"
         ),

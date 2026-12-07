@@ -62,6 +62,7 @@ from oduflow.docker_ops.system_ops import (
     _own_public_schema,
     _resolve_conf,
     _resolve_instance_conf,
+    database_uses_vector,
     drop_signaling_sequences,
     enable_vector_in_empty_database,
     ensure_prod_infra,
@@ -75,6 +76,7 @@ from oduflow.docker_ops.system_ops import (
     scoped_dump_role,
     superuser_dump_environment,
     template_dump_role,
+    template_snapshot_lock,
 )
 from oduflow.domains import (
     NameIndex,
@@ -1899,9 +1901,24 @@ def create_production(
         restrict_database_access(
             client, settings, env_db, container_name=settings.prod_db_container
         )
-        enable_vector_in_empty_database(
-            client, settings, env_db, container_name=settings.prod_db_container
+        vector_source = (
+            get_template_db_name(template_name, team.team_id)
+            if template_name is not None
+            else get_db_name(from_environment, team.team_id)
+            if from_environment is not None
+            else None
         )
+        needs_vector = vector_source is not None and database_uses_vector(
+            client, settings, vector_source
+        )
+        if vector_source is None or needs_vector:
+            enabled = enable_vector_in_empty_database(
+                client, settings, env_db, container_name=settings.prod_db_container
+            )
+            if needs_vector and not enabled:
+                raise PrerequisiteNotMetError(
+                    "The production PostgreSQL image lacks source extension pgvector."
+                )
         # The role comes before the data: a seed is the content of a tenant's
         # database, and it is restored by the production's own role, never by
         # the cluster superuser (see _copy_db_into_prod_cluster).
@@ -1922,10 +1939,6 @@ def create_production(
                 env_creds["pg_user"],
                 container_name=settings.prod_db_container,
             )
-        if template_name is not None:
-            _seed_db_from_template(
-                client, settings, team, template_name, env_db, env_creds
-            )
         if source_env is not None:
             assert from_environment is not None
             # The source env is only touched here; scope its lock (when the
@@ -1944,6 +1957,20 @@ def create_production(
                     )
                 )
 
+        # Production takes its own filestore copy. Pin the template snapshot
+        # while reading both the source database and its files.
+        filestore_path = prod_filestore_dir(team, name)
+        os.makedirs(filestore_path, mode=0o777, exist_ok=True)
+        os.chmod(filestore_path, 0o777)
+        if template_name is not None:
+            with template_snapshot_lock(team, template_name):
+                _seed_db_from_template(
+                    client, settings, team, template_name, env_db, env_creds
+                )
+                tpl_filestore = team.get_template_filestore_path(template_name)
+                if os.path.isdir(tpl_filestore):
+                    copy_tenant_tree(tpl_filestore, filestore_path, dirs_exist_ok=True)
+
         if template_name is not None or source_env is not None:
             reassign_db_ownership(
                 client,
@@ -1959,15 +1986,6 @@ def create_production(
                 container_name=settings.prod_db_container,
             )
 
-        # Plain filestore directory — production is long-lived and must not
-        # depend on a fuse overlay over a template.
-        filestore_path = prod_filestore_dir(team, name)
-        os.makedirs(filestore_path, mode=0o777, exist_ok=True)
-        os.chmod(filestore_path, 0o777)
-        if template_name is not None:
-            tpl_filestore = team.get_template_filestore_path(template_name)
-            if os.path.isdir(tpl_filestore):
-                copy_tenant_tree(tpl_filestore, filestore_path, dirs_exist_ok=True)
         uid_str, gid_str = get_odoo_uid_gid(client, odoo_image).split(":")
         chown_recursive(filestore_path, int(uid_str), int(gid_str), client, odoo_image)
 

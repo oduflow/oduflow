@@ -480,6 +480,7 @@ _READS_ONLY = {
     ("docker_ops/system_ops.py", "disable_event_triggers"),
     # The upgrade plan: catalog reads of every database it carries over.
     ("postgres_migration.py", "_inventory"),
+    ("docker_ops/system_ops.py", "database_uses_vector"),
 }
 
 

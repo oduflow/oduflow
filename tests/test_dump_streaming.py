@@ -401,6 +401,7 @@ def _reload_template_restore_cmds(tmp_path, *, is_text_dump: bool, jobs: int = 4
         patch.object(system_ops, "_exec_sql", return_value="5"),
         patch.object(system_ops, "_db_exists", return_value=False),
         patch.object(system_ops, "_is_text_dump", return_value=is_text_dump),
+        patch.object(system_ops, "run_for_output", return_value=b""),
         patch.object(
             system_ops, "ensure_team_tablespace", return_value="oduflow_team_1"
         ),
