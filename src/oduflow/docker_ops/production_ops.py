@@ -1564,6 +1564,11 @@ def _container_spec(
     odoo_volumes: dict[str, dict[str, str]] = {
         repo_path: {"bind": "/mnt/extra-addons", "mode": "rw"}
     }
+    # A production's main repository is mounted read-write too, and the host
+    # runs git in it on every deploy; see add_repo_git_mount.
+    from oduflow.docker_ops.env_ops import add_repo_git_mount
+
+    add_repo_git_mount(odoo_volumes, repo_path, "/mnt/extra-addons")
     from oduflow.production_mcp import MOUNT, managed_module, mounts_managed_module
 
     # The managed odumcp copy is mounted only while the client repositories

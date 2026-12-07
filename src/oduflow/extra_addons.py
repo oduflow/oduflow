@@ -22,14 +22,23 @@ from oduflow.errors import (
     PrerequisiteNotMetError,
     ProtectedError,
 )
+from oduflow.fsutil import read_tenant_file
 from oduflow.git_ops import RepoAuthError, git_env_for_team
+from oduflow.git_ops import git_config_env as _git_config_env
 from oduflow.naming import sanitize_repo_url
 from oduflow.odoo_version import major_from_image_reference
 from oduflow.settings import Settings, TeamSettings
 
 logger = logging.getLogger("oduflow")
 
-GIT_ENV = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+# Hardened like every other host-side git call: an extra repo's bare clone is
+# Oduflow's, but the worktrees it feeds sit next to tenant-writable trees and
+# the same gadgets would apply. See git_ops.git_config_env.
+GIT_ENV = {
+    **os.environ,
+    "GIT_TERMINAL_PROMPT": "0",
+    **_git_config_env(),
+}
 
 _NAME_RE = re.compile(r"^[a-zA-Z0-9_-]{1,63}$")
 _REVISION_RE = re.compile(r"^[0-9a-f]{40,64}$")
@@ -2016,6 +2025,7 @@ def generate_odoo_conf(
     remove_keys: tuple[str, ...] = (),
     odoo_image: str = "",
     mode: int | None = None,
+    base_conf_root: str = "",
 ) -> str:
     """Merge *base_conf_path* into *output_path*.
 
@@ -2027,13 +2037,24 @@ def generate_odoo_conf(
     is known to be Odoo 19+, ``without_demo`` is rewritten as ``with_demo``.
     ``mode`` sets the written file's permissions, for a conf whose contents
     are sensitive.
+
+    ``base_conf_root`` says that *base_conf_path* came out of a tree its
+    tenant can write — a repository's ``.oduflow/odoo.conf`` — and names the
+    tree it has to stay inside. The merged result is copied into the tenant's
+    container, so following a link out of the checkout would deliver any INI
+    file with an ``[options]`` section that the host account can read, a
+    production's ``odoo.conf`` with its ``admin_passwd`` among them. Empty for
+    the team and bundled confs, which the operator owns.
     """
     parser = configparser.RawConfigParser()
     # Preserve option case (Odoo config keys are case-sensitive); the default
     # optionxform lowercases them. Assigning to this method is the documented
     # configparser idiom but trips mypy's method-assignment check.
     parser.optionxform = str  # type: ignore[method-assign,assignment]
-    parser.read(base_conf_path)
+    if base_conf_root:
+        parser.read_string(read_tenant_file(base_conf_path, base_conf_root))
+    else:
+        parser.read(base_conf_path)
 
     existing = parser.get("options", "addons_path", fallback="/mnt/extra-addons")
     parts = [p.strip() for p in existing.split(",") if p.strip()]
