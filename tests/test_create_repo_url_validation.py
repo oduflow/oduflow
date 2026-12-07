@@ -23,6 +23,7 @@ read as an option.
 from __future__ import annotations
 
 import re
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -159,12 +160,11 @@ class TestRecreateChecksBeforeItDestroys:
         import oduflow.docker_ops.client as docker_client
         from oduflow.docker_ops import system_ops
 
-        container = type("C", (), {"labels": labels})()
-        client = type(
-            "Client",
-            (),
-            {"containers": type("Cs", (), {"get": lambda self, name: container})()},
-        )()
+        container = SimpleNamespace(labels=labels, attrs={})
+        containers = SimpleNamespace(
+            get=lambda name: container, list=lambda *, sparse: []
+        )
+        client = SimpleNamespace(containers=containers)
         monkeypatch.setattr(docker_client, "get_client", lambda: client)
         monkeypatch.setattr(
             env_ops, "_reconcile_environment_hostname_for_update", lambda *a, **k: None

@@ -364,6 +364,15 @@ class TestCreateEnvironment:
             self.restrict = restrict
             yield
 
+    @pytest.mark.parametrize(
+        ("mode", "engine", "local"),
+        [
+            ("port", None, False),
+            ("traefik", "27.5.1", False),
+            ("traefik", None, False),
+            ("traefik", "28.0.0", True),
+        ],
+    )
     @patch(
         "oduflow.extra_addons.generate_odoo_conf",
         return_value="/tmp/flow-test/workspaces/feature-payments/odoo.conf",
@@ -380,7 +389,10 @@ class TestCreateEnvironment:
     @patch("oduflow.docker_ops.env_ops._db_exists", return_value=True)
     @patch("oduflow.docker_ops.env_ops._mount_filestore")
     @patch("oduflow.docker_ops.env_ops._get_used_ports", return_value=set())
-    @patch("oduflow.docker_ops.env_ops.allocate_port", return_value=50000)
+    @patch(
+        "oduflow.docker_ops.env_ops.reserve_port",
+        return_value=env_ops.PortReservation(50000, None),
+    )
     @patch("oduflow.docker_ops.env_ops.subprocess.run")
     @patch("oduflow.docker_ops.env_ops.os.chmod")
     @patch("oduflow.docker_ops.env_ops.os.makedirs")
@@ -403,42 +415,65 @@ class TestCreateEnvironment:
         mock_copy_conf,
         mock_gen_conf,
         mock_docker_client,
+        mode,
+        engine,
+        local,
     ):
         mock_odoo = MagicMock()
         mock_odoo.exec_run.return_value = (0, b"OK")
         mock_odoo.wait.return_value = {"StatusCode": 0}
         mock_docker_client.containers.run.return_value = mock_odoo
-        mock_docker_client.containers.create.return_value.wait.return_value = {
-            "StatusCode": 0
-        }
+        init = MagicMock()
+        init.wait.return_value = {"StatusCode": 0}
+        mock_docker_client.containers.create.side_effect = [init, mock_odoo]
         mock_docker_client.containers.get.side_effect = docker.errors.NotFound("nf")
 
+        settings = dataclasses.replace(TEST_SETTINGS, routing_mode=mode)
+        mock_docker_client.version.return_value = {"Version": engine}
         result = env_ops.create_environment(
-            TEST_SETTINGS,
+            settings,
             TEST_TEAM,
             "feature/payments",
             "https://github.com/org/repo.git",
             "odoo:15.0",
         )
 
-        assert result["url"] == "http://localhost:50000"
+        serving = (
+            mock_docker_client.containers.create
+            if local
+            else mock_docker_client.containers.run
+        )
+        run = serving.call_args.kwargs
+        if mode == "traefik":
+            assert run["labels"]["traefik.enable"] == "true"
+            assert result["url"] == "https://feature-payments.localhost"
+            if local:
+                assert run["ports"] == {"8069/tcp": ("127.0.0.1", 50000)}
+                assert result["local_url"] == "http://127.0.0.1:50000"
+                assert result["local_port"] == 50000
+            else:
+                mock_alloc.assert_not_called()
+                assert "ports" not in run
+                assert "local_url" not in result
+                assert "local_port" not in result
+        else:
+            mock_docker_client.version.assert_not_called()
+            assert run["ports"] == {"8069/tcp": 50000}
+            assert result["url"] == "http://localhost:50000"
+            assert "local_port" not in result
         assert result["database"] == "oduflow_1_feature-payments"
         assert result["odoo_container"] == "oduflow-1-feature-payments-odoo"
-        assert mock_sql.call_count == 2
+        assert mock_sql.call_count == (3 if local else 2)
         mock_creds.assert_called_once()
         mock_role.assert_called_once()
-        # Greenfield: an isolated init container (created, so it can receive
-        # the generated conf before starting) + the serving container.
-        mock_docker_client.containers.create.assert_called_once()
-        assert mock_docker_client.containers.run.call_count == 1
-        for call in (
-            mock_docker_client.containers.create.call_args,
-            mock_docker_client.containers.run.call_args,
-        ):
+        creates = mock_docker_client.containers.create.call_args_list
+        assert len(creates) == (2 if local else 1)
+        assert mock_docker_client.containers.run.call_count == (0 if local else 1)
+        for call in (creates[0], serving.call_args):
             assert call.kwargs["extra_hosts"] == {
                 "host.docker.internal": "host-gateway"
             }
-        mock_alloc.assert_called_once()
+        assert mock_alloc.call_count == (1 if mode == "port" or local else 0)
 
     @staticmethod
     def _created_labels(mock_docker_client, branch_created, **create_kwargs):
@@ -475,7 +510,10 @@ class TestCreateEnvironment:
                 patch("oduflow.docker_ops.env_ops._db_exists", return_value=True),
                 patch("oduflow.docker_ops.env_ops._mount_filestore"),
                 patch("oduflow.docker_ops.env_ops._get_used_ports", return_value=set()),
-                patch("oduflow.docker_ops.env_ops.allocate_port", return_value=50000),
+                patch(
+                    "oduflow.docker_ops.env_ops.reserve_port",
+                    return_value=env_ops.PortReservation(50000, None),
+                ),
                 patch("oduflow.docker_ops.env_ops.subprocess.run"),
                 patch("oduflow.docker_ops.env_ops.os.chmod"),
                 patch("oduflow.docker_ops.env_ops.os.makedirs"),
@@ -535,7 +573,7 @@ class TestCreateEnvironment:
         assert labels["oduflow.git_base_branch"] == "17.0"
         assert labels["oduflow.template"] == "none"
 
-    @patch("oduflow.docker_ops.env_ops.release_port")
+    @patch("oduflow.docker_ops.env_ops.rollback_port")
     @patch("oduflow.docker_ops.env_ops._cleanup_old_environment")
     @patch(
         "oduflow.extra_addons.generate_odoo_conf",
@@ -555,7 +593,10 @@ class TestCreateEnvironment:
     @patch("oduflow.docker_ops.env_ops._db_exists", return_value=True)
     @patch("oduflow.docker_ops.env_ops._mount_filestore")
     @patch("oduflow.docker_ops.env_ops._get_used_ports", return_value=set())
-    @patch("oduflow.docker_ops.env_ops.allocate_port", return_value=50000)
+    @patch(
+        "oduflow.docker_ops.env_ops.reserve_port",
+        return_value=env_ops.PortReservation(50000, None),
+    )
     @patch("oduflow.docker_ops.env_ops.subprocess.run")
     @patch("oduflow.docker_ops.env_ops.os.chmod")
     @patch("oduflow.docker_ops.env_ops.os.makedirs")
@@ -580,7 +621,7 @@ class TestCreateEnvironment:
         mock_copy_conf,
         mock_gen_conf,
         mock_cleanup,
-        mock_release_port,
+        mock_restore_port,
         mock_docker_client,
     ):
         # Reach the serving containers.run, then fail it (e.g. bad image / port
@@ -600,8 +641,10 @@ class TestCreateEnvironment:
 
         # Rollback: the allocated port is released and the environment teardown
         # runs (in addition to the pre-create cleanup at the top of the function).
-        mock_release_port.assert_called_once_with(
-            TEST_TEAM.port_registry_path, "feature/payments"
+        mock_restore_port.assert_called_once_with(
+            TEST_TEAM.port_registry_path,
+            "feature/payments",
+            env_ops.PortReservation(50000, None),
         )
         assert mock_cleanup.call_count == 2
 
@@ -629,7 +672,10 @@ class TestCreateEnvironment:
             patch("oduflow.docker_ops.env_ops.drop_signaling_sequences"),
             patch("oduflow.docker_ops.env_ops._mount_filestore"),
             patch("oduflow.docker_ops.env_ops._get_used_ports", return_value=set()),
-            patch("oduflow.docker_ops.env_ops.allocate_port", return_value=50000),
+            patch(
+                "oduflow.docker_ops.env_ops.reserve_port",
+                return_value=env_ops.PortReservation(50000, None),
+            ),
             patch("oduflow.docker_ops.env_ops.os.makedirs"),
             patch("oduflow.docker_ops.env_ops.os.chmod"),
             patch(
@@ -894,7 +940,10 @@ class TestCreateEnvironment:
     @patch("oduflow.docker_ops.env_ops._db_exists", return_value=False)
     @patch("oduflow.docker_ops.env_ops._mount_filestore")
     @patch("oduflow.docker_ops.env_ops._get_used_ports", return_value=set())
-    @patch("oduflow.docker_ops.env_ops.allocate_port", return_value=50001)
+    @patch(
+        "oduflow.docker_ops.env_ops.reserve_port",
+        return_value=env_ops.PortReservation(50001, None),
+    )
     @patch("oduflow.docker_ops.env_ops.subprocess.run")
     @patch("oduflow.docker_ops.env_ops.os.chmod")
     @patch("oduflow.docker_ops.env_ops.os.makedirs")
@@ -982,7 +1031,10 @@ class TestCreateEnvironment:
     @patch("oduflow.docker_ops.env_ops._db_exists", return_value=False)
     @patch("oduflow.docker_ops.env_ops._mount_filestore")
     @patch("oduflow.docker_ops.env_ops._get_used_ports", return_value=set())
-    @patch("oduflow.docker_ops.env_ops.allocate_port", return_value=50001)
+    @patch(
+        "oduflow.docker_ops.env_ops.reserve_port",
+        return_value=env_ops.PortReservation(50001, None),
+    )
     @patch("oduflow.docker_ops.env_ops.subprocess.run")
     @patch("oduflow.docker_ops.env_ops.os.chmod")
     @patch("oduflow.docker_ops.env_ops.os.makedirs")
@@ -1047,7 +1099,10 @@ class TestCreateEnvironment:
     @patch("oduflow.docker_ops.env_ops._db_exists", return_value=False)
     @patch("oduflow.docker_ops.env_ops._mount_filestore")
     @patch("oduflow.docker_ops.env_ops._get_used_ports", return_value=set())
-    @patch("oduflow.docker_ops.env_ops.allocate_port", return_value=50002)
+    @patch(
+        "oduflow.docker_ops.env_ops.reserve_port",
+        return_value=env_ops.PortReservation(50002, None),
+    )
     @patch("oduflow.docker_ops.env_ops.subprocess.run")
     @patch("oduflow.docker_ops.env_ops.os.chmod")
     @patch("oduflow.docker_ops.env_ops.os.makedirs")
@@ -2060,7 +2115,10 @@ class TestCreateEnvironmentEnvVars:
     @patch("oduflow.docker_ops.env_ops._db_exists", return_value=False)
     @patch("oduflow.docker_ops.env_ops._mount_filestore")
     @patch("oduflow.docker_ops.env_ops._get_used_ports", return_value=set())
-    @patch("oduflow.docker_ops.env_ops.allocate_port", return_value=50002)
+    @patch(
+        "oduflow.docker_ops.env_ops.reserve_port",
+        return_value=env_ops.PortReservation(50002, None),
+    )
     @patch("oduflow.docker_ops.env_ops.subprocess.run")
     @patch("oduflow.docker_ops.env_ops.os.chmod")
     @patch("oduflow.docker_ops.env_ops.os.makedirs")
@@ -2405,7 +2463,7 @@ class TestUpdateEnvironment:
         mock_docker_client.containers.get.return_value = container
         mock_docker_client.containers.list.return_value = []
         with ExitStack() as stack:
-            for name in ("_reapply_odoo_conf", "_create_pg_role", "release_port"):
+            for name in ("_reapply_odoo_conf", "_create_pg_role"):
                 stack.enter_context(patch.object(env_ops, name))
             stack.enter_context(
                 patch.object(
@@ -2438,6 +2496,70 @@ class TestUpdateEnvironment:
                 settings, team, "main", pull_image=False, install_dependencies=False
             )
             assert result["hostname"] == "qa"
+
+    def test_legacy_traefik_environment_gets_a_loopback_port(
+        self, mock_docker_client, tmp_path
+    ):
+        team = dataclasses.replace(
+            TEST_TEAM,
+            hostname="dev.example.com",
+            port_registry_path=str(tmp_path / "ports.json"),
+        )
+        settings = dataclasses.replace(
+            TEST_SETTINGS, routing_mode="traefik", teams={"1": team}
+        )
+        container = self._make_container()
+        container.attrs["HostConfig"].pop("PortBindings")
+        mock_docker_client.containers.get.return_value = container
+        mock_docker_client.version.return_value = {"Version": "28.0.0"}
+        with (
+            patch.object(env_ops, "_reapply_odoo_conf"),
+            patch.object(env_ops, "_create_pg_role"),
+            patch.object(env_ops, "_set_canonical_web_url") as canonical_url,
+            patch.object(
+                env_ops,
+                "load_credentials",
+                return_value={"pg_user": "u", "pg_password": "pw"},
+            ),
+        ):
+            result = env_ops.update_environment(
+                settings, team, "main", pull_image=False, install_dependencies=False
+            )
+        run = mock_docker_client.containers.create.call_args.kwargs
+        assert run["ports"] == {"8069/tcp": ("127.0.0.1", 50000)}
+        assert result["local_url"] == "http://127.0.0.1:50000"
+        assert result["url"] == "https://main.dev.example.com"
+        assert canonical_url.call_args.args[-1] == result["url"]
+
+    def test_exhausted_range_preserves_legacy_container(
+        self, mock_docker_client, tmp_path
+    ):
+        team = dataclasses.replace(
+            TEST_TEAM,
+            port_range_end=50001,
+            port_registry_path=str(tmp_path / "ports.json"),
+        )
+        settings = dataclasses.replace(
+            TEST_SETTINGS, routing_mode="traefik", teams={"1": team}
+        )
+        from oduflow.port_registry import allocate_port
+
+        allocate_port(team.port_registry_path, "other", 50000, 50001)
+        container = self._make_container()
+        container.attrs["HostConfig"].pop("PortBindings")
+        mock_docker_client.containers.get.return_value = container
+        mock_docker_client.version.return_value = {"Version": "28.0.0"}
+        with (
+            patch.object(
+                env_ops,
+                "load_credentials",
+                return_value={"pg_user": "u", "pg_password": "pw"},
+            ),
+            pytest.raises(FlowError, match="No free ports"),
+        ):
+            env_ops.update_environment(settings, team, "main", pull_image=False)
+        container.stop.assert_not_called()
+        container.remove.assert_not_called()
 
     def test_hostname_conflict_keeps_container(self, mock_docker_client):
         from oduflow.hostname_registry import allocate_hostname
@@ -3382,22 +3504,9 @@ class TestProvisioningSetup:
         # Sanitization ran: this is the final gate failing, not the setup one.
         mock_sanitize.assert_called_once()
 
-    @patch("oduflow.docker_ops.env_ops._cleanup_old_environment")
-    @patch("oduflow.docker_ops.env_ops.release_port")
-    def test_partial_environment_rollback_releases_all_resources(
-        self, mock_release_port, mock_cleanup
-    ):
-        env_ops._rollback_partial_environment(
-            MagicMock(), TEST_SETTINGS, TEST_TEAM, "feature"
-        )
-
-        mock_release_port.assert_called_once_with(
-            TEST_TEAM.port_registry_path, "feature"
-        )
-        mock_cleanup.assert_called_once()
-
 
 class TestDeleteEnvironment:
+    @pytest.mark.parametrize("preserve_access", [False, True])
     @patch("oduflow.docker_ops.env_ops._drop_pg_role")
     @patch(
         "oduflow.docker_ops.env_ops.load_credentials",
@@ -3408,7 +3517,7 @@ class TestDeleteEnvironment:
     @patch("oduflow.docker_ops.env_ops.shutil.rmtree")
     @patch(
         "oduflow.docker_ops.env_ops.os.path.exists",
-        side_effect=lambda p: ".protected" not in p,
+        side_effect=lambda p: os.fspath(p).endswith("/feature-payments"),
     )
     def test_delete(
         self,
@@ -3419,13 +3528,19 @@ class TestDeleteEnvironment:
         mock_load_creds,
         mock_drop_role,
         mock_docker_client,
+        preserve_access,
     ):
         container = MagicMock()
         container.labels = {"oduflow.team": "1"}
         mock_docker_client.containers.get.return_value = container
 
         with patch("oduflow.docker_ops.env_ops.env_share.remove") as remove_share:
-            env_ops.delete_environment(TEST_SETTINGS, TEST_TEAM, "feature/payments")
+            env_ops.delete_environment(
+                TEST_SETTINGS,
+                TEST_TEAM,
+                "feature/payments",
+                preserve_access=preserve_access,
+            )
 
         container.stop.assert_called_once()
         container.remove.assert_called_once()
@@ -3434,10 +3549,14 @@ class TestDeleteEnvironment:
         )
         mock_sql.assert_called_once()
         mock_rmtree.assert_called_once()
-        mock_release.assert_called_once_with(
-            TEST_TEAM.port_registry_path, "feature/payments"
-        )
-        remove_share.assert_called_once_with(TEST_TEAM, "feature/payments")
+        if preserve_access:
+            mock_release.assert_not_called()
+            remove_share.assert_not_called()
+        else:
+            mock_release.assert_called_once_with(
+                TEST_TEAM.port_registry_path, "feature/payments"
+            )
+            remove_share.assert_called_once_with(TEST_TEAM, "feature/payments")
 
     @patch("oduflow.docker_ops.env_ops.release_port")
     @patch("oduflow.docker_ops.env_ops._exec_sql")
