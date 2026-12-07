@@ -45,6 +45,7 @@ class _FakeDocker:
         clients=((0, b""),),
         database_owner=None,
         converted=None,
+        toc=(0, b""),
         vector_available=False,
     ):
         self.steps: list[tuple] = []
@@ -52,6 +53,7 @@ class _FakeDocker:
         self._clients = list(clients)
         # What the conversion helper writes as SQL, when one is expected.
         self._converted = converted
+        self._toc = toc
         # The template database, when it already exists: its owner's name.
         self._databases = {TPL_DB: database_owner} if database_owner else {}
         self.fail_sql: dict[str, str] = {}
@@ -65,6 +67,7 @@ class _FakeDocker:
         self.client = MagicMock(name="docker")
         self.client.containers.get.return_value = self.db
         self.client.containers.run.side_effect = self._run_container
+        self.client.containers.create.side_effect = self._inspect_archive
 
     # -- the PostgreSQL container ------------------------------------------
 
@@ -108,6 +111,16 @@ class _FakeDocker:
         return ""
 
     # -- restore clients ---------------------------------------------------
+
+    def _inspect_archive(self, *, image, command, **kwargs):
+        assert kwargs["network_mode"] == "none"
+        assert "environment" not in kwargs
+        probe = MagicMock()
+        status, output = self._toc
+        probe.wait.return_value = {"StatusCode": status}
+        probe.logs.return_value = output
+        self.steps.append(("archive-toc", command))
+        return probe
 
     def _run_container(self, image, command=None, **kwargs):
         if kwargs.get("network_mode") == "none":
@@ -505,11 +518,14 @@ def test_vector_preparation_precedes_scoped_restore_and_preserves_extension_owne
 
 
 def test_missing_vector_reports_running_postgres_major(tmp_path):
-    error = b'psql:/restore/dump:1: ERROR:  extension "vector" is not available\nDETAIL: path/private'
     with pytest.raises(PrerequisiteNotMetError, match="PostgreSQL 16") as exc:
-        _reload(tmp_path, _FakeDocker(clients=[(0, error)]), "dump.sql", b"-- sql")
+        _reload(
+            tmp_path,
+            _FakeDocker(),
+            "dump.sql",
+            b"CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public;",
+        )
     assert "oduflow-db" in str(exc.value)
-    assert "path/private" not in str(exc.value)
 
 
 @pytest.mark.parametrize("old_owner", [None, OWNER])
@@ -530,10 +546,7 @@ def test_failed_staged_restore_discards_only_incoming_database(tmp_path, old_own
 
 def test_an_unreadable_archive_is_converted_and_loaded_by_the_same_loader(tmp_path):
     docker = _FakeDocker(
-        clients=[
-            (1, b"pg_restore: error: unsupported version (1.16) in file header"),
-            (0, b""),
-        ]
+        toc=UNREADABLE,
     )
     settings, team = _settings(tmp_path)
     converted = _dump(team, "dump.sql", b"-- converted", mode=0o644)
@@ -547,25 +560,21 @@ def test_an_unreadable_archive_is_converted_and_loaded_by_the_same_loader(tmp_pa
 
     assert result["status"] == "reloaded"
     loader, _password = _loader(docker)
-    first, second = docker.clients()
-    assert first["entrypoint"] == "pg_restore"
+    (second,) = docker.clients()
     assert second["entrypoint"] == "psql"
     assert second["command"] == ["-X", "-q", "-w", "-f", "/restore/dump"]
     assert second["volumes"] == {converted: {"bind": "/restore/dump", "mode": "ro"}}
-    assert first["environment"]["PGUSER"] == second["environment"]["PGUSER"] == loader
-    # The database the failed attempt touched is recreated for the same loader.
+    assert second["environment"]["PGUSER"] == loader
+    # The archive version is detected before PostgreSQL creates the target.
+    assert docker.index("archive-toc") < docker.index("sql", "CREATE DATABASE")
     created = [
         sql
         for _role, _db, sql in docker.sql(SUPERUSER)
         if sql.startswith(f'CREATE DATABASE "{TPL_DB}"')
     ]
-    assert (
-        created
-        == [
-            f'CREATE DATABASE "{TPL_DB}" OWNER "{SUPERUSER}" TABLESPACE "{TABLESPACE}";'
-        ]
-        * 2
-    )
+    assert created == [
+        f'CREATE DATABASE "{TPL_DB}" OWNER "{SUPERUSER}" TABLESPACE "{TABLESPACE}";'
+    ]
     assert not [step for step in docker.steps if step[0] == "db-exec"]
 
 
@@ -575,7 +584,7 @@ UNREADABLE = (1, b"pg_restore: error: unsupported version (1.16) in file header"
 def test_the_conversion_helper_gets_neither_the_template_directory_nor_a_role(
     tmp_path,
 ):
-    docker = _FakeDocker(clients=[UNREADABLE, (0, b"")], converted=b"-- converted")
+    docker = _FakeDocker(toc=UNREADABLE, converted=b"-- converted")
 
     result, dump = _reload(tmp_path, docker, "dump.pgdump", b"PGDMP", mode=0o644)
 
@@ -603,7 +612,7 @@ def test_the_conversion_helper_gets_neither_the_template_directory_nor_a_role(
 
     # Its SQL is loaded like any other dump: by the loader, from a client
     # that sees that one file read-only.
-    first, second = docker.clients()
+    (second,) = docker.clients()
     assert second["entrypoint"] == "psql"
     assert second["environment"]["PGUSER"] == loader
     ((sql_path, mount),) = second["volumes"].items()
@@ -619,7 +628,7 @@ def test_the_conversion_helper_gets_neither_the_template_directory_nor_a_role(
 
 
 def test_a_template_reloaded_from_its_own_archive_keeps_the_sql_instead(tmp_path):
-    docker = _FakeDocker(clients=[UNREADABLE, (0, b"")], converted=b"-- converted")
+    docker = _FakeDocker(toc=UNREADABLE, converted=b"-- converted")
     settings, team = _settings(tmp_path)
     archive = _dump(team, "dump.pgdump", b"PGDMP", mode=0o644)
 
@@ -642,10 +651,8 @@ def test_a_template_reloaded_from_its_own_archive_keeps_the_sql_instead(tmp_path
 
 def test_sql_that_fails_to_load_is_not_kept(tmp_path):
     docker = _FakeDocker(
-        clients=[
-            UNREADABLE,
-            (0, b'psql:/restore/dump:42: ERROR:  relation "x" does not exist'),
-        ],
+        clients=[(0, b'psql:/restore/dump:42: ERROR:  relation "x" does not exist')],
+        toc=UNREADABLE,
         converted=b"-- converted",
     )
     settings, team = _settings(tmp_path)
@@ -876,60 +883,93 @@ _PUBLISHED = {
 }
 
 
-def test_an_import_loads_into_the_team_template_namespace(tmp_path):
+def test_an_import_stages_in_an_isolated_database_and_preserves_metadata(tmp_path):
     docker = _FakeDocker(database_owner=OWNER)
     result = _import_with_metadata(tmp_path, docker, _PUBLISHED)
     assert result["template_db"] == TPL_DB
-    created = [
-        statement
-        for _role, _db, statement in docker.sql(SUPERUSER)
-        if statement.startswith("CREATE DATABASE")
-    ]
-    assert created and created[0].startswith(
-        'CREATE DATABASE "oduflow_template_7__import_'
-    )
-    # The published source no longer describes the template database.
-    assert docker.metadata == {"odoo_version": "18.0"}
-
-
-def test_a_failed_swap_keeps_the_published_metadata(tmp_path):
-    docker = _FakeDocker(database_owner=OWNER)
-    docker.fail_sql["RENAME TO"] = "database is being accessed by other users"
-    with pytest.raises(ExternalCommandError):
-        _import_with_metadata(tmp_path, docker, _PUBLISHED)
+    incoming = system_ops.get_template_scratch_db_name("prod", "7", "import")
+    assert set(docker._databases) == {incoming, TPL_DB}
     assert docker.metadata == _PUBLISHED
+    assert not any("RENAME TO" in sql for _, _, sql in docker.sql())
 
 
 @pytest.mark.parametrize("uploaded_filestore", [False, True])
 def test_a_failed_fresh_finalize_returns_only_the_upload(tmp_path, uploaded_filestore):
+    from oduflow.docker_ops import env_ops
+
     settings, team = _settings(tmp_path)
     staging = tmp_path / "staging"
     staging.mkdir()
-    (staging / ".promoted").touch()
+    dump = staging / "dump.sql.gz"
+    dump.write_bytes(b"uploaded dump")
+    fs = staging / "filestore"
     if uploaded_filestore:
-        (staging / ".filestore-promoted").touch()
+        fs.mkdir()
+    client = MagicMock()
     directory = team.get_template_dir("prod")
 
     with (
-        patch.object(system_ops, "_discard_import_database"),
-        pytest.raises(RuntimeError, match="addons"),
-        system_ops.publishing_new_template(
-            MagicMock(),
+        patch.object(system_ops, "_exec_sql", return_value=""),
+        patch.object(system_ops, "_db_exists", return_value=False),
+        patch.object(
+            env_ops,
+            "remount_template_overlays",
+            return_value=contextlib.nullcontext(env_ops.RemountResult([])),
+        ),
+        pytest.raises(RuntimeError, match="metadata"),
+        system_ops.publish_imported_template(
+            client,
             settings,
             team,
             "prod",
-            {"database_created": True},
-            upload_dir=str(staging),
+            reload_db=True,
+            dump=str(dump),
+            filestore=str(fs) if uploaded_filestore else None,
         ),
     ):
-        os.makedirs(os.path.join(directory, "filestore"))
+        os.makedirs(os.path.join(directory, "filestore"), exist_ok=True)
         with open(os.path.join(directory, "metadata.json"), "w") as fh:
             fh.write("{}")
-        raise RuntimeError("missing addons repo")
+        raise RuntimeError("could not write metadata")
 
-    assert (staging / "metadata.json").is_file()
-    # Finalize created an empty filestore itself; it is not an upload.
-    assert (staging / "filestore").is_dir() is uploaded_filestore
-    assert not (staging / ".promoted").exists()
-    assert not (staging / ".filestore-promoted").exists()
+    assert dump.read_bytes() == b"uploaded dump"
+    assert fs.is_dir() is uploaded_filestore
     assert not os.path.exists(directory)
+
+
+@pytest.mark.parametrize("gzipped", [False, True])
+def test_multiline_vector_comment_uses_a_sql_statement_boundary(tmp_path, gzipped):
+    from oduflow.docker_ops import pgvector
+
+    lines = [
+        b"CREATE EXTENSION vector WITH SCHEMA public;",
+        b"COPY public.sample (id, body) FROM stdin;",
+        b"COMMENT ON EXTENSION vector IS 'inside COPY data';",
+        rb"\.",
+        b"DO $$",
+        b"COMMENT ON EXTENSION vector IS 'inside a function';",
+        b"$$;",
+        b"COMMENT ON EXTENSION vector IS 'semicolon;",
+        b"an escaped quote: '' and more';",
+        b"COMMENT ON TABLE public.vector IS 'normal comment';",
+        b"ALTER EXTENSION vector UPDATE;",
+    ]
+    content = b"\n".join(lines) + b"\n"
+    path = tmp_path / ("dump.sql.gz" if gzipped else "dump.sql")
+    path.write_bytes(gzip.compress(content) if gzipped else content)
+    assert pgvector.only_dump_comments(str(path), {9}, gzipped=gzipped)
+    for wrong_line in (3, 6, 8, 10, 11):
+        assert not pgvector.only_dump_comments(str(path), {wrong_line}, gzipped=gzipped)
+
+
+def test_non_public_vector_is_rejected_before_removing_the_live_database(tmp_path):
+    docker = _FakeDocker(database_owner=OWNER, vector_available=True)
+    with pytest.raises(PrerequisiteNotMetError, match=r"addons.*public"):
+        _reload(
+            tmp_path,
+            docker,
+            "dump.sql",
+            b"CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA addons;",
+        )
+    assert docker._databases == {TPL_DB: OWNER}
+    assert not docker.clients()

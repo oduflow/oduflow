@@ -15,6 +15,7 @@ import os
 import pathlib
 import re
 import secrets
+import shutil
 import socket
 import tempfile
 import threading
@@ -3373,7 +3374,9 @@ def _build_routes(
     ) -> tuple[TeamSettings, dict[str, object]]:
         return import_tokens.load_token(get_settings(), _import_token_value(request))
 
-    def _import_progress(team: TeamSettings, template_name: str) -> dict[str, object]:
+    def _import_progress(
+        team: TeamSettings, template_name: str, token: str
+    ) -> dict[str, object]:
         """Derive resumable upload progress from the import staging directory.
 
         Before promotion, live template files are deliberately ignored so an
@@ -3388,6 +3391,12 @@ def _build_routes(
         filestore_promoted = os.path.isfile(
             os.path.join(staging, ".filestore-promoted")
         )
+        receipt = system_ops.import_publication_receipt(staging, token)
+        if os.path.isfile(receipt):
+            with open(receipt) as f:
+                published = json.load(f)
+            promoted = True
+            filestore_promoted = published.get("filestore") == "imported"
         live_dir = team.get_template_dir(template_name)
         staged_meta = os.path.join(staging, "metadata.json")
         staged_dump = os.path.join(staging, "dump.sql.gz")
@@ -3558,7 +3567,13 @@ def _build_routes(
     def api_import_status(request: Request) -> JSONResponse:
         try:
             team, record = _resolve_import_token(request)
-            progress = _import_progress(team, str(record["template_name"]))
+            name = str(record["template_name"])
+            if system_ops.template_publication_pending(team, name):
+                with _template_locks(
+                    team, name, operation="recover_import", team_wide=True
+                ):
+                    system_ops.recover_template_publication(get_settings(), team, name)
+            progress = _import_progress(team, name, str(record["token"]))
         except FlowError as e:
             return _error_response(e)
         except ValueError as e:  # invalid template name
@@ -3981,18 +3996,6 @@ def _build_routes(
                 {"ok": False, "error": "without_filestore must be 1 or 0."},
                 status_code=400,
             )
-        try:
-            progress = _import_progress(team, template_name)
-        except ValueError as e:  # invalid template name
-            return _error_text_response(e)
-        if not progress["manifest"] or not progress["dump"]:
-            return JSONResponse(
-                {
-                    "ok": False,
-                    "error": "Manifest and SQL dump must be uploaded before finalize.",
-                },
-                status_code=400,
-            )
         # Team lock: unlike the pull-based import, finalize can promote into an
         # existing template and so remounts live environments' overlays. The
         # uploads that precede it stay lock-free — only this swap is team-wide.
@@ -4013,8 +4016,12 @@ def _build_routes(
                         or import_tokens.ADDON_ERROR_POLICY_STRICT
                     ),
                     without_filestore=without_filestore,
+                    token=str(record["token"]),
                 )
                 import_tokens.invalidate(team, str(record["token"]))
+                shutil.rmtree(
+                    team.get_import_staging_dir(template_name), ignore_errors=True
+                )
             return JSONResponse({"ok": True, "result": result})
         except FlowError as e:
             return _error_response(e)

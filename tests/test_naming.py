@@ -533,7 +533,7 @@ class TestParseServiceCommand:
             parse_service_command("server '/data")
 
 
-def test_template_scratch_databases_stay_in_the_team_template_namespace():
+def test_template_scratch_names_are_bounded_and_reserved():
     from oduflow.naming import (
         TEMPLATE_SCRATCH_DB_RE,
         get_template_db_name,
@@ -542,16 +542,15 @@ def test_template_scratch_databases_stay_in_the_team_template_namespace():
 
     incoming = get_template_scratch_db_name("shop/main", "import", "import")
     previous = get_template_scratch_db_name("shop/main", "import", "previous")
-    # A team called "import" no longer meets them in its environment prefix,
-    # and its quota and tablespace prefix covers them.
     for name in (incoming, previous):
-        assert name.startswith("oduflow_template_import_")
-        assert not name.startswith("oduflow_import_")
-        assert TEMPLATE_SCRATCH_DB_RE.match(name)
-        assert len(name) <= 63
+        assert name.startswith("oduflow$tpl_")
+        assert TEMPLATE_SCRATCH_DB_RE.fullmatch(name)
+        assert len(name.encode()) <= 63
     assert incoming != previous
     assert incoming != get_template_scratch_db_name("shop/other", "import", "import")
-    # A template slug starts with a letter or digit: no published name collides.
-    assert not TEMPLATE_SCRATCH_DB_RE.match(get_template_db_name("shop", "1"))
+    assert incoming != get_template_scratch_db_name("shop/main", "import_", "import")
+    assert not TEMPLATE_SCRATCH_DB_RE.fullmatch(get_template_db_name("shop", "1"))
+    for stage in ("import", "previous"):
+        assert len(get_template_scratch_db_name("shop", "é" * 24, stage).encode()) <= 63
     with pytest.raises(ValueError):
         get_template_scratch_db_name("shop", "1", "other")

@@ -20,6 +20,7 @@ so setting the image back cancels it.
 from __future__ import annotations
 
 import contextlib
+import gzip
 import io
 import json
 import logging
@@ -51,6 +52,7 @@ from oduflow.naming import (
     PROD_ENV_PREFIX,
     TEMPLATE_SCRATCH_DB_RE,
     get_db_name,
+    get_tablespace_name,
     get_template_db_name,
     prod_env_name,
 )
@@ -83,6 +85,7 @@ _TRUSTED_MARKER = "---trusted---"
 # Restoring a database with pgvector filters its archive TOC through a bash
 # script (see pgvector.archive_command), so the target image needs bash.
 _BASH_MARKER = "---bash---"
+_GZIP_MARKER = "---gzip---"
 # What a database's own role cannot carry over. pg_dump leaves two things
 # out, with a warning at most, when it is not run by a superuser:
 # subscriptions, and the options of user mappings it may not see (a password,
@@ -483,13 +486,30 @@ def _inventory(
         if cluster["kind"] == "dev"
         else set()
     )
-    # A template import's scratch databases are disposable: the next import
-    # of that template starts over from its upload or source.
-    scratch = (
-        {name for name in present if TEMPLATE_SCRATCH_DB_RE.match(name)}
-        if cluster["kind"] == "dev"
-        else set()
-    )
+    # Old ambiguous names can belong to a published or user database.
+    # Recognize the new namespace only with a managed team's tablespace.
+    scratch: set[str] = set()
+    if cluster["kind"] == "dev":
+        candidates = [
+            name for name in present if TEMPLATE_SCRATCH_DB_RE.fullmatch(name)
+        ]
+        if candidates:
+            tablespaces = {
+                get_tablespace_name(team.team_id) for team in settings.teams.values()
+            }
+            listed = ", ".join(f"'{name}'" for name in candidates)
+            placements = system_ops._exec_sql(
+                client,
+                settings,
+                "SELECT d.datname, t.spcname FROM pg_database d "
+                "JOIN pg_tablespace t ON t.oid = d.dattablespace "
+                f"WHERE d.datname IN ({listed});",
+                container_name=container,
+            )
+            for line in placements.splitlines():
+                name, _, tablespace = line.partition("|")
+                if name in candidates and tablespace in tablespaces:
+                    scratch.add(name)
     unexpected = set(present) - carried - bootstrap - restored_from_disk - scratch
     if unexpected:
         raise PrerequisiteNotMetError(
@@ -548,21 +568,14 @@ def _inventory(
             container_name=container,
         ).splitlines()
         extensions.update(used)
+        has_vector = "vector" in used and system_ops.database_uses_vector(
+            client, settings, name, container_name=container
+        )
         if name in databases and name not in by_superuser:
             by_role = set(used)
-            if "vector" in used:
-                schema = system_ops._exec_sql(
-                    client,
-                    settings,
-                    "SELECT n.nspname FROM pg_catalog.pg_extension e JOIN pg_catalog.pg_namespace n "
-                    "ON n.oid OPERATOR(pg_catalog.=) e.extnamespace "
-                    "WHERE e.extname OPERATOR(pg_catalog.=) 'vector'::pg_catalog.name;",
-                    db=name,
-                    container_name=container,
-                )
-                if schema == "public":
-                    cluster.setdefault("public_vector_databases", []).append(name)
-                    by_role.remove("vector")
+            if has_vector:
+                cluster.setdefault("public_vector_databases", []).append(name)
+                by_role.remove("vector")
             restricted.update(by_role)
 
             # The dump is all that is left of a database once its cluster is
@@ -606,13 +619,16 @@ def _check_extensions(
     image_id: str,
     needed: set[str],
     restricted: set[str] | frozenset[str] = frozenset(),
+    *,
+    needs_bash: bool = False,
+    needs_gzip: bool = False,
 ) -> None:
     """Refuse before removing anything when the new image cannot restore an
     extension: it lacks one of *needed*, or does not mark one of *restricted*
     as trusted. The latter are created by a database's own role, which is no
     superuser (see _restore_database).
     """
-    if not needed:
+    if not (needed or needs_bash or needs_gzip):
         return
     find = "find / -xdev -path '*/extension/*.control'"
     output = run_for_output(
@@ -621,6 +637,7 @@ def _check_extensions(
         [
             "-c",
             f"command -v bash >/dev/null 2>&1 && echo {_BASH_MARKER}; "
+            f"command -v gzip >/dev/null 2>&1 && command -v gunzip >/dev/null 2>&1 && echo {_GZIP_MARKER}; "
             f"{find} 2>/dev/null; echo {_TRUSTED_MARKER}; "
             f"{find} -exec grep -lEi '{_TRUSTED_CONTROL_RE}' {{}} + 2>/dev/null; true",
         ],
@@ -628,7 +645,12 @@ def _check_extensions(
         network_disabled=True,
     ).decode()
     has_bash = _BASH_MARKER in output
-    listing, _, marked = output.replace(_BASH_MARKER, "").partition(_TRUSTED_MARKER)
+    has_gzip = _GZIP_MARKER in output
+    listing, _, marked = (
+        output.replace(_BASH_MARKER, "")
+        .replace(_GZIP_MARKER, "")
+        .partition(_TRUSTED_MARKER)
+    )
     available, trusted = (
         {os.path.basename(p).removesuffix(".control") for p in part.split()}
         for part in (listing, marked)
@@ -644,11 +666,11 @@ def _check_extensions(
             f"{', '.join(sorted(missing))}. Choose an image that provides them. "
             "Nothing has been changed."
         )
-    if "vector" in needed and not has_bash:
+    if (needs_bash and not has_bash) or (needs_gzip and not has_gzip):
+        tools = "bash and gzip" if needs_gzip else "bash"
         raise PrerequisiteNotMetError(
-            f"[database].image '{image}' has no bash, which restoring the "
-            "databases that use pgvector requires. Use a Debian-based PostgreSQL "
-            "image such as pgvector/pgvector. Nothing has been changed."
+            f"[database].image '{image}' lacks the {tools} tools needed by a restore. "
+            "Choose a compatible PostgreSQL image. Nothing has been changed."
         )
     if not restricted:
         return
@@ -782,6 +804,15 @@ def _plan(
                 "Production disk protection is active. Recover WAL archiving and "
                 "release the cluster protection before upgrading PostgreSQL."
             )
+    if "dev" in kinds:
+        for team in settings.teams.values():
+            if any(
+                Path(team.data_dir, ".template-publications").glob("*/journal.json")
+            ):
+                raise PrerequisiteNotMetError(
+                    "A template import needs recovery. Start Oduflow on the current PostgreSQL "
+                    "image and recover the import before upgrading the cluster."
+                )
     templates = _templates(settings) if "dev" in kinds else []
     extensions: set[str] = set()
     restricted: set[str] = set()
@@ -815,7 +846,46 @@ def _plan(
             f"{settings.postgres_image} is PostgreSQL {target_major}, not newer "
             "than the clusters it would upgrade."
         )
-    _check_extensions(client, settings.postgres_image, image_id, extensions, restricted)
+    needs_bash = any(cluster.get("public_vector_databases") for cluster in clusters)
+    needs_gzip = False
+    for template in templates:
+        team = settings.teams[template["team"]]
+        dump = team.get_template_sql_path(template["name"])
+        gzipped = dump.endswith(".gz")
+        text_dump = system_ops._is_text_dump(dump)
+        try:
+            if gzipped and not text_dump:
+                # A TOC read can stop before gzip reaches its checksum.
+                with gzip.open(dump, "rb") as stream:
+                    while stream.read(1024 * 1024):
+                        pass
+            with system_ops._inspected_template_dump(
+                client, settings, team, image_id, dump
+            ) as (restore_path, vector):
+                if vector.required:
+                    extensions.add("vector")
+                use_gzip = gzipped and restore_path == dump
+                needs_gzip |= use_gzip
+                needs_bash |= use_gzip or vector.filter_comment
+        except (
+            OSError,
+            EOFError,
+            ExternalCommandError,
+            PrerequisiteNotMetError,
+        ) as exc:
+            raise PrerequisiteNotMetError(
+                f"Cannot restore template {template['team']}/{template['name']} on the target "
+                f"PostgreSQL image: {exc}. Nothing has been changed."
+            ) from exc
+    _check_extensions(
+        client,
+        settings.postgres_image,
+        image_id,
+        extensions,
+        restricted,
+        needs_bash=needs_bash,
+        needs_gzip=needs_gzip,
+    )
     _check_disk_space(settings, size)
     state["image_id"] = image_id
     state["major"] = target_major
@@ -1694,7 +1764,7 @@ def _resume(client: DockerClient, settings: Settings) -> dict[str, Any] | None:
     previous_default = (
         not settings.postgres_image_explicit
         and settings.postgres_image == DEFAULT_POSTGRES_IMAGE
-        and state["image"] == "postgres:16"
+        and state["image"] in {"postgres:16", "pgvector/pgvector:0.8.7-pg16-bookworm"}
     )
     if settings.postgres_image != state["image"] and not previous_default:
         raise PrerequisiteNotMetError(

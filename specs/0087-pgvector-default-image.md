@@ -26,49 +26,45 @@ template unusable.
 ## Decision
 
 1. **pgvector is part of the default image.** `DEFAULT_POSTGRES_IMAGE` becomes
-   a pinned Debian `pgvector/pgvector:<version>-pg16-<distro>` tag. The PG major
-   stays 16, so existing clusters start on it without an upgrade. A configured
-   `[database].image` is still respected.
+   the pinned Trixie tag `pgvector/pgvector:0.8.7-pg16-trixie`. The PG major
+   stays 16. Recreated containers check recorded and actual database
+   collation versions before serving application networks. A configured
+   `[database].image` still takes precedence.
 2. **The superuser provisions `vector` into empty databases only.** New
-   template, template-build, production and restored-snapshot databases are
-   created owned by the superuser. Environment databases created without a
-   template also get the extension. Environments cloned from a template inherit
-   whatever that template has. If the image offers pgvector, the superuser runs
-   `CREATE EXTENSION vector` in `public` while the database is still empty, and
-   only then gives the database to its scoped role. This is the one exception
-   to "the superuser runs nothing over tenant content". It is safe because no
-   tenant content exists yet. Images without pgvector keep working for ordinary
-   Odoo databases.
+   databases without a source get it when the image offers it. Environments
+   cloned from a template inherit its extensions. A scoped restore gets it
+   only if the dump declares it, or the source catalog reports it during a
+   database copy. Managed restores require the extension in `public`; an
+   ordinary table called `public.vector` is unaffected.
 3. **Only the extension comment is filtered from a restore.** The scoped role
    cannot replay `COMMENT ON EXTENSION vector`. An archive restore therefore
    rewrites its TOC list without that one entry. A plain SQL restore tolerates
    exactly those errors, and only when they map back to that statement in the
    dump. Every other comment, including Odoo's table and column comments, is
    restored.
-4. **Template imports validate, then swap.** An incoming dump loads into a
-   scratch database under the team's template prefix. The published database
-   is replaced by a single-transaction rename only after the load and the
-   manifest read succeed. A failed load or rename leaves the published
-   template and its metadata as they were.
+4. **Template imports validate, then publish.** An incoming dump loads into
+   a scratch database first. A journal keeps the previous database, dump,
+   filestore and metadata until publication commits. Clones hold a snapshot
+   lock while reading the database and filestore. A failed or interrupted
+   publication rolls back to the previous snapshot and returns moved files
+   to staging so the import can retry.
 
 ## How it works (macro)
 
-- **Restore filter.** `pgvector.archive_command` wraps `pg_restore`: it lists
-  the TOC, deletes the `COMMENT - EXTENSION vector` line, and restores with
-  `--use-list`. The script needs bash for `pipefail`, so that a failed listing
-  cannot turn into an empty, "successful" restore. The PostgreSQL upgrade
-  refuses during preflight, before any old cluster is removed, when the target
-  image lacks bash and a database uses `vector`.
+- **Restore filter.** Archive restores inspect the TOC and filter only a
+  detected pgvector comment. Plain SQL diagnostics match the complete
+  statement, including multiline literals. Major upgrade checks the
+  planned restore commands and the template dumps on disk before
+  replacing a cluster. Filtered archive restores use Bash, and gzip
+  restores also require gzip.
 - **PostgreSQL upgrade.** The inventory records which databases have `vector`
   in `public`. Their extension is provisioned by the superuser in the new
-  cluster before the scoped role restores the rest. Journals written under the
-  former implicit default (`postgres:16`) resume under the new default.
-- **Scratch databases.** They are named
-  `oduflow_template_<team>__{import,previous}_<hash>`. The double underscore
-  cannot occur in a published template's name, and the team's template prefix
-  keeps them in its quota and tablespace. The next import of the same template
-  reclaims them, deleting the template removes them, and the PostgreSQL
-  upgrade treats them as disposable.
+  cluster before the scoped role restores the rest.
+- **Scratch databases.** Both stages use a bounded, hashed name under
+  `oduflow$tpl_`, separate from Oduflow's published and environment names.
+  The tablespace assigns scratch usage to its team. The next import
+  recovers or reclaims confirmed scratch state before checking quota.
+  Ambiguous names left by earlier releases require operator review.
 - **Loader roles.** A template load's role name starts with a hash of the
   database it loads. A load interrupted before the role owned its database can
   then still be found and retired.
@@ -76,14 +72,15 @@ template unusable.
 ## Consequences
 
 - Odoo 20 databases and pgvector dumps work with no operator action on new
-  installs. On existing installs, the image changes on the next database
-  container recreation. Existing databases get the extension by a one-time
+  installs. For an existing volume initialized on a different Debian release,
+  a matching image can be pinned explicitly. Existing databases get the
+  extension by a one-time
   `CREATE EXTENSION`, as described in the changelog.
 - The restricted-restore guarantee now has one documented exception: the
   superuser creates `vector` in an empty database.
-- Restores of pgvector databases depend on bash in the PostgreSQL image. All
-  official pgvector images are Debian-based. An Alpine build is refused before
-  an upgrade starts.
+- Ordinary uncompressed archives restore directly with `pg_restore`. An
+  upgrade using an image without Bash can proceed when all planned restore
+  commands use the direct path.
 - Re-importing a template briefly needs space for two copies of its database.
 
 ## History

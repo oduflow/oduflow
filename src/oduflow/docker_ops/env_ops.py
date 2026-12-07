@@ -61,6 +61,7 @@ from oduflow.docker_ops.system_ops import (
     reassign_db_ownership,
     require_postgres_for_odoo,
     restrict_database_access,
+    template_snapshot_lock,
 )
 from oduflow.domains import env_hostname
 from oduflow.env_credentials import create_credentials, load_credentials
@@ -1120,6 +1121,8 @@ def remount_template_overlays(
     *,
     reset_upper: bool = False,
     exclude_envs: tuple[str, ...] = (),
+    before_unmount: Callable[[dict[str, bool]], None] | None = None,
+    interrupted: dict[str, bool] | None = None,
 ) -> Iterator[RemountResult]:
     """Safely mutate a template's lower filestore layer under live overlay envs.
 
@@ -1143,12 +1146,16 @@ def remount_template_overlays(
     environment against the new lower reusing its preserved ``upper`` (unless
     ``reset_upper=True``) and restart the container if it had been running.
 
+    A publisher may record the running state before the first stop. Recovery
+    reuses it for overlays whose mounts disappeared during an interrupted swap.
+
     Copy-mode environments (``use_overlay=False``) are not mounted, so they are
     skipped — updating the lower layer does not affect their independent copy.
     """
     from oduflow.template_generations import is_pinned
 
     exclude = set(exclude_envs)
+    interrupted = interrupted or {}
     affected: list[dict[str, Any]] = []
     pinned: list[str] = []
 
@@ -1165,7 +1172,7 @@ def remount_template_overlays(
         merged = get_filestore_paths(env_name, team.workspaces_dir)["merged"]
         # Stale mounts are included: they need the very same stop / unmount /
         # remount treatment, and skipping them left them broken and unnoticed.
-        if overlay_mount_state(merged) == MOUNT_ABSENT:
+        if overlay_mount_state(merged) == MOUNT_ABSENT and env_name not in interrupted:
             continue
 
         container_name = get_resource_name(
@@ -1187,9 +1194,12 @@ def remount_template_overlays(
                 "container_name": container_name,
                 "image": image,
                 "env_db": get_db_name(env_name, team.team_id),
-                "was_running": was_running,
+                "was_running": interrupted.get(env_name, False) or was_running,
             }
         )
+
+    if before_unmount is not None:
+        before_unmount({a["env_name"]: a["was_running"] for a in affected})
 
     result = RemountResult([a["env_name"] for a in affected], pinned)
 
@@ -3105,27 +3115,33 @@ def create_environment(
                     raise
 
     try:
-        return _create_environment_impl(
-            settings,
-            team,
-            branch,
-            repo_url,
-            odoo_image,
-            env_name=env_name,
-            template_name=template_name,
-            extra_addons=extra_addons,
-            git_user=git_user,
-            sanitize=sanitize,
-            auto_install_modules=auto_install_modules,
-            env_vars=env_vars,
-            local_path=local_path,
-            stack_labels=stack_labels,
-            hostname=assigned_hostname,
-            hostname_source=assigned_hostname_source,
-            base_branch=base_branch,
-            branch_provenance=branch_provenance,
-            preflight_port=_preflight_port,
+        snapshot = (
+            template_snapshot_lock(team, template_name)
+            if template_name is not None
+            else contextlib.nullcontext()
         )
+        with snapshot:
+            return _create_environment_impl(
+                settings,
+                team,
+                branch,
+                repo_url,
+                odoo_image,
+                env_name=env_name,
+                template_name=template_name,
+                extra_addons=extra_addons,
+                git_user=git_user,
+                sanitize=sanitize,
+                auto_install_modules=auto_install_modules,
+                env_vars=env_vars,
+                local_path=local_path,
+                stack_labels=stack_labels,
+                hostname=assigned_hostname,
+                hostname_source=assigned_hostname_source,
+                base_branch=base_branch,
+                branch_provenance=branch_provenance,
+                preflight_port=_preflight_port,
+            )
     except Exception:
         if reservation_active:
             try:

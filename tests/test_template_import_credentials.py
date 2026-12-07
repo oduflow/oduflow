@@ -266,6 +266,8 @@ def _patch_import(monkeypatch, *, reload_fails=False):
     monkeypatch.setattr("oduflow.docker_ops.client.get_client", lambda: MagicMock())
     monkeypatch.setattr(system_ops, "_db_exists", lambda *a, **k: False)
     monkeypatch.setattr(system_ops, "check_db_quota", lambda *a, **k: None)
+    monkeypatch.setattr(system_ops, "_discard_import_database", lambda *a, **k: None)
+    monkeypatch.setattr(system_ops, "_exec_sql", lambda *a, **k: "")
     monkeypatch.setattr(
         "oduflow.docker_ops.env_ops.remount_template_overlays",
         lambda *a, **k: _remount(),

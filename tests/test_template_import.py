@@ -85,6 +85,8 @@ def _patch_s3_import(monkeypatch, objects, *, db_exists=False):
     monkeypatch.setattr("oduflow.docker_ops.client.get_client", lambda: MagicMock())
     monkeypatch.setattr(system_ops, "_db_exists", lambda *a, **k: db_exists)
     monkeypatch.setattr(system_ops, "check_db_quota", lambda *a, **k: None)
+    monkeypatch.setattr(system_ops, "_discard_import_database", lambda *a, **k: None)
+    monkeypatch.setattr(system_ops, "_exec_sql", lambda *a, **k: "")
     monkeypatch.setattr(
         "oduflow.docker_ops.env_ops.remount_template_overlays",
         lambda *a, **k: _remount(),
@@ -288,7 +290,7 @@ def test_unsafe_filestore_keys_are_skipped(monkeypatch, tmp_path):
 def test_fresh_import_conflicts_with_existing_template(monkeypatch, tmp_path):
     team, settings = _team_and_settings(tmp_path)
     os.makedirs(team.get_template_dir("acme"))
-    monkeypatch.setattr("oduflow.docker_ops.client.get_client", lambda: MagicMock())
+    _patch_s3_import(monkeypatch, _source_objects())
 
     with pytest.raises(ConflictError, match="overwrite=true"):
         template_import.import_from_s3_prefix(
@@ -817,3 +819,31 @@ def test_overwrite_cannot_bypass_quota_for_a_new_database(monkeypatch, tmp_path,
                 settings, team, path=str(source), template_name="acme", overwrite=True
             )
     assert not os.path.exists(team.get_template_dir("acme"))
+
+
+@pytest.mark.parametrize("overwrite", [False, True])
+def test_retry_reclaims_its_database_before_checking_a_new_templates_quota(
+    monkeypatch, tmp_path, overwrite
+):
+    team, settings = _team_and_settings(tmp_path)
+    stale = system_ops.get_template_scratch_db_name("acme", team.team_id, "import")
+    other = system_ops.get_template_scratch_db_name("other", team.team_id, "import")
+    active = {stale, other}
+
+    def discard(_client, _settings, _team, name):
+        active.discard(name)
+
+    def quota(_client, _settings, _team):
+        assert active == {other}
+        raise RuntimeError("another import uses the remaining quota")
+
+    monkeypatch.setattr(system_ops, "_discard_import_database", discard)
+    monkeypatch.setattr(system_ops, "_db_exists", lambda *args: False)
+    monkeypatch.setattr(system_ops, "check_db_quota", quota)
+    check = (
+        template_import._check_overwrite_quota
+        if overwrite
+        else template_import._check_fresh_conflicts
+    )
+    with pytest.raises(RuntimeError, match="remaining quota"):
+        check(settings, team, "acme", MagicMock())

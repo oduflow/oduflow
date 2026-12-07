@@ -11,7 +11,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from oduflow import backup_ops
-from oduflow.docker_ops import production_ops
+from oduflow.docker_ops import pgvector, production_ops
 from oduflow.errors import ExternalCommandError, PrerequisiteNotMetError
 from oduflow.naming import get_filestore_paths
 from oduflow.settings import BackupSettings, Settings, TeamSettings
@@ -210,6 +210,9 @@ def _restore_patches(manifest, *, container=None):
             patch.object(backup_ops.s3_client, "make_client", return_value=s3),
             patch.object(backup_ops, "restore_archive_as_role"),
             patch.object(
+                backup_ops, "_dump_vector", return_value=pgvector.DumpVector()
+            ),
+            patch.object(
                 production_ops,
                 "load_credentials",
                 return_value={"pg_user": "prod_user", "pg_password": "pw"},
@@ -321,6 +324,7 @@ def _env_restore_patches(*, container=None, source_env=None, copy_result=None):
                 backup_ops.production_registry, "get_production", return_value={}
             ),
             patch.object(backup_ops.production_registry, "update_production"),
+            patch.object(backup_ops, "database_uses_vector", return_value=False),
             patch.object(backup_ops, "get_client", return_value=client),
             patch.object(production_ops, "_source_env_info", return_value=source_env),
             patch.object(production_ops, "_get_container", return_value=container),
@@ -364,7 +368,6 @@ def test_env_restore_swaps_staged_pair_without_backup_config(tmp_path):
     ] == [
         f'CREATE DATABASE "{db_name}__restore" OWNER "{settings.db_user}";',
         f'REVOKE ALL ON DATABASE "{db_name}__restore" FROM PUBLIC;',
-        "SELECT 1 FROM pg_catalog.pg_available_extensions WHERE name = 'vector';",
         f'ALTER DATABASE "{db_name}__restore" OWNER TO "prod_user";',
         'ALTER SCHEMA public OWNER TO "prod_user";',
     ]

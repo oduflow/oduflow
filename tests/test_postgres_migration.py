@@ -355,6 +355,7 @@ class TestStrictRestoreCommands:
             patch.object(system_ops, "_exec_sql", return_value="5"),
             patch.object(system_ops, "_db_exists", return_value=False),
             patch.object(system_ops, "_is_text_dump", return_value=text_dump),
+            patch.object(system_ops, "run_for_output", return_value=b""),
             patch.object(system_ops, "ensure_team_tablespace", return_value="ts"),
             patch.object(system_ops, "_update_template_sizes"),
             patch.object(
@@ -564,6 +565,12 @@ class TestInventory:
             queries.append((db, query))
             if query.startswith("SELECT datname"):
                 return "\n".join(present)
+            if query.startswith("SELECT d.datname, t.spcname"):
+                return "\n".join(
+                    f"{name}|oduflow_team_1"
+                    for name in present
+                    if pm.TEMPLATE_SCRATCH_DB_RE.fullmatch(name)
+                )
             if query.startswith("SELECT count(*)"):
                 return "0"
             if query == pm._ROLE_DUMP_OMISSIONS_SQL:
@@ -785,10 +792,10 @@ class TestInventory:
 
 
 class TestCheckExtensions:
-    def _check(self, listing, needed, restricted=frozenset()):
+    def _check(self, listing, needed, restricted=frozenset(), **tools):
         with patch.object(pm, "run_for_output", return_value=listing) as run:
             pm._check_extensions(
-                MagicMock(), "postgres:16", "sha256:new", needed, restricted
+                MagicMock(), "postgres:16", "sha256:new", needed, restricted, **tools
             )
         return run
 
@@ -809,9 +816,10 @@ class TestCheckExtensions:
     def test_vector_needs_bash_in_the_target_image(self):
         # Its archives are restored through a bash script (pgvector.archive_command).
         listing = b"/x/extension/plpgsql.control\n/x/extension/vector.control\n"
-        with pytest.raises(PrerequisiteNotMetError, match="has no bash"):
-            self._check(listing, {"vector"})
-        self._check(b"---bash---\n" + listing, {"vector"})
+        with pytest.raises(PrerequisiteNotMetError, match="lacks the bash"):
+            self._check(listing, {"vector"}, needs_bash=True)
+        self._check(b"---bash---\n" + listing, {"vector"}, needs_bash=True)
+        self._check(listing, {"vector"})
 
     def test_bash_is_not_needed_without_vector(self):
         self._check(
@@ -953,7 +961,13 @@ class TestPlan:
         )
         assert (state["image_id"], state["major"]) == ("sha256:new", 16)
         extensions.assert_called_once_with(
-            client, settings.postgres_image, "sha256:new", {"pg_trgm", "x"}, {"pg_trgm"}
+            client,
+            settings.postgres_image,
+            "sha256:new",
+            {"pg_trgm", "x"},
+            {"pg_trgm"},
+            needs_bash=False,
+            needs_gzip=False,
         )
         disk.assert_called_once_with(settings, 5)
 
@@ -1570,6 +1584,17 @@ class TestResume:
         pm._save(settings, state)
         client = _docker(containers={})  # the old container is already gone
         assert pm._resume(client, settings) == state
+
+    def test_a_pinned_bookworm_default_upgrade_still_resumes(self, tmp_path):
+        settings = replace(
+            _settings(tmp_path),
+            postgres_image=pm.DEFAULT_POSTGRES_IMAGE,
+            postgres_image_explicit=False,
+        )
+        state = _state([_cluster("dev", phase="create_new")])
+        state["image"] = "pgvector/pgvector:0.8.7-pg16-bookworm"
+        pm._save(settings, state)
+        assert pm._resume(MagicMock(), settings) == state
 
     def test_image_must_stay_after_a_removal(self, tmp_path):
         settings = replace(_settings(tmp_path), postgres_image="postgres:15")

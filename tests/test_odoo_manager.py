@@ -104,6 +104,10 @@ def mock_docker_client():
 
 
 class TestInitSystem:
+    @pytest.fixture(autouse=True)
+    def _skip_collation_io(self, monkeypatch):
+        monkeypatch.setattr(system_ops, "_admit_pg_container", MagicMock())
+
     @patch("oduflow.docker_ops.system_ops._reconcile_pg_hba")
     @patch("oduflow.docker_ops.system_ops._copy_file_to_container")
     def test_init_system_fresh(self, mock_copy, mock_hba, mock_docker_client):
@@ -1192,6 +1196,14 @@ class TestReloadTemplate:
     """The restore commands; who runs them, and as which role, is covered in
     tests/test_template_restricted_load.py."""
 
+    @pytest.fixture(autouse=True)
+    def _archive_toc(self, monkeypatch):
+        monkeypatch.setattr(
+            system_ops,
+            "_dump_vector",
+            MagicMock(return_value=system_ops.pgvector.DumpVector()),
+        )
+
     @patch("oduflow.docker_ops.system_ops._update_template_sizes")
     @patch("oduflow.docker_ops.system_ops._run_restore_client", return_value=(0, ""))
     @patch(
@@ -1251,11 +1263,22 @@ class TestReloadTemplate:
             patch("oduflow.docker_ops.system_ops._update_template_sizes"),
             patch(
                 "oduflow.docker_ops.system_ops._run_restore_client",
-                side_effect=[
-                    (1, "pg_restore: error: unsupported version (1.16) in file header"),
-                    (0, ""),
-                ],
+                return_value=(0, ""),
             ) as restore,
+            patch.object(
+                system_ops,
+                "_dump_vector",
+                side_effect=ExternalCommandError(
+                    "pg_restore --list",
+                    1,
+                    "pg_restore: error: unsupported version (1.16) in file header",
+                ),
+            ),
+            patch.object(
+                system_ops.pgvector,
+                "inspect_sql",
+                return_value=system_ops.pgvector.DumpVector(),
+            ),
             patch(
                 "oduflow.docker_ops.system_ops._converted_sql_dump",
                 return_value=contextlib.nullcontext(helper_sql),
@@ -1266,39 +1289,23 @@ class TestReloadTemplate:
 
         assert result["status"] == "reloaded"
         helper.assert_called_once()
-        first, second = restore.call_args_list
-        assert first.args[4][0] == "pg_restore"
-        # The converted SQL goes through the same restricted client, as the
-        # same loader role — not through psql in the PostgreSQL container.
-        assert second.args[4] == ["psql", "-X", "-q", "-w", "-f", "/restore/dump"]
-        assert second.kwargs["dump_path"] == helper_sql
-        assert second.kwargs["role"] == first.kwargs["role"]
-        # Reloaded from the template's own archive, which the cluster cannot
-        # read: the SQL replaces it.
+        (converted,) = restore.call_args_list
+        assert converted.args[4] == ["psql", "-X", "-q", "-w", "-f", "/restore/dump"]
+        assert converted.kwargs["dump_path"] == helper_sql
         keep.assert_called_once()
         assert keep.call_args.args[0] == helper_sql
         db_container.exec_run.assert_not_called()
         statements = [call.args[2] for call in sql.call_args_list]
-        assert any(
-            'DROP DATABASE IF EXISTS "oduflow_template_1_mytpl"' in statement
-            for statement in statements
+        assert not any(
+            statement.startswith("DROP DATABASE") for statement in statements
         )
-        loader = first.kwargs["role"]
         created = [
             statement
             for statement in statements
             if statement.startswith('CREATE DATABASE "oduflow_template_1_mytpl"')
         ]
-        assert len(created) == 2
-        assert all(
-            f'OWNER "{TEST_SETTINGS.db_user}"' in statement for statement in created
-        )
-        assert (
-            statements.count(
-                f'ALTER DATABASE "oduflow_template_1_mytpl" OWNER TO "{loader}";'
-            )
-            == 2
-        )
+        assert len(created) == 1
+        assert f'OWNER "{TEST_SETTINGS.db_user}"' in created[0]
 
 
 class TestLocalSnapshotBasics:
