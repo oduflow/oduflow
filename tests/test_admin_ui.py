@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import shutil
+import subprocess
 import threading
 from pathlib import Path
 from unittest.mock import patch
@@ -228,6 +230,61 @@ class TestState:
         ]
         assert srv.settings.auto_stop_hours == 7
         assert srv.settings.teams["1"].hostname == "localhost"
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is not installed")
+def test_admin_integer_input_keeps_the_last_valid_draft(srv):
+    srv.login()
+    page = srv.client.get("/admin").text
+    handlers = page[page.index("function onText(") : page.index("function onBool(")]
+    harness = """
+const assert = require('node:assert/strict');
+let draft;
+function draftPut(path, value, unset) { draft = { value, unset }; }
+function markEdited() {}
+
+const path = ['team', '1', 'auto_stop_hours'];
+const field = { defaultValue: '24', dataset: {}, nextElementSibling: {} };
+function edit(value, valid = true, badInput = false, isFloat = false) {
+    Object.assign(field, {
+        value,
+        valueAsNumber: value === '' ? NaN : Number(value),
+        validity: { valid, badInput },
+        validationMessage: valid ? '' : 'Invalid input',
+    });
+    onNumber(field, path, isFloat);
+}
+
+edit('1e2');
+assert.deepEqual(draft, { value: 100, unset: false });
+const accepted = draft;
+for (const [value, valid, badInput] of [
+    ['0.5', false, false],
+    ['-1', false, false],
+    ['', false, true],
+    ['9007199254740992', true, false],
+    ['1.0000000000000001', true, false],
+]) {
+    field.nextElementSibling.textContent = '';
+    edit(value, valid, badInput);
+    assert.equal(draft, accepted);
+    assert.equal(field.value, '1e2');
+    assert.ok(field.nextElementSibling.textContent);
+}
+edit('0');
+assert.deepEqual(draft, { value: 0, unset: false });
+edit('');
+assert.deepEqual(draft, { value: null, unset: true });
+edit('', false, true);
+assert.deepEqual(draft, { value: null, unset: true });
+assert.equal(field.value, '');
+edit('2.75', true, false, true);
+assert.deepEqual(draft, { value: 2.75, unset: false });
+"""
+    result = subprocess.run(
+        ["node", "-"], input=handlers + harness, text=True, capture_output=True
+    )
+    assert result.returncode == 0, result.stderr
 
 
 class TestSave:

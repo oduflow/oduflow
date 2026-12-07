@@ -80,6 +80,66 @@ class TestSettings:
         assert s.auto_delete_hours == 0
         assert s.prod_purge_hours == 168
 
+    def _team_lifecycle(self, tmp_path, team_line: str) -> Settings:
+        toml = tmp_path / "oduflow.toml"
+        toml.write_text(
+            "[lifecycle]\nauto_stop_hours = 48\n"
+            '[team.avengers]\nhostname = "avengers.localhost"\n'
+            f"{team_line}\n"
+            '[team.other]\nhostname = "other.localhost"\n'
+            "port_range = [50100, 50200]\n"
+        )
+        return Settings.from_toml(str(toml))
+
+    def test_team_auto_stop_override(self, tmp_path):
+        s = self._team_lifecycle(tmp_path, "auto_stop_hours = 168")
+        s.validate()
+        assert s.teams["avengers"].auto_stop_hours == 168
+        assert s.auto_stop_hours_for(s.teams["avengers"]) == 168
+        # Teams without their own value keep the global threshold.
+        assert s.teams["other"].auto_stop_hours is None
+        assert s.auto_stop_hours_for(s.teams["other"]) == 48
+        assert s.auto_stop_enabled
+
+    def test_team_auto_stop_absent_inherits_global(self, tmp_path):
+        s = self._team_lifecycle(tmp_path, "")
+        assert s.teams["avengers"].auto_stop_hours is None
+        assert s.auto_stop_hours_for(s.teams["avengers"]) == 48
+
+    def test_team_auto_stop_zero_disables_only_that_team(self, tmp_path):
+        s = self._team_lifecycle(tmp_path, "auto_stop_hours = 0")
+        s.validate()
+        assert s.auto_stop_hours_for(s.teams["avengers"]) == 0
+        assert s.auto_stop_hours_for(s.teams["other"]) == 48
+        assert s.auto_stop_enabled
+
+    def test_auto_stop_disabled_when_every_team_resolves_to_zero(self):
+        s = Settings(
+            teams={"1": TeamSettings(team_id="1", auto_stop_hours=0)},
+            auto_stop_hours=48,
+        )
+        assert not s.auto_stop_enabled
+
+    def test_team_override_enables_auto_stop_with_global_off(self):
+        s = Settings(
+            teams={"1": TeamSettings(team_id="1", auto_stop_hours=24)},
+            auto_stop_hours=0,
+        )
+        assert s.auto_stop_enabled
+
+    @pytest.mark.parametrize(
+        "line",
+        ['auto_stop_hours = "168"', "auto_stop_hours = 1.5", "auto_stop_hours = true"],
+    )
+    def test_team_auto_stop_must_be_a_whole_number(self, tmp_path, line):
+        with pytest.raises(ValueError, match="avengers.*auto_stop_hours"):
+            self._team_lifecycle(tmp_path, line)
+
+    def test_team_auto_stop_negative_is_rejected(self, tmp_path):
+        s = self._team_lifecycle(tmp_path, "auto_stop_hours = -1")
+        with pytest.raises(ValueError, match="avengers.*auto_stop_hours must be >= 0"):
+            s.validate()
+
     def test_defaults(self):
         s = Settings()
         assert s.db_user == "odoo"

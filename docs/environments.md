@@ -497,7 +497,7 @@ Environments accumulate: agents create them faster than anyone cleans up. A
 background sweep inside the Oduflow server keeps the fleet tidy:
 
 - **Auto-stop** — a running environment with no *work* for `auto_stop_hours`
-  (default **48**) is stopped. Work means any env-scoped MCP tool call
+  (default **48**, overridable per team) is stopped. Work means any env-scoped MCP tool call
   (`pull_and_apply`, module installs, tests, logs, shell, queries, ...) or a
   lifecycle action in the Web Dashboard. Listing environments and dashboard
   polling do **not** count.
@@ -528,7 +528,8 @@ diagnosing why something died.
 The dashboard shows each environment's last activity (`Active: 2h ago`) and,
 for stopped ones, when and how it stopped (`Stopped: 1d ago (auto)`). Every
 auto-stop/auto-delete is logged by the server
-(`Auto-stopped environment 'x' (idle longer than 48h)`).
+(`Auto-stopped environment 'x' of team 1 (idle longer than 48h)` — the hours
+are the threshold actually applied to that team).
 
 Configure (or disable with `0`) in `oduflow.toml`:
 
@@ -538,6 +539,32 @@ auto_stop_hours = 48    # stop after N hours without work; 0 disables
 auto_delete_hours = 0   # delete N hours after stop; 0 disables (opt-in; DESTRUCTIVE)
 prod_purge_hours = 0    # purge leftovers of deleted productions after N hours; 0 disables
 ```
+
+**Per-team auto-stop.** A team whose environments must stay up longer (for
+example, a test environment a customer uses only now and then) can override
+the idle threshold in its own `[team.X]` section; teams without it use the
+global `[lifecycle]` value, and `0` disables auto-stop for that team only:
+
+```toml
+[team.avengers]
+auto_stop_hours = 168   # one week without work; 0 = never auto-stop this team
+```
+
+The same key is editable in the Server settings console (`/admin`, team
+section); leaving it empty falls back to the global value. Auto-delete and
+production purge stay global. Protecting an environment is still the way to
+exempt a single environment while the rest of the team keeps its threshold.
+
+After editing `oduflow.toml` by hand, refresh `/admin` and click **Apply now**
+when offered, or restart Oduflow. Saving through the console applies
+changes marked **Live** as part of the save when they are valid with the
+running configuration.
+
+The reaper uses applied thresholds on its next sweep. The thread starts
+when Oduflow starts with a positive effective auto-stop threshold for any
+team, a positive global `auto_delete_hours`, or a positive global
+`prod_purge_hours`. If all three policies were inactive at startup,
+restart Oduflow after enabling one.
 
 `prod_purge_hours` concerns [productions](production.md#deleting-a-production),
 not dev environments: it reclaims the database and files that
