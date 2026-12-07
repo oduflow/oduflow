@@ -1016,6 +1016,21 @@ def _normalize_extra_addons(raw_addons: object) -> dict[str, str]:
     return {}
 
 
+def _checked_extra_addons(raw: object) -> dict[str, str]:
+    """A ``{repo_name: branch}`` mapping, validated as it enters.
+
+    The request body and a template's metadata both supply the mapping
+    directly, skipping ``_parse_extra_addons``, so both need the same boundary
+    check: an entry naming a path instead of a repo would be checked out and
+    mounted from outside this team's repositories.
+    """
+    from oduflow.extra_addons import validate_extra_addons
+
+    return validate_extra_addons(
+        {str(k): str(v) for k, v in _normalize_extra_addons(raw).items()}
+    )
+
+
 def _normalize_domain_list(raw: object) -> list[str]:
     """Read an extra-domains field as a JSON list or a comma/whitespace
     separated string (the dashboard sends a plain text input)."""
@@ -2643,17 +2658,7 @@ def _build_routes(
             settings = get_settings()
             extra_dict = None
             if isinstance(extra_addons_raw, dict):
-                # A mapping skips _parse_extra_addons entirely, so it needs the
-                # same boundary check: an entry naming a path instead of a repo
-                # would be mounted from outside this team's repositories.
-                from oduflow.extra_addons import validate_extra_addons
-
-                extra_dict = (
-                    validate_extra_addons(
-                        {str(k): str(v) for k, v in extra_addons_raw.items()}
-                    )
-                    or None
-                )
+                extra_dict = _checked_extra_addons(extra_addons_raw) or None
             elif isinstance(extra_addons_raw, str) and extra_addons_raw.strip():
                 extra_dict = _parse_extra_addons(extra_addons_raw.strip()) or None
             template_env_vars: dict[str, str] = {}
@@ -2671,7 +2676,10 @@ def _build_routes(
                     if extra_dict is None:
                         raw = metadata.get("extra_addons")
                         if raw:
-                            extra_dict = _normalize_extra_addons(raw) or None
+                            # Validated like the request's own mapping: the MCP
+                            # create path checks the template's extras too (it
+                            # re-parses them), so this one must not be the gap.
+                            extra_dict = _checked_extra_addons(raw) or None
                     if not auto_install_raw:
                         auto_install_raw = metadata.get("auto_install_modules", "")
                     template_env_vars = system_ops._template_env_vars(
@@ -5263,6 +5271,11 @@ def _build_routes(
             return JSONResponse({"ok": True, "result": summary})
         except FlowError as e:
             return _error_response(e)
+        except ValueError as e:
+            # An unusable repo name (not a path component) is refused by
+            # extra_addons itself: deliberate input validation, so answer 400
+            # like the sibling repo routes instead of masking it as a 500.
+            return _error_text_response(e)
         except Exception:
             logger.exception("Unexpected error in api_extra_repo_pull")
             return JSONResponse(
@@ -5385,6 +5398,8 @@ def _build_routes(
             return JSONResponse({"ok": True, "result": result})
         except FlowError as e:
             return _error_response(e)
+        except ValueError as e:
+            return _error_text_response(e)
         except Exception:
             logger.exception("Unexpected error in api_extra_repo_protect")
             return JSONResponse(
@@ -5401,6 +5416,8 @@ def _build_routes(
             return JSONResponse({"ok": True, "result": result})
         except FlowError as e:
             return _error_response(e)
+        except ValueError as e:
+            return _error_text_response(e)
         except Exception:
             logger.exception("Unexpected error in api_extra_repo_unprotect")
             return JSONResponse(
@@ -5417,6 +5434,8 @@ def _build_routes(
             return JSONResponse({"ok": True, "result": {"deleted": name}})
         except FlowError as e:
             return _error_response(e)
+        except ValueError as e:
+            return _error_text_response(e)
         except Exception:
             logger.exception("Unexpected error in api_extra_repo_delete")
             return JSONResponse(

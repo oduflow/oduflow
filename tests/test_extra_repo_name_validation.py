@@ -17,6 +17,7 @@ that the directory a hostile name points at is still there afterwards.
 
 from __future__ import annotations
 
+import json
 import os
 from unittest.mock import patch
 
@@ -47,6 +48,30 @@ def _team(tmp_path, team_id="1") -> TeamSettings:
         port_range_start=50000,
         port_range_end=50100,
     )
+
+
+def _ui_team(tmp_path) -> TeamSettings:
+    return TeamSettings(team_id="1", hostname="example.com", data_dir=str(tmp_path))
+
+
+def _dashboard_client(tmp_path):
+    """The dashboard REST API, with no environment work actually reachable."""
+    from starlette.applications import Starlette
+    from starlette.testclient import TestClient
+
+    from oduflow.locking import LockManager
+    from oduflow.web_ui import mount_web_ui
+
+    team = _ui_team(tmp_path)
+    settings = Settings(
+        routing_mode="traefik",
+        routing_tls=False,
+        base_data_dir=str(tmp_path),
+        teams={"1": team},
+    )
+    app = Starlette()
+    mount_web_ui(app, lambda: settings, LockManager())
+    return TestClient(app)
 
 
 def _settings(team: TeamSettings) -> Settings:
@@ -222,24 +247,7 @@ class TestInputBoundaries:
     def test_the_dashboard_mapping_form_is_validated(self, tmp_path):
         """api_create takes extra_addons as a mapping too, which skips
         _parse_extra_addons entirely."""
-        from starlette.applications import Starlette
-        from starlette.testclient import TestClient
-
-        from oduflow.locking import LockManager
-        from oduflow.web_ui import mount_web_ui
-
-        team = TeamSettings(
-            team_id="1", hostname="example.com", data_dir=str(tmp_path)
-        )
-        settings = Settings(
-            routing_mode="traefik",
-            routing_tls=False,
-            base_data_dir=str(tmp_path),
-            teams={"1": team},
-        )
-        app = Starlette()
-        mount_web_ui(app, lambda: settings, LockManager())
-        client = TestClient(app)
+        client = _dashboard_client(tmp_path)
 
         with patch("oduflow.web_ui.env_ops.create_environment") as create:
             response = client.post(
@@ -255,6 +263,45 @@ class TestInputBoundaries:
         assert response.status_code == 400
         assert "Invalid repo name" in response.json()["error"]
         create.assert_not_called()
+
+    def test_a_templates_metadata_mapping_is_validated(self, tmp_path):
+        """The template's own extras are used when the request names none, so
+        that mapping reaches the same mounts and needs the same check."""
+        client = _dashboard_client(tmp_path)
+        team = _ui_team(tmp_path)
+        metadata_path = team.get_template_metadata_path("base")
+        os.makedirs(os.path.dirname(metadata_path), exist_ok=True)
+        with open(metadata_path, "w") as f:
+            json.dump(
+                {
+                    "repo_url": "https://example.com/x.git",
+                    "odoo_image": "odoo:19.0",
+                    "extra_addons": {"../../team_2": "19.0"},
+                },
+                f,
+            )
+
+        with patch("oduflow.web_ui.env_ops.create_environment") as create:
+            response = client.post(
+                "/api/environments/create",
+                json={"branch": "feature-x", "template_name": "base"},
+            )
+
+        assert response.status_code == 400
+        assert "Invalid repo name" in response.json()["error"]
+        create.assert_not_called()
+
+    @pytest.mark.parametrize("action", ["pull", "protect", "unprotect", "delete"])
+    def test_a_rejected_name_is_a_bad_request_not_a_server_error(
+        self, tmp_path, action
+    ):
+        """The refusal is deliberate input validation, so the repo routes must
+        surface it as 400 instead of masking it behind "Internal server
+        error." (which is what an unhandled ValueError would produce)."""
+        client = _dashboard_client(tmp_path)
+        response = client.post(f"/api/extra-repos/x.y/{action}")
+        assert response.status_code == 400
+        assert "Invalid repo name" in response.json()["error"]
 
 
 class TestTheMountChokepoint:
