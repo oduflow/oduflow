@@ -389,9 +389,12 @@ def test_finalize_requires_manifest_and_dump(tmp_path):
     client, _s, _t = _client(tmp_path)
     token, _ = _mint(client)
     hdr = {"Authorization": f"Bearer {token}"}
-    r = client.post("/api/templates/import/finalize", headers=hdr)
+    with patch.object(system_ops, "get_client") as docker_client:
+        r = client.post("/api/templates/import/finalize", headers=hdr)
+    docker_client.assert_not_called()
     assert r.status_code == 400
     assert r.json()["ok"] is False
+    assert "Manifest and SQL dump" in r.json()["error"]
 
 
 def test_invalid_chunk_rejected(tmp_path):
