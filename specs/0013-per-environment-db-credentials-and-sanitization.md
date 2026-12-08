@@ -730,6 +730,64 @@ it, and that turned out to be the weaker half of the boundary:
   manifest named in the previous entry; and nothing hands a superuser-owned
   function or view in an *existing* environment to its role short of
   recreating the environment — the start names them, the operator decides.
+- (2026-12-07) — **the host neither follows a tenant's files out of its
+  checkout nor trusts the git metadata inside it.** The same question as the
+  filestore entry above, asked of the other tenant-writable tree: the
+  repository checkout, which is mounted read-write so the code in it can be
+  edited from inside the container.
+  *Reads.* Oduflow reads a few files out of that checkout and hands what it
+  read back to the tenant — `.oduflow/apt_packages.txt`, whose every token
+  becomes an `apt-get` argument and whose outcome is returned;
+  `.oduflow/odoo.conf`, merged on the host and copied into the container; and
+  a sanitize script, whose whole text becomes the argument of `python3 -c`
+  inside the tenant's own container, where an ordinary earlier script of the
+  same repository reads it off the process arguments. A link out of the
+  checkout therefore delivered any file the host account — root by default —
+  can read: another team's `env_credentials.json`, `oduflow.toml` with every
+  team's tokens and the S3 keys. One reader now serves all three
+  (`fsutil.read_tenant_file`): a regular file whose open descriptor still
+  resolves inside the checkout, verified *after* the open so swapping the
+  path cannot win the race, `O_NONBLOCK` so a named pipe refuses instead of
+  hanging the create, and a few-megabyte cap because a sparse regular file
+  (`truncate -s 100G .oduflow/apt_packages.txt`) costs the tenant neither
+  disk nor quota and would otherwise be read into the host process whole. Links *within* the tree stay legal, because they are
+  used — a sanitize folder points at shared steps with
+  `10_step.sql -> ../_steps/wipe.sql`; only leaving the tree is refused, with
+  a message that names the path asked for — relative to the checkout, so the
+  refusal says nothing about where that checkout lives on the host — and
+  never the target. Package
+  names are additionally held to a pattern, so a line can no longer be an
+  `apt-get` option.
+  *Git metadata.* The checkout's `.git` rode along in the read-write mount,
+  and Oduflow runs git **in that directory on the host**: pull, fetch,
+  `reset --hard`, `checkout` (which runs the repository's hooks), and
+  `rev-parse` / `archive` for an image build. Git honours the repository's
+  own `config` and `hooks/`, and both name programs to execute —
+  `core.fsmonitor`, `credential.helper = !cmd`, an `ext::` remote, a `filter`
+  smudge command, any file under `hooks/`. So a tenant that is root in its
+  own container wrote one of those and the next pull ran it on the host as
+  Oduflow, with every team's data, the Docker socket and `oduflow.toml` in
+  reach; a share-link holder got there too, through the scoped endpoint and
+  the dashboard's sync. `.git` is now shadowed by a read-only bind mount of
+  itself (`env_ops.add_repo_git_mount`, in the dev environment and in a
+  production, which mounts its repository read-write as well): the working
+  tree stays writable, only the metadata is frozen, a mount point cannot be
+  unlinked from inside, and the host's own git is unaffected because it
+  writes the real directory. Nothing legitimate loses it — Oduflow never runs
+  git inside that container, the coding agent works in its own clone under
+  `/workspace`, and the checkout carries no git credentials, so only purely
+  local commands could ever have worked there, in a tree the next pull resets
+  anyway. Underneath it, every host git call now carries
+  `core.hooksPath=/dev/null`, `core.fsmonitor=false` and
+  `protocol.ext.allow=never` as `GIT_CONFIG_*` entries, which git applies as
+  if given with `-c` and therefore outrank any configuration file
+  (`git_ops.git_config_env`). Two layers on purpose: a deny-list over local
+  config is not a closed set, and the mount is what actually closes it.
+  Accepted costs: `git commit` / `stash` / `checkout` from inside an
+  environment's container stop working, and an environment that already
+  exists gets the mount at its next recreate or update, not before.
+  Still open, same family: the local path or rsync source and the chunkstore
+  manifest named in the entries above.
 
 A later layer was added **beneath** the two custom-script tiers — Odoo's own
 native neutralization, rather than re-implementing what Odoo already ships:
@@ -840,3 +898,10 @@ native neutralization, rather than re-implementing what Odoo already ships:
   of what else only a superuser could have left in managed databases, and a
   PostgreSQL upgrade that refuses a database with an event trigger up front
   (see Evolution).
+- (2026-12-07) — **a tenant's checkout is read without leaving it, and its
+  git metadata is not the host's to trust** (`fsutil.read_tenant_file`,
+  `env_ops.add_repo_git_mount`, `git_ops.git_config_env`): the apt list, the
+  repo `odoo.conf` and the sanitize scripts are read through one guarded
+  reader, `.git` is shadowed read-only over the read-write checkout mount in
+  both the dev and the production container, and every host git call refuses
+  the repository's hooks, fsmonitor and `ext::` transport (see Evolution).

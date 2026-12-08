@@ -258,6 +258,9 @@ Open **More → Share UI** on an environment card and Oduflow mints
 https://your-server.com/env/<env>?key=<share-secret>
 ```
 
+On the full team `/mcp` endpoint,
+[`share_environment`](mcp-tools.md#share_environment) returns the same link.
+
 Opening it trades the key for a signed, HTTP-only, SameSite=Strict cookie and
 moves on to the clean `/env/<env>`, so the key does not linger in the address
 bar or browser history. The move is a navigation started by a small landing

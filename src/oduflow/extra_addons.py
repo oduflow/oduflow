@@ -22,14 +22,23 @@ from oduflow.errors import (
     PrerequisiteNotMetError,
     ProtectedError,
 )
+from oduflow.fsutil import read_tenant_file
 from oduflow.git_ops import RepoAuthError, git_env_for_team
+from oduflow.git_ops import git_config_env as _git_config_env
 from oduflow.naming import sanitize_repo_url
 from oduflow.odoo_version import major_from_image_reference
 from oduflow.settings import Settings, TeamSettings
 
 logger = logging.getLogger("oduflow")
 
-GIT_ENV = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+# Hardened like every other host-side git call: an extra repo's bare clone is
+# Oduflow's, but the worktrees it feeds sit next to tenant-writable trees and
+# the same gadgets would apply. See git_ops.git_config_env.
+GIT_ENV = {
+    **os.environ,
+    "GIT_TERMINAL_PROMPT": "0",
+    **_git_config_env(),
+}
 
 _NAME_RE = re.compile(r"^[a-zA-Z0-9_-]{1,63}$")
 _REVISION_RE = re.compile(r"^[0-9a-f]{40,64}$")
@@ -158,6 +167,22 @@ def validate_branch_name(branch: str) -> None:
         )
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
         raise ValueError(f"Invalid branch name {branch!r}.")
+
+
+def validate_extra_addons(mapping: dict[str, str]) -> dict[str, str]:
+    """Validate an ``{repo_name: branch}`` mapping as it enters from a caller.
+
+    The guards inside this module refuse an unusable name wherever it would
+    reach a path, which is what keeps the host safe. This is the boundary
+    check on top of them: it turns a hostile or mistyped entry into one clear
+    error at the entry point, instead of a "not found" (or a masked internal
+    error) from several frames down, after other entries have already been
+    materialised. Returns the mapping unchanged so callers can wrap in place.
+    """
+    for name, branch in mapping.items():
+        validate_extra_repo_name(name)
+        validate_branch_name(branch)
+    return mapping
 
 
 def list_remote_branches(
@@ -334,6 +359,11 @@ def _repo_operation_lock(
     With *timeout* the wait is bounded and ends in :class:`BusyError`, for
     callers that would rather skip a busy repo than queue behind a long fetch.
     """
+    # Every mutator of an extra repo enters here before it touches a path, so
+    # this is where an unusable name is cheapest to refuse. It also keeps the
+    # lock honest: the key is a resolved path, so "../other-team" used to key
+    # a lock outside this team's directory and serialised nothing.
+    validate_extra_repo_name(repo_name)
     key = os.path.realpath(os.path.join(team.shared_repos_dir, repo_name))
     with _REPO_LOCKS_GUARD:
         lock = _REPO_LOCKS.setdefault(key, threading.RLock())
@@ -524,6 +554,7 @@ def create_local_repo(
 
 def is_local_repo(team: TeamSettings, name: str) -> bool:
     """True if the extra repo is a remote-less local repo (Odoo.sh import)."""
+    validate_extra_repo_name(name)
     return os.path.exists(os.path.join(team.shared_repos_dir, name, ".local"))
 
 
@@ -596,11 +627,13 @@ def _repo_info(path: str, entry: str) -> dict[str, Any]:
 
 
 def is_extra_repo_protected(team: TeamSettings, name: str) -> bool:
+    validate_extra_repo_name(name)
     path = os.path.join(team.shared_repos_dir, name)
     return os.path.exists(os.path.join(path, ".protected"))
 
 
 def protect_extra_repo(team: TeamSettings, name: str) -> dict[str, Any]:
+    validate_extra_repo_name(name)
     path = os.path.join(team.shared_repos_dir, name)
     if not os.path.isdir(path):
         raise NotFoundError(f"Extra repo '{name}' not found.")
@@ -611,6 +644,7 @@ def protect_extra_repo(team: TeamSettings, name: str) -> dict[str, Any]:
 
 
 def unprotect_extra_repo(team: TeamSettings, name: str) -> dict[str, Any]:
+    validate_extra_repo_name(name)
     path = os.path.join(team.shared_repos_dir, name)
     if not os.path.isdir(path):
         raise NotFoundError(f"Extra repo '{name}' not found.")
@@ -675,6 +709,9 @@ def _extra_repo_consumers(
 def _delete_extra_repo_unlocked(
     settings: Settings, team: TeamSettings, name: str
 ) -> dict[str, Any]:
+    # Both joins below are rmtree targets, and an absolute name would replace
+    # the base directory outright. Guarded here too, not only via the lock.
+    validate_extra_repo_name(name)
     path = os.path.join(team.shared_repos_dir, name)
     if not os.path.exists(path):
         raise NotFoundError(f"Extra repo '{name}' not found.")
@@ -1037,6 +1074,7 @@ def branch_usage(
     (running or stopped) plus the production registry, so a production whose
     container is gone mid-deploy still counts.
     """
+    validate_extra_repo_name(name)
     return _branch_usage(team, name, _extra_repo_consumers(settings, team, name))
 
 
@@ -1544,6 +1582,7 @@ def ensure_branch_revision(team: TeamSettings, repo_name: str, branch: str) -> s
     is missing on the remote. Local (remote-less) repos cannot fetch, so for
     them a missing branch is final.
     """
+    validate_extra_repo_name(repo_name)
     bare_path = os.path.join(team.shared_repos_dir, repo_name)
     with _repo_operation_lock(team, repo_name):
         try:
@@ -1760,6 +1799,10 @@ def ensure_shared_checkout(
     never reset in place. Moving a branch creates (or reuses) another SHA-keyed
     checkout, so environments pinned to the old revision remain isolated.
     """
+    # The chokepoint for every dev mount: an unvalidated name here would run
+    # "git worktree add" inside another team's repository and bind-mount the
+    # result into this team's container.
+    validate_extra_repo_name(repo_name)
     if not branch or not branch.strip():
         raise PrerequisiteNotMetError(
             f"Extra addon repo '{repo_name}' requires a branch (e.g. '18.0'); "
@@ -1982,6 +2025,7 @@ def generate_odoo_conf(
     remove_keys: tuple[str, ...] = (),
     odoo_image: str = "",
     mode: int | None = None,
+    base_conf_root: str = "",
 ) -> str:
     """Merge *base_conf_path* into *output_path*.
 
@@ -1993,13 +2037,24 @@ def generate_odoo_conf(
     is known to be Odoo 19+, ``without_demo`` is rewritten as ``with_demo``.
     ``mode`` sets the written file's permissions, for a conf whose contents
     are sensitive.
+
+    ``base_conf_root`` says that *base_conf_path* came out of a tree its
+    tenant can write — a repository's ``.oduflow/odoo.conf`` — and names the
+    tree it has to stay inside. The merged result is copied into the tenant's
+    container, so following a link out of the checkout would deliver any INI
+    file with an ``[options]`` section that the host account can read, a
+    production's ``odoo.conf`` with its ``admin_passwd`` among them. Empty for
+    the team and bundled confs, which the operator owns.
     """
     parser = configparser.RawConfigParser()
     # Preserve option case (Odoo config keys are case-sensitive); the default
     # optionxform lowercases them. Assigning to this method is the documented
     # configparser idiom but trips mypy's method-assignment check.
     parser.optionxform = str  # type: ignore[method-assign,assignment]
-    parser.read(base_conf_path)
+    if base_conf_root:
+        parser.read_string(read_tenant_file(base_conf_path, base_conf_root))
+    else:
+        parser.read(base_conf_path)
 
     existing = parser.get("options", "addons_path", fallback="/mnt/extra-addons")
     parts = [p.strip() for p in existing.split(",") if p.strip()]

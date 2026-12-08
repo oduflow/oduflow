@@ -52,6 +52,7 @@ from oduflow.errors import (
     NotFoundError,
     PrerequisiteNotMetError,
 )
+from oduflow.git_ops import base_git_env
 from oduflow.image_builds import BuildJob, store
 from oduflow.locking import image_build_lock_key, keyed_mutex, service_registry_key
 from oduflow.naming import (
@@ -183,6 +184,7 @@ def snapshot_context(
             capture_output=True,
             text=True,
             timeout=30,
+            env=base_git_env(),
         ).stdout.strip()
     except subprocess.CalledProcessError as e:
         raise ExternalCommandError(
@@ -206,9 +208,15 @@ def _export_commit(
     os.makedirs(ctx_dir, exist_ok=True)
     max_bytes = registry_cfg.max_context_mb * 1024 * 1024
     proc = subprocess.Popen(
+        # git archive applies the repository's filter drivers, so a planted
+        # "[filter] smudge = <cmd>" would run here. The hardened env is the
+        # deny-list layer and does not cover filter.*; what closes this is the
+        # read-only .git mount (env_ops.add_repo_git_mount), which is why the
+        # mount — not the env — is the load-bearing half of the boundary.
         ["git", "-C", repo_path, "archive", "--format=tar", sha],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
+        env=base_git_env(),
     )
     assert proc.stdout is not None
     total = 0

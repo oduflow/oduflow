@@ -36,7 +36,7 @@ mode = "port"                   # "port" | "traefik"
 #                                  # Deploy-time choice: flipping it on a live server
 #                                  # requires recreating existing environments/services
 #                                  # (their routing labels are fixed at creation).
-# public_scheme = "https"          # scheme of every URL Oduflow hands out (dashboard
+# public_scheme = "https"          # scheme of public URLs Oduflow hands out (dashboard
 #                                  # links, MCP endpoints, share links). Default:
 #                                  # https in traefik mode, http in port mode. Set
 #                                  # "http" with tls = false when NOTHING terminates
@@ -63,7 +63,9 @@ user = "odoo"
 # password auto-generated on first launch. Set explicitly to override.
 # PostgreSQL 15-17. A newer major upgrades existing clusters on the next start:
 # https://docs.oduflow.dev/installation/#upgrading-postgresql
-image = "postgres:16"
+image = "pgvector/pgvector:0.8.7-pg16-trixie"
+# For PostgreSQL 17, comment out the line above and uncomment the next line.
+# image = "pgvector/pgvector:0.8.7-pg17-bookworm"
 
 # ── Storage ───────────────────────────────────────────
 [storage]
@@ -165,6 +167,7 @@ ui_password = ""                  # Web UI password (auto-generated on first run
 port_range = [50000, 50100]       # port range for Odoo containers
 # db_quota_gb = 50                # combined size cap for the team's PostgreSQL DBs (environments + templates); 0 = off
 # disk_quota_gb = 0               # cap on team files + databases via XFS project quotas (needs data dir on XFS with prjquota)
+# auto_stop_hours = 168           # per-team override of [lifecycle] auto_stop_hours; unset = global, 0 = never auto-stop
 # public_scheme = ""              # per-team override of [routing] public_scheme ("http" | "https");
 #                                  # empty = the global value. Lets one deployment serve a LAN team
 #                                  # over http and a Cloudflare-tunnel team over https at once.

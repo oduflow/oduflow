@@ -85,6 +85,8 @@ def _patch_s3_import(monkeypatch, objects, *, db_exists=False):
     monkeypatch.setattr("oduflow.docker_ops.client.get_client", lambda: MagicMock())
     monkeypatch.setattr(system_ops, "_db_exists", lambda *a, **k: db_exists)
     monkeypatch.setattr(system_ops, "check_db_quota", lambda *a, **k: None)
+    monkeypatch.setattr(system_ops, "_discard_import_database", lambda *a, **k: None)
+    monkeypatch.setattr(system_ops, "_exec_sql", lambda *a, **k: "")
     monkeypatch.setattr(
         "oduflow.docker_ops.env_ops.remount_template_overlays",
         lambda *a, **k: _remount(),
@@ -99,19 +101,16 @@ def _patch_s3_import(monkeypatch, objects, *, db_exists=False):
         return_value={
             "template_db": "oduflow_template_1_s3",
             "restore_seconds": 0.2,
+            "manifest": {
+                "version": "18.0.1.0",
+                "major_version": "18.0",
+                "pg_version": "16",
+                "modules": {"base": "18.0.1.0"},
+            },
         }
     )
+    monkeypatch.setattr(system_ops, "restore_import_database", reload_mock)
     monkeypatch.setattr(system_ops, "reload_template", reload_mock)
-    monkeypatch.setattr(
-        system_ops,
-        "_read_template_manifest_from_db",
-        lambda *a, **k: {
-            "version": "18.0.1.0",
-            "major_version": "18.0",
-            "pg_version": "16",
-            "modules": {"base": "18.0.1.0"},
-        },
-    )
     return fake, reload_mock
 
 
@@ -291,7 +290,7 @@ def test_unsafe_filestore_keys_are_skipped(monkeypatch, tmp_path):
 def test_fresh_import_conflicts_with_existing_template(monkeypatch, tmp_path):
     team, settings = _team_and_settings(tmp_path)
     os.makedirs(team.get_template_dir("acme"))
-    monkeypatch.setattr("oduflow.docker_ops.client.get_client", lambda: MagicMock())
+    _patch_s3_import(monkeypatch, _source_objects())
 
     with pytest.raises(ConflictError, match="overwrite=true"):
         template_import.import_from_s3_prefix(
@@ -607,6 +606,12 @@ def test_refresh_from_own_files(monkeypatch, tmp_path):
     team, settings = _team_and_settings(tmp_path)
     _fake, reload_mock = _patch_s3_import(monkeypatch, {})
 
+    monkeypatch.setattr(
+        system_ops,
+        "_read_template_manifest_from_db",
+        lambda *args: reload_mock.return_value["manifest"],
+    )
+
     # An external process dropped new files straight into the template dir.
     fs = team.get_template_filestore_path("acme")
     os.makedirs(os.path.join(fs, "ab"))
@@ -718,9 +723,7 @@ def test_different_local_source_with_same_stat_reloads(monkeypatch, tmp_path):
     assert Path(team.get_template_sql_path("acme")).read_bytes() == b"PGDMP new"
 
 
-def test_failed_restore_keeps_live_files_and_invalidates_fingerprint(
-    monkeypatch, tmp_path
-):
+def test_failed_restore_keeps_live_files_and_fingerprint(monkeypatch, tmp_path):
     team, settings = _team_and_settings(tmp_path)
     fake, reload_mock = _patch_s3_import(monkeypatch, _source_objects())
     template_import.import_from_s3_prefix(
@@ -743,7 +746,7 @@ def test_failed_restore_keeps_live_files_and_invalidates_fingerprint(
     assert dump.read_bytes() == old_dump
     assert attachment.read_bytes() == b"file-one"
     metadata = json.loads(Path(team.get_template_metadata_path("acme")).read_text())
-    assert "source_dump_etag" not in metadata
+    assert metadata["source_dump_etag"] == _etag(old_dump)
 
 
 def test_failed_filestore_promotion_restores_old_lower_layer(monkeypatch, tmp_path):
@@ -816,3 +819,31 @@ def test_overwrite_cannot_bypass_quota_for_a_new_database(monkeypatch, tmp_path,
                 settings, team, path=str(source), template_name="acme", overwrite=True
             )
     assert not os.path.exists(team.get_template_dir("acme"))
+
+
+@pytest.mark.parametrize("overwrite", [False, True])
+def test_retry_reclaims_its_database_before_checking_a_new_templates_quota(
+    monkeypatch, tmp_path, overwrite
+):
+    team, settings = _team_and_settings(tmp_path)
+    stale = system_ops.get_template_scratch_db_name("acme", team.team_id, "import")
+    other = system_ops.get_template_scratch_db_name("other", team.team_id, "import")
+    active = {stale, other}
+
+    def discard(_client, _settings, _team, name):
+        active.discard(name)
+
+    def quota(_client, _settings, _team):
+        assert active == {other}
+        raise RuntimeError("another import uses the remaining quota")
+
+    monkeypatch.setattr(system_ops, "_discard_import_database", discard)
+    monkeypatch.setattr(system_ops, "_db_exists", lambda *args: False)
+    monkeypatch.setattr(system_ops, "check_db_quota", quota)
+    check = (
+        template_import._check_overwrite_quota
+        if overwrite
+        else template_import._check_fresh_conflicts
+    )
+    with pytest.raises(RuntimeError, match="remaining quota"):
+        check(settings, team, "acme", MagicMock())

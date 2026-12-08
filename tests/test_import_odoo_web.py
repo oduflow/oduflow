@@ -1,19 +1,32 @@
 """End-to-end tests for the push-based Odoo.sh template import endpoints."""
 
+import hashlib
 import io
 import json
 import os
 import tarfile
 import time
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from threading import Event, Lock
 from unittest.mock import patch
+from urllib.parse import urlsplit
 
 import pytest
 from starlette.applications import Starlette
 from starlette.testclient import TestClient
+from test_import_odoo_script import (
+    _addons_path,
+    _calls,
+    _git,
+    _home,
+    _pinned_https_submodule,
+    _run,
+    _uploaded,
+)
 
 from oduflow.docker_ops import system_ops
+from oduflow.extra_addons import resolve_extra_addons_path
 from oduflow.locking import LockManager
 from oduflow.settings import Settings, TeamSettings
 from oduflow.web_ui import mount_web_ui
@@ -51,6 +64,191 @@ def _tar_bytes(members):
             info.size = len(content)
             tf.addfile(info, io.BytesIO(content))
     return buf.getvalue()
+
+
+def _stage_shell_uploads(client, hdr, run_dir):
+    for url, _, body in _calls(run_dir):
+        if "/addon?" in url:
+            target = urlsplit(url)
+            response = client.post(
+                f"{target.path}?{target.query}",
+                headers=hdr,
+                content=body,
+            )
+            assert response.status_code == 200 and response.json()["complete"], (
+                response.text
+            )
+
+
+def _addon_progress(client, hdr):
+    return client.get("/api/templates/import/status", headers=hdr).json()["progress"]
+
+
+@pytest.mark.parametrize("old_remote", [False, True])
+def test_detached_https_submodule_finalizes_strictly_and_resumes(tmp_path, old_remote):
+    client, settings, team = _client(tmp_path)
+    token, _ = _mint(client)
+    hdr = {"Authorization": f"Bearer {token}"}
+    staging = Path(_stage_database(team))
+    home = _home(tmp_path, with_filestore=False)
+    checkout = _pinned_https_submodule(tmp_path, home)
+    _addons_path(home, [checkout / "addons"])
+    if old_remote:
+        # A previous client announced the pinned checkout as a floating remote.
+        response = client.post(
+            "/api/templates/import/addon-remote",
+            headers=hdr,
+            json={
+                "name": "vendor-pinned",
+                "origin_url": "https://github.com/OCA/pinned.git",
+                "branch": "HEAD",
+            },
+        )
+        assert response.status_code == 200, response.text
+
+    flags = ("--without-filestore", "--with-extra-addons")
+    proc, urls = _run(
+        tmp_path / "first", home, *flags, progress=_addon_progress(client, hdr)
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert len(_uploaded(urls)) == 1
+    assert not any("/addon-remote" in url for url in urls)
+    _stage_shell_uploads(client, hdr, tmp_path / "first")
+    assert (
+        staging / "addons/vendor-pinned/README.txt"
+    ).read_bytes() == b"pinned checkout"
+    assert (
+        resolve_extra_addons_path(
+            str(staging / "addons/vendor-pinned"), "vendor-pinned"
+        )
+        == "/mnt/extra-addons-vendor-pinned/addons"
+    )
+    assert _addon_progress(client, hdr)["remote_addons"] == []
+
+    # Retry with fallback discovery and actual server progress after the upload.
+    (home / ".config/odoo/odoo.conf").unlink()
+    proc, urls = _run(
+        tmp_path / "retry", home, *flags, progress=_addon_progress(client, hdr)
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "vendor-pinned': already uploaded" in proc.stdout
+    assert not any("/addon?" in url or "/addon-remote" in url for url in urls)
+
+    result, _, _ = _finalize_with_mocks(
+        settings,
+        team,
+        str(staging),
+        addon_error_policy="strict",
+        without_filestore=True,
+    )
+    assert result["template_db"] == "tdb"
+    assert result["extra_addons"] == {"vendor-pinned": "18.0"}
+    repo = Path(team.shared_repos_dir) / "vendor-pinned"
+    assert _git(repo, "show", "18.0:README.txt") == "pinned checkout"
+    assert _git(repo, "show", "18.0:addons/app_x/__manifest__.py") == "{}"
+
+
+@pytest.mark.parametrize("configured", [False, True])
+def test_addon_name_collisions_preserve_both_staged_descriptors_and_files(
+    tmp_path, configured
+):
+    client, _, team = _client(tmp_path)
+    token, _ = _mint(client)
+    hdr = {"Authorization": f"Bearer {token}"}
+    home = _home(tmp_path, with_filestore=False)
+    src = home / "src"
+    alias = "enterprise-" + hashlib.sha256(b"user/enterprise").hexdigest()[:12]
+    checkout_paths = [
+        "enterprise",
+        "themes",
+        "user/enterprise",
+        "user/themes",
+        f"user/{alias}",
+        "user/vendor/tools",
+        "user/vendor-tools",
+    ]
+    for path in checkout_paths:
+        checkout = src / path
+        (checkout / "odoo_module").mkdir(parents=True)
+        (checkout / "odoo_module/__manifest__.py").write_text("{}")
+        (checkout / "marker.txt").write_text(path)
+        (checkout / ".git").mkdir()
+    if configured:
+        _addons_path(home, [src / path for path in reversed(checkout_paths)])
+    flags = (
+        "--without-filestore",
+        "--with-extra-addons",
+        "--with-enterprise",
+        "--with-themes",
+    )
+    progress = {"manifest": True, "dump": True}
+
+    proc, urls = _run(tmp_path / "first", home, *flags, progress=progress)
+    assert proc.returncode == 0, proc.stderr
+    assert len(_uploaded(urls)) == len(checkout_paths)
+    _stage_shell_uploads(client, hdr, tmp_path / "first")
+
+    staging = Path(team.get_import_staging_dir("zipfit"))
+    entries = json.loads((staging / "addons.json").read_text())
+    assert len(entries) == len(checkout_paths)
+    by_path = {
+        (staging / "addons" / entry["name"] / "marker.txt").read_text(): entry
+        for entry in entries
+    }
+    assert set(by_path) == set(checkout_paths)
+    for path, entry in by_path.items():
+        assert entry["kind"] == "local"
+        assert entry["category"] == ("extra" if path.startswith("user/") else path)
+        if path in ("enterprise", "themes"):
+            assert entry["name"] == path
+    assert by_path[f"user/{alias}"]["name"] == alias
+    for path in (
+        "user/enterprise",
+        "user/themes",
+        "user/vendor/tools",
+        "user/vendor-tools",
+    ):
+        assert by_path[path]["name"] not in {
+            "enterprise",
+            "themes",
+            alias,
+            "vendor-tools",
+        }
+
+    # Change discovery modes on retry to verify the same repository names are used.
+    conf = _addons_path(home, [src / path for path in checkout_paths])
+    if configured:
+        conf.unlink()
+    progress = {**_addon_progress(client, hdr), **progress}
+    proc, urls = _run(tmp_path / "retry", home, *flags, progress=progress)
+    assert proc.returncode == 0, proc.stderr
+    assert _uploaded(urls) == []
+    assert proc.stdout.count("already uploaded, skipping") == len(entries) + 2
+    assert json.loads((staging / "addons.json").read_text()) == entries
+
+
+@pytest.mark.parametrize("category", ["extra", ""])
+def test_legacy_reserved_addon_upload_requires_new_import(tmp_path, category):
+    client, _, _ = _client(tmp_path)
+    token, _ = _mint(client)
+    hdr = {"Authorization": f"Bearer {token}"}
+    response = client.post(
+        f"/api/templates/import/addon?name=enterprise&category={category}",
+        headers=hdr,
+        content=_tar_bytes({"enterprise/content": b"ambiguous"}),
+    )
+    assert response.status_code == 200, response.text
+    home = _home(tmp_path, with_filestore=False)
+    progress = {**_addon_progress(client, hdr), "manifest": True, "dump": True}
+
+    proc, urls = _run(
+        tmp_path, home, "--without-filestore", "--with-enterprise", progress=progress
+    )
+
+    assert proc.returncode == 5
+    assert "cannot identify the staged addon 'enterprise'" in proc.stderr
+    assert "different template name" in proc.stderr
+    assert not any("/finalize" in url for url in urls)
 
 
 def test_import_script_served(tmp_path):
@@ -191,9 +389,12 @@ def test_finalize_requires_manifest_and_dump(tmp_path):
     client, _s, _t = _client(tmp_path)
     token, _ = _mint(client)
     hdr = {"Authorization": f"Bearer {token}"}
-    r = client.post("/api/templates/import/finalize", headers=hdr)
+    with patch.object(system_ops, "get_client") as docker_client:
+        r = client.post("/api/templates/import/finalize", headers=hdr)
+    docker_client.assert_not_called()
     assert r.status_code == 400
     assert r.json()["ok"] is False
+    assert "Manifest and SQL dump" in r.json()["error"]
 
 
 def test_invalid_chunk_rejected(tmp_path):
@@ -892,7 +1093,7 @@ def test_finalize_swaps_staging_into_template(tmp_path):
     with open(os.path.join(tpl_dir, "dump.pgdump"), "wb") as f:
         f.write(b"old")
 
-    remount = MagicMock(affected=[], failures=[])
+    remount = MagicMock(affected=[], failures=[], pinned=[])
 
     @contextmanager
     def fake_remount(*a, **kw):
@@ -902,13 +1103,13 @@ def test_finalize_swaps_staging_into_template(tmp_path):
 
     with (
         patch.object(system_ops, "get_client"),
+        patch.object(system_ops, "_exec_sql", return_value=""),
         patch.object(env_ops, "remount_template_overlays", fake_remount),
         patch.object(system_ops, "get_odoo_uid_gid", return_value="101:101"),
         patch.object(system_ops, "chown_recursive"),
-        patch.object(system_ops, "_update_template_sizes"),
         patch.object(
             system_ops,
-            "reload_template",
+            "restore_import_database",
             return_value={"template_db": "tdb", "restore_seconds": 1.0},
         ),
     ):
@@ -942,17 +1143,18 @@ def _finalize_with_mocks(settings, team, staging, *, reload_error=None, **kwargs
 
     @contextmanager
     def fake_remount(*a, **kw):
-        yield MagicMock(affected=[], failures=[])
+        yield MagicMock(affected=[], failures=[], pinned=[])
 
     with (
         patch.object(system_ops, "get_client"),
+        patch.object(system_ops, "_exec_sql", return_value=""),
         patch.object(env_ops, "remount_template_overlays", fake_remount),
         patch.object(system_ops, "get_odoo_uid_gid", return_value="101:101"),
         patch.object(system_ops, "chown_recursive") as chown,
         patch.object(system_ops, "_update_template_sizes") as sizes,
         patch.object(
             system_ops,
-            "reload_template",
+            "restore_import_database",
             return_value={"template_db": "tdb", "restore_seconds": 1.0},
             side_effect=reload_error,
         ),
@@ -1069,7 +1271,7 @@ def test_full_retry_after_database_only_promotion_reuploads_filestore(tmp_path):
 
 
 def test_finalize_can_retry_after_reload_failure_without_reupload(tmp_path):
-    """Promotion leaves a marker and live artifacts when DB reload fails."""
+    """A failed restore keeps the complete upload outside the live templates."""
     from contextlib import contextmanager
     from unittest.mock import MagicMock
 
@@ -1082,7 +1284,7 @@ def test_finalize_can_retry_after_reload_failure_without_reupload(tmp_path):
     with open(os.path.join(staging, "dump.sql.gz"), "wb") as f:
         f.write(b"gz")
 
-    remount = MagicMock(affected=[], failures=[])
+    remount = MagicMock(affected=[], failures=[], pinned=[])
 
     @contextmanager
     def fake_remount(*a, **kw):
@@ -1096,12 +1298,12 @@ def test_finalize_can_retry_after_reload_failure_without_reupload(tmp_path):
     ]
     with (
         patch.object(system_ops, "get_client"),
+        patch.object(system_ops, "_exec_sql", return_value=""),
         patch.object(env_ops, "remount_template_overlays", fake_remount),
         patch.object(system_ops, "get_odoo_uid_gid", return_value="101:101"),
         patch.object(system_ops, "chown_recursive"),
-        patch.object(system_ops, "_update_template_sizes"),
         patch.object(
-            system_ops, "reload_template", side_effect=reload_results
+            system_ops, "restore_import_database", side_effect=reload_results
         ) as reload,
     ):
         with pytest.raises(RuntimeError, match="temporary restore failure"):
@@ -1109,12 +1311,10 @@ def test_finalize_can_retry_after_reload_failure_without_reupload(tmp_path):
                 settings, team, "zipfit", staging_dir=staging
             )
 
-        assert os.path.isfile(os.path.join(staging, ".promoted"))
-        assert os.path.isfile(os.path.join(staging, ".filestore-promoted"))
-        assert not os.path.isfile(os.path.join(staging, "dump.sql.gz"))
-        assert os.path.isfile(
-            os.path.join(team.get_template_dir("zipfit"), "dump.sql.gz")
-        )
+        assert not os.path.exists(os.path.join(staging, ".promoted"))
+        assert os.path.isdir(os.path.join(staging, "filestore", "ab"))
+        assert os.path.isfile(os.path.join(staging, "dump.sql.gz"))
+        assert not os.path.exists(team.get_template_dir("zipfit"))
 
         result = system_ops.finalize_imported_template(
             settings, team, "zipfit", staging_dir=staging

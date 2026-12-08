@@ -146,7 +146,7 @@ class ProductionAccessMiddleware(Middleware):
             )
         if not production:
             args = context.message.arguments or {}
-            from oduflow.naming import slugify_branch
+            from oduflow.naming import is_prod_env_name
 
             if name in {
                 "get_service_database",
@@ -154,8 +154,11 @@ class ProductionAccessMiddleware(Middleware):
                 "delete_service_database",
             }:
                 _reject_production_service_database(str(args.get("name", "")))
+            # The one predicate every production guard shares: it tests the
+            # slug, so "prod/<name>" — whose container, workspace and database
+            # are the production's own — is caught too.
             if (
-                slugify_branch(str(args.get("env_name", ""))).startswith("prod-")
+                is_prod_env_name(str(args.get("env_name", "")))
                 or args.get("cluster") == "prod"
             ):
                 raise ToolError(

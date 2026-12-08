@@ -776,6 +776,8 @@ def _check_fresh_conflicts(
     """Refuse to create over an existing template; gate the DB quota."""
     from oduflow.docker_ops import system_ops
 
+    system_ops.prepare_template_import(client, settings, team, template_name)
+
     tpl_dir = team.get_template_dir(template_name)
     tpl_db = get_template_db_name(template_name, team.team_id)
     if os.path.exists(tpl_dir):
@@ -796,6 +798,8 @@ def _check_overwrite_quota(
     settings: Settings, team: TeamSettings, name: str, client: Any
 ) -> None:
     from oduflow.docker_ops import system_ops
+
+    system_ops.prepare_template_import(client, settings, team, name)
 
     if not system_ops._db_exists(
         client, settings, get_template_db_name(name, team.team_id)
@@ -861,34 +865,22 @@ def _promote_and_reload(
     ``pinned_envs`` and
     the persisted metadata.
     """
-    from oduflow.docker_ops import env_ops, system_ops
+    from oduflow.docker_ops import system_ops
 
-    tpl_dir = team.get_template_dir(template_name)
     tpl_db = get_template_db_name(template_name, team.team_id)
     live_fs = os.path.normpath(team.get_template_filestore_path(template_name))
     staged_dump = os.path.join(staging, dump_name)
-
     restore_seconds: object = 0
     if reload_db:
-        # Invalidate the old source fingerprint before a destructive DB reload.
-        # On failure, retrying the old source must not skip a partial database.
-        carried = _load_carried_metadata(team, template_name)
-        carried.pop("source_dump_etag", None)
-        os.makedirs(tpl_dir, exist_ok=True)
-        atomic_write_private_json(
-            team.get_template_metadata_path(template_name), carried
-        )
-        result = system_ops.reload_template(
+        result = system_ops.restore_import_database(
             settings,
             team,
             template_name=template_name,
             dump_path=staged_dump,
-            persist_dump=False,
+            read_manifest=True,
         )
         restore_seconds = result.get("restore_seconds", 0)
-        manifest = system_ops._read_template_manifest_from_db(
-            client, settings, team, str(result["template_db"])
-        )
+        manifest = result["manifest"]
         major = str(manifest.get("major_version") or "")
         metadata["odoo_version"] = manifest.get("version", "")
         metadata["pg_version"] = manifest.get("pg_version", "")
@@ -896,36 +888,22 @@ def _promote_and_reload(
         if not metadata.get("odoo_image") and major:
             metadata["odoo_image"] = f"odoo:{major}"
 
-    with env_ops.remount_template_overlays(
-        client, settings, team, template_name
+    with system_ops.publish_imported_template(
+        client,
+        settings,
+        team,
+        template_name,
+        reload_db=reload_db,
+        dump=staged_dump if reload_db else None,
+        filestore=staging_fs if syncing_filestore else None,
     ) as remount:
-        os.makedirs(tpl_dir, exist_ok=True)
-        if syncing_filestore:
-            previous_fs = os.path.join(staging, "previous-filestore")
-            had_previous = os.path.exists(live_fs)
-            if had_previous:
-                os.replace(live_fs, previous_fs)
-            try:
-                os.replace(staging_fs, live_fs)
-            except BaseException:
-                if had_previous:
-                    os.replace(previous_fs, live_fs)
-                raise
-        elif not os.path.isdir(live_fs):
-            os.makedirs(live_fs, exist_ok=True)
-        if reload_db:
-            os.replace(staged_dump, os.path.join(tpl_dir, dump_name))
-            for stale in _SOURCE_DUMP_NAMES:
-                stale_path = os.path.join(tpl_dir, stale)
-                if stale != dump_name and os.path.isfile(stale_path):
-                    os.remove(stale_path)
+        os.makedirs(live_fs, exist_ok=True)
         if metadata.get("odoo_image") and syncing_filestore:
             _chown_filestore(client, str(metadata["odoo_image"]), live_fs)
-
-    metadata["includes_filestore"] = system_ops._filestore_present(live_fs)
-    metadata = system_ops._update_template_sizes(
-        team, settings, template_name, metadata
-    )
+        metadata["includes_filestore"] = system_ops._filestore_present(live_fs)
+        metadata = system_ops._update_template_sizes(
+            team, settings, template_name, metadata
+        )
     shutil.rmtree(staging, ignore_errors=True)
 
     return {
@@ -1345,21 +1323,41 @@ def import_from_s3_archive(
     staging = team.get_import_staging_dir(template_name)
     staging_fs = os.path.normpath(os.path.join(staging, "filestore"))
     os.makedirs(staging, exist_ok=True)
-    # The archive and everything it unpacks to live side by side until the
-    # promote, so both have to fit.
-    _check_free_disk(staging, dump.size * 2)
-
-    archive = os.path.join(staging, "archive.zip")
-    logger.info("Downloading %s (%d bytes)...", source_url, dump.size)
+    staged_dump = os.path.join(staging, _ZIP_DUMP_NAME)
+    archive_identity = os.path.join(staging, "archive-source.json")
+    identity = {
+        **_dump_identity(dump, source_url + "|" + endpoint),
+        "without_filestore": without_filestore,
+    }
     try:
-        _download_one(s3, bucket, key, archive)
-        unpacked = zip_uncompressed_bytes(archive)
-        _check_free_disk(staging, unpacked)
-        staged_dump = os.path.join(staging, _ZIP_DUMP_NAME)
-        extract_odoo_backup_zip(
-            archive, staged_dump, staging_fs, with_filestore=not without_filestore
-        )
-        os.remove(archive)
+        with open(archive_identity) as f:
+            previous = json.load(f)
+    except (OSError, ValueError):
+        previous = None
+    reusable = (
+        bool(dump.token)
+        and previous == identity
+        and os.path.isfile(staged_dump)
+        and (without_filestore or os.path.isdir(staging_fs))
+    )
+    archive = os.path.join(staging, "archive.zip")
+    prepared = reusable
+    try:
+        if not reusable:
+            # Clear the receipt before replacing the extracted contents.
+            if os.path.isfile(archive_identity):
+                os.remove(archive_identity)
+            _check_free_disk(staging, dump.size * 2)
+            logger.info("Downloading %s (%d bytes)...", source_url, dump.size)
+            _download_one(s3, bucket, key, archive)
+            unpacked = zip_uncompressed_bytes(archive)
+            _check_free_disk(staging, unpacked)
+            extract_odoo_backup_zip(
+                archive, staged_dump, staging_fs, with_filestore=not without_filestore
+            )
+            atomic_write_private_json(archive_identity, identity)
+            os.remove(archive)
+            prepared = True
 
         metadata = _source_metadata(carried, source_url=source_url, dump=dump)
         metadata["source_endpoint"] = endpoint
@@ -1382,9 +1380,8 @@ def import_from_s3_archive(
     except BaseException:
         if creds.store_value and not overwrite:
             delete_managed_secret(team, credential_metadata(creds))
-        # Nothing here is resumable, so a failed attempt leaves no staging
-        # behind to be mistaken for progress on the next run.
-        shutil.rmtree(staging, ignore_errors=True)
+        if not prepared:
+            shutil.rmtree(staging, ignore_errors=True)
         raise
     release_replaced_secret(team, creds, carried)
 
@@ -1400,9 +1397,9 @@ def import_from_s3_archive(
         "restore_seconds": final["restore_seconds"],
         "dump_reloaded": True,
         "includes_filestore": result_metadata["includes_filestore"],
-        "downloaded_files": 1,
-        "downloaded_mb": round(dump.size / 1024**2, 1),
-        "reused_files": 0,
+        "downloaded_files": int(not reusable),
+        "downloaded_mb": 0.0 if reusable else round(dump.size / 1024**2, 1),
+        "reused_files": int(reusable),
         "removed_files": 0,
         "affected_envs": final["affected_envs"],
         "remount_failures": final["remount_failures"],
@@ -1529,7 +1526,7 @@ def refresh_from_own_files(
     overlay remount guard so live environments pick up the new lower layer
     while keeping their deltas.
     """
-    from oduflow.docker_ops import env_ops, system_ops
+    from oduflow.docker_ops import system_ops
     from oduflow.docker_ops.client import get_client
 
     validate_template_name(template_name)
@@ -1544,6 +1541,7 @@ def refresh_from_own_files(
         )
 
     client = get_client()
+    system_ops.prepare_template_import(client, settings, team, template_name)
     live_fs = os.path.normpath(team.get_template_filestore_path(template_name))
     metadata = _load_carried_metadata(team, template_name)
     dump = _local_source_dump(dump_path, os.path.basename(dump_path))
@@ -1556,29 +1554,32 @@ def refresh_from_own_files(
         }
     )
 
-    chown_image = str(metadata.get("odoo_image") or "")
-    with env_ops.remount_template_overlays(
-        client, settings, team, template_name
-    ) as remount:
-        if chown_image and os.path.isdir(live_fs):
-            _chown_filestore(client, chown_image, live_fs)
-
-    result = system_ops.reload_template(settings, team, template_name=template_name)
-    manifest = system_ops._read_template_manifest_from_db(
-        client, settings, team, str(result["template_db"])
+    result = system_ops.restore_import_database(
+        settings, team, template_name, dump_path, read_manifest=True
     )
+    manifest = result["manifest"]
     major = str(manifest.get("major_version") or "")
     metadata["odoo_version"] = manifest.get("version", "")
     metadata["pg_version"] = manifest.get("pg_version", "")
     metadata["modules"] = manifest.get("modules", {})
     if not metadata.get("odoo_image") and major:
         metadata["odoo_image"] = f"odoo:{major}"
-        if os.path.isdir(live_fs):
-            _chown_filestore(client, str(metadata["odoo_image"]), live_fs)
-    metadata["includes_filestore"] = system_ops._filestore_present(live_fs)
-    metadata = system_ops._update_template_sizes(
-        team, settings, template_name, metadata
-    )
+    with system_ops.publish_imported_template(
+        client,
+        settings,
+        team,
+        template_name,
+        reload_db=True,
+        dump=None,
+        filestore=None,
+    ) as remount:
+        chown_image = str(metadata.get("odoo_image") or "")
+        if chown_image and os.path.isdir(live_fs):
+            _chown_filestore(client, chown_image, live_fs)
+        metadata["includes_filestore"] = system_ops._filestore_present(live_fs)
+        metadata = system_ops._update_template_sizes(
+            team, settings, template_name, metadata
+        )
 
     return {
         "status": "refreshed",

@@ -480,6 +480,7 @@ _READS_ONLY = {
     ("docker_ops/system_ops.py", "disable_event_triggers"),
     # The upgrade plan: catalog reads of every database it carries over.
     ("postgres_migration.py", "_inventory"),
+    ("docker_ops/system_ops.py", "database_uses_vector"),
 }
 
 
@@ -530,11 +531,12 @@ def test_every_superuser_statement_inside_a_database_is_guarded_or_a_read():
         (file, function) for file, function, guarded in sessions if not guarded
     }
     assert unguarded == _READS_ONLY
-    # The four places the superuser runs DDL over a tenant's content.
+    # Every privileged DDL path that needs the event trigger guard.
     assert {(file, function) for file, function, guarded in sessions if guarded} == {
         ("docker_ops/system_ops.py", "reassign_db_ownership"),
         ("docker_ops/system_ops.py", "drop_signaling_sequences"),
         ("docker_ops/system_ops.py", "_own_public_schema"),
+        ("docker_ops/system_ops.py", "enable_vector_in_empty_database"),
         ("docker_ops/system_ops.py", "_retire_template_loader"),
     }
 

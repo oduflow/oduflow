@@ -20,6 +20,7 @@ so setting the image back cancels it.
 from __future__ import annotations
 
 import contextlib
+import gzip
 import io
 import json
 import logging
@@ -42,14 +43,16 @@ from oduflow import (
     s3_client,
     service_database_credentials,
 )
-from oduflow.docker_ops import system_ops
+from oduflow.docker_ops import pgvector, system_ops
 from oduflow.docker_ops.client import get_client, pull_with_progress, run_for_output
 from oduflow.env_credentials import load_credentials
 from oduflow.errors import ExternalCommandError, PrerequisiteNotMetError
 from oduflow.fsutil import atomic_write_private_json, atomic_write_private_text
 from oduflow.naming import (
     PROD_ENV_PREFIX,
+    TEMPLATE_SCRATCH_DB_RE,
     get_db_name,
+    get_tablespace_name,
     get_template_db_name,
     prod_env_name,
 )
@@ -79,6 +82,10 @@ SUPERUSER_RESTORE_ENV = "ODUFLOW_PG_UPGRADE_SUPERUSER_RESTORE"
 # this one: PostgreSQL reserves the ``pg_`` prefix, so nobody can create it.
 _NO_SCHEMA = "pg_oduflow_no_such_schema"
 _TRUSTED_MARKER = "---trusted---"
+# Restoring a database with pgvector filters its archive TOC through a bash
+# script (see pgvector.archive_command), so the target image needs bash.
+_BASH_MARKER = "---bash---"
+_GZIP_MARKER = "---gzip---"
 # What a database's own role cannot carry over. pg_dump leaves two things
 # out, with a warning at most, when it is not run by a superuser:
 # subscriptions, and the options of user mappings it may not see (a password,
@@ -150,10 +157,13 @@ def _repository(image: str) -> str:
 
 
 def _image_major(image: str) -> int | None:
-    """Major from an official postgres tag; None when only the binary can tell.
+    """Major from a recognized postgres or pgvector tag; otherwise probe the binary.
 
     Other repositories put their own version first (pgvector:0.8.0-pg16).
     """
+    if _repository(image) == "pgvector/pgvector":
+        pinned = re.fullmatch(r".*:([0-9.]+)-pg(\d+)-(?:bookworm|trixie)", image)
+        return int(pinned[2]) if pinned else None
     if _repository(image) != "postgres":
         return None
     tag = image.split("@", 1)[0].rsplit("/", 1)[-1].partition(":")[2]
@@ -476,7 +486,31 @@ def _inventory(
         if cluster["kind"] == "dev"
         else set()
     )
-    unexpected = set(present) - carried - bootstrap - restored_from_disk
+    # Old ambiguous names can belong to a published or user database.
+    # Recognize the new namespace only with a managed team's tablespace.
+    scratch: set[str] = set()
+    if cluster["kind"] == "dev":
+        candidates = [
+            name for name in present if TEMPLATE_SCRATCH_DB_RE.fullmatch(name)
+        ]
+        if candidates:
+            tablespaces = {
+                get_tablespace_name(team.team_id) for team in settings.teams.values()
+            }
+            listed = ", ".join(f"'{name}'" for name in candidates)
+            placements = system_ops._exec_sql(
+                client,
+                settings,
+                "SELECT d.datname, t.spcname FROM pg_database d "
+                "JOIN pg_tablespace t ON t.oid = d.dattablespace "
+                f"WHERE d.datname IN ({listed});",
+                container_name=container,
+            )
+            for line in placements.splitlines():
+                name, _, tablespace = line.partition("|")
+                if name in candidates and tablespace in tablespaces:
+                    scratch.add(name)
+    unexpected = set(present) - carried - bootstrap - restored_from_disk - scratch
     if unexpected:
         raise PrerequisiteNotMetError(
             f"Cluster {container} contains databases the upgrade would lose: "
@@ -534,8 +568,16 @@ def _inventory(
             container_name=container,
         ).splitlines()
         extensions.update(used)
+        has_vector = "vector" in used and system_ops.database_uses_vector(
+            client, settings, name, container_name=container
+        )
         if name in databases and name not in by_superuser:
-            restricted.update(used)
+            by_role = set(used)
+            if has_vector:
+                cluster.setdefault("public_vector_databases", []).append(name)
+                by_role.remove("vector")
+            restricted.update(by_role)
+
             # The dump is all that is left of a database once its cluster is
             # removed, and its role takes it (see _dump_database) and has to
             # be able to restore all of it (see _restore_database).
@@ -577,13 +619,16 @@ def _check_extensions(
     image_id: str,
     needed: set[str],
     restricted: set[str] | frozenset[str] = frozenset(),
+    *,
+    needs_bash: bool = False,
+    needs_gzip: bool = False,
 ) -> None:
     """Refuse before removing anything when the new image cannot restore an
     extension: it lacks one of *needed*, or does not mark one of *restricted*
     as trusted. The latter are created by a database's own role, which is no
     superuser (see _restore_database).
     """
-    if not needed:
+    if not (needed or needs_bash or needs_gzip):
         return
     find = "find / -xdev -path '*/extension/*.control'"
     output = run_for_output(
@@ -591,13 +636,21 @@ def _check_extensions(
         image_id,
         [
             "-c",
+            f"command -v bash >/dev/null 2>&1 && echo {_BASH_MARKER}; "
+            f"command -v gzip >/dev/null 2>&1 && command -v gunzip >/dev/null 2>&1 && echo {_GZIP_MARKER}; "
             f"{find} 2>/dev/null; echo {_TRUSTED_MARKER}; "
             f"{find} -exec grep -lEi '{_TRUSTED_CONTROL_RE}' {{}} + 2>/dev/null; true",
         ],
         entrypoint="sh",
         network_disabled=True,
     ).decode()
-    listing, _, marked = output.partition(_TRUSTED_MARKER)
+    has_bash = _BASH_MARKER in output
+    has_gzip = _GZIP_MARKER in output
+    listing, _, marked = (
+        output.replace(_BASH_MARKER, "")
+        .replace(_GZIP_MARKER, "")
+        .partition(_TRUSTED_MARKER)
+    )
     available, trusted = (
         {os.path.basename(p).removesuffix(".control") for p in part.split()}
         for part in (listing, marked)
@@ -612,6 +665,12 @@ def _check_extensions(
             f"[database].image '{image}' lacks extensions that the databases use: "
             f"{', '.join(sorted(missing))}. Choose an image that provides them. "
             "Nothing has been changed."
+        )
+    if (needs_bash and not has_bash) or (needs_gzip and not has_gzip):
+        tools = "bash and gzip" if needs_gzip else "bash"
+        raise PrerequisiteNotMetError(
+            f"[database].image '{image}' lacks the {tools} tools needed by a restore. "
+            "Choose a compatible PostgreSQL image. Nothing has been changed."
         )
     if not restricted:
         return
@@ -745,6 +804,15 @@ def _plan(
                 "Production disk protection is active. Recover WAL archiving and "
                 "release the cluster protection before upgrading PostgreSQL."
             )
+    if "dev" in kinds:
+        for team in settings.teams.values():
+            if any(
+                Path(team.data_dir, ".template-publications").glob("*/journal.json")
+            ):
+                raise PrerequisiteNotMetError(
+                    "A template import needs recovery. Start Oduflow on the current PostgreSQL "
+                    "image and recover the import before upgrading the cluster."
+                )
     templates = _templates(settings) if "dev" in kinds else []
     extensions: set[str] = set()
     restricted: set[str] = set()
@@ -778,7 +846,46 @@ def _plan(
             f"{settings.postgres_image} is PostgreSQL {target_major}, not newer "
             "than the clusters it would upgrade."
         )
-    _check_extensions(client, settings.postgres_image, image_id, extensions, restricted)
+    needs_bash = any(cluster.get("public_vector_databases") for cluster in clusters)
+    needs_gzip = False
+    for template in templates:
+        team = settings.teams[template["team"]]
+        dump = team.get_template_sql_path(template["name"])
+        gzipped = dump.endswith(".gz")
+        text_dump = system_ops._is_text_dump(dump)
+        try:
+            if gzipped and not text_dump:
+                # A TOC read can stop before gzip reaches its checksum.
+                with gzip.open(dump, "rb") as stream:
+                    while stream.read(1024 * 1024):
+                        pass
+            with system_ops._inspected_template_dump(
+                client, settings, team, image_id, dump
+            ) as (restore_path, vector):
+                if vector.required:
+                    extensions.add("vector")
+                use_gzip = gzipped and restore_path == dump
+                needs_gzip |= use_gzip
+                needs_bash |= use_gzip or vector.filter_comment
+        except (
+            OSError,
+            EOFError,
+            ExternalCommandError,
+            PrerequisiteNotMetError,
+        ) as exc:
+            raise PrerequisiteNotMetError(
+                f"Cannot restore template {template['team']}/{template['name']} on the target "
+                f"PostgreSQL image: {exc}. Nothing has been changed."
+            ) from exc
+    _check_extensions(
+        client,
+        settings.postgres_image,
+        image_id,
+        extensions,
+        restricted,
+        needs_bash=needs_bash,
+        needs_gzip=needs_gzip,
+    )
     _check_disk_space(settings, size)
     state["image_id"] = image_id
     state["major"] = target_major
@@ -1324,6 +1431,9 @@ def _restore_database(
             "file back and restart Oduflow to retry. " + _superuser_restore_hint(name)
         )
     user, password = role
+    prepare_vector = name in cluster.get("public_vector_databases", [])
+    if prepare_vector:
+        create.append("--no-owner")
     _run_helper(
         client,
         settings,
@@ -1335,6 +1445,28 @@ def _restore_database(
         superuser=True,
         writable=False,
     )
+    restore = [
+        "pg_restore",
+        "-h",
+        "127.0.0.1",
+        "-U",
+        user,
+        "-d",
+        name,
+        "--no-owner",
+        "--exit-on-error",
+        *jobs,
+    ]
+    if prepare_vector:
+        if not system_ops.enable_vector_in_empty_database(
+            client, settings, name, container_name=container
+        ):
+            raise PrerequisiteNotMetError(
+                f"The target PostgreSQL image lacks pgvector for {name}."
+            )
+        restore = pgvector.archive_command(restore, archive)
+    else:
+        restore.append(archive)
     system_ops._exec_sql(
         client,
         settings,
@@ -1346,8 +1478,7 @@ def _restore_database(
         settings,
         state["image_id"],
         container,
-        ["pg_restore", "-h", "127.0.0.1", "-U", user, "-d", name]
-        + ["--no-owner", "--exit-on-error", *jobs, archive],
+        restore,
         directory,
         f"Restoring database {name}",
         password=password,
@@ -1628,7 +1759,14 @@ def _resume(client: DockerClient, settings: Settings) -> dict[str, Any] | None:
         # so a changed configuration, including a reverted image, takes effect.
         _cancel(client, settings, state)
         return None
-    if settings.postgres_image != state["image"]:
+    # An interrupted upgrade already pinned its target by image ID. Resume
+    # journals written with the former implicit default after a code upgrade.
+    previous_default = (
+        not settings.postgres_image_explicit
+        and settings.postgres_image == DEFAULT_POSTGRES_IMAGE
+        and state["image"] in {"postgres:16", "pgvector/pgvector:0.8.7-pg16-bookworm"}
+    )
+    if settings.postgres_image != state["image"] and not previous_default:
         raise PrerequisiteNotMetError(
             f"Keep [database].image '{state['image']}' configured until the "
             "PostgreSQL upgrade finishes: an old cluster has already been removed."

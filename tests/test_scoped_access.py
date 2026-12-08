@@ -288,9 +288,10 @@ def test_call_scoped_no_env_param_not_injected(monkeypatch, tool_name):
     assert "env_name" not in ctx.message.arguments
 
 
-def test_call_scoped_rejects_non_allowlisted(monkeypatch):
+@pytest.mark.parametrize("tool_name", ["delete_environment", "share_environment"])
+def test_call_scoped_rejects_non_allowlisted(monkeypatch, tool_name):
     _scope(monkeypatch, "main", None)
-    ctx = _Ctx("delete_environment", {})
+    ctx = _Ctx(tool_name, {})
     with pytest.raises(ToolError):
         _run(_middleware().on_call_tool(ctx, _call_next))
 
@@ -431,6 +432,17 @@ def test_mcp_access_port_mode_uses_request_origin(monkeypatch):
 
     resp = _ui_client(settings, "https://oduflow.example.com").get(
         "/api/environments/main/mcp-access"
+    )
+
+    assert resp.json()["result"]["url"] == "https://oduflow.example.com/mcp/main"
+
+
+def test_mcp_access_port_mode_behind_tls_proxy(monkeypatch):
+    settings = _ui_settings()
+    monkeypatch.setattr(env_ops, "get_env_token", lambda s, t, e: "the-secret")
+
+    resp = _ui_client(settings, "http://oduflow.example.com").get(
+        "/api/environments/main/mcp-access", headers={"X-Forwarded-Proto": "https"}
     )
 
     assert resp.json()["result"]["url"] == "https://oduflow.example.com/mcp/main"

@@ -182,8 +182,9 @@ For OAuth-based MCP clients like Claude.ai Remote MCP, Oduflow runs its own OAut
 - `run_db_query` — execute SQL queries against the environment's PostgreSQL database
 - `reset_admin_password` — reset the admin user password (default: "test")
 - `connect_as_user` — mint a passwordless Odoo login session for a user and return the `session_id` cookie + URL (Playwright-ready; skips the login form, supports any role incl. portal)
-- `connect_link` — create a one-time browser sign-in link for a person: returns an object whose `url` (on the environment's own host) opens Odoo already signed in as `user` (login or id; empty = the database's admin via `base.user_admin`, which survives a renamed admin login). Use it as a redirect target for an "Open as admin" button. Single use, host-bound, expires in 5 minutes; the session is minted only when a browser redeems the link, so an unopened link leaves nothing behind and a link preview/scanner fetching the URL does not spend it (one that opens it in a full browser which does not report itself as automated does); a busy or stopped environment at that moment does not spend it either. Requires Traefik routing and the HTTP transport (fails clearly otherwise — use `connect_as_user`). The link is a bearer credential until used
+- `connect_link` — create a browser sign-in link for a person: returns an object whose `url` (on the environment's own host) opens Odoo already signed in as `user` (login or id; empty = the database's admin via `base.user_admin`, which survives a renamed admin login). Use it as a redirect target for an "Open as admin" button. Host-bound. Optional `expires_in` (seconds, default 300) and `max_uses` (successful sign-ins, default 1) each accept 0 to disable that limit. All links are invalidated on server restart. Each redemption creates a fresh session; the session is minted only when a browser redeems the link, so an unopened link leaves nothing behind and a link preview/scanner fetching the URL does not spend it (one that opens it in a full browser which does not report itself as automated does); a busy or stopped environment at that moment does not spend it either. Requires Traefik routing and the HTTP transport (fails clearly otherwise — use `connect_as_user`). The link is a bearer credential while valid
 - `read_output` — read from a cached tool output by ID (paginate, grep, errors, tail)
+- `share_environment` — get or create the dashboard share link for one environment (full team HTTP `/mcp` endpoint only); anyone with the link can work in that environment
 - `list_environments` / `get_environment_info` — inspect environments, including current branch, last activity, stopped time/source, protection, Stack ownership and operator notes used for safe slot reuse
 - `create_service` / `delete_service` / `restart_service` / `update_service` / `list_services` / `get_service_info` / `get_service_logs` / `run_service_command` — manage auxiliary services
   - In Traefik TLS mode every service implicitly receives the exact `oduflow-traefik-acme:/etc/traefik:ro` mount; do not pass or override that system volume
@@ -830,10 +831,30 @@ output, including under `--force`.
 
 Oduflow supports PostgreSQL 15, 16 and 17; Odoo 20 needs 16 or newer, and the
 `postgres:18` images use a different data layout. New installations use
-`postgres:16`. An existing cluster keeps its major version until you raise
+`pgvector/pgvector:0.8.7-pg16-trixie`. An existing cluster keeps its major version until you raise
 `[database].image`: a newer default never upgrades a cluster. If
 `oduflow.toml` has no `image` key while a cluster holds older data, startup
 asks you to set the key explicitly, to keep the cluster or to upgrade it.
+
+For an existing development or production volume, use an image with the same
+collation versions as the volume. Recreated PostgreSQL containers check the
+catalog's recorded and actual database collation versions before joining the
+application networks. If you initialized the volume with Bookworm, pin a
+compatible image in `[database].image`, such as
+`pgvector/pgvector:0.8.7-pg16-bookworm`. A planned change of collation
+requires rebuilding affected objects before refreshing their recorded
+versions. Oduflow keeps the version recorded by PostgreSQL.
+
+Managed restores support pgvector in schema `public`. If an archive declares
+the extension in another schema, move it to `public` on the source
+database and take a new dump. Ordinary dumps, including dumps containing a
+table called `public.vector`, restore without preinstalling pgvector.
+
+To replace a published template and keep a recoverable copy of its files,
+import from an Odoo.sh upload, an S3 source or a local path outside the
+published template. When refreshing from the template's own directory,
+Oduflow can roll back its database and metadata changes. Files previously
+overwritten by an external sync are already the refresh inputs.
 
 Both clusters are upgraded together. Prepare the server first:
 
@@ -851,9 +872,10 @@ Both clusters are upgraded together. Prepare the server first:
 
 On startup, before changing anything, Oduflow checks that no environment
 remains, that the clusters hold only databases it can restore, that the new
-image provides every extension those databases use and marks the ones in
-production and service databases as trusted, and that there is room for the
-dumps. It then stops services and production Odoo containers, and dumps
+image provides every extension those databases use, and that there is room for
+the dumps. For production and service databases, the target image must mark
+extensions installed by a scoped role as trusted. Oduflow prepares pgvector
+itself when it was installed in `public` on the source. It then stops services and production Odoo containers, and dumps
 service databases and production databases (including productions deleted
 with their data kept) together with all PostgreSQL roles and their passwords.
 With `[backup]` configured, it then deletes the old WAL-G archive. Only then
@@ -871,8 +893,9 @@ credentials file, never by the superuser: restoring a database runs what its
 content defines, and the old cluster may run a PostgreSQL release in which
 dumping one could too. The superuser dumps only the roles, and recreates only
 the database itself (locale, tablespace, `ALTER DATABASE` settings, privileges
-on the database), making that role its owner. Everything inside ends up owned
-by that role, and privileges are restored as recorded. Three consequences are
+on the database) and its managed `vector` extension when present. The scoped
+role owns the database and restored application objects. Privileges are
+restored as recorded. Three consequences are
 checked before anything is changed:
 
 - an extension that only a superuser may create (for example `postgis` or
@@ -995,7 +1018,7 @@ mode = "port"               # "port" (direct host port) | "traefik" (reverse pro
 [database]
 user = "odoo"               # PostgreSQL user for the shared database container
 # password = "..."          # auto-generated on first launch; set explicitly to override
-image = "postgres:16"       # PostgreSQL Docker image (15-17; a newer major upgrades)
+image = "pgvector/pgvector:0.8.7-pg16-trixie"  # PostgreSQL Docker image (15-17; a newer major upgrades)
 
 # ── Storage ───────────────────────────────────────────
 [storage]
@@ -1066,6 +1089,7 @@ port_range = [50000, 50100]          # port range for Odoo containers [start, en
 # agent_default = "claude"           # "claude" | "codex" | "opencode" — default agent
 # db_quota_gb = 50                   # combined PostgreSQL database cap; 0 disables
 # disk_quota_gb = 0                  # XFS project quota for team files + databases; 0 disables
+# auto_stop_hours = 168              # per-team override of [lifecycle].auto_stop_hours; unset = global, 0 = never
 # [team.1.agent_env]                 # provider credentials injected into the agent container
 # CLAUDE_CODE_OAUTH_TOKEN = ""
 # ANTHROPIC_API_KEY = ""
@@ -1109,7 +1133,7 @@ port_range = [50000, 50100]          # port range for Odoo containers [start, en
 | `[routing].mode` | `port` | `port` — direct host port mapping; `traefik` — reverse proxy with auto-HTTPS |
 | `[routing].acme_email` | *(empty)* | Let's Encrypt email for TLS certificates. Required when `mode = "traefik"` and `tls = true` |
 | `[routing].tls` | `true` | Traefik only. `true`: Traefik terminates TLS (:443, HTTP→HTTPS redirect, Let's Encrypt). `{}`: HTTPS on :443 with the default certificate (self-signed unless supplied), redirect, no ACME/email requirement. `false`: plain HTTP on :80 only, no redirect/ACME — for a TLS-terminating upstream (e.g. a Cloudflare tunnel). Public URLs stay `https://` either way unless `public_scheme` says otherwise |
-| `[routing].public_scheme` | *(derived)* | Scheme of every URL Oduflow hands out (dashboard links, MCP endpoints, share links, reported environment/service URLs). Derived by default: `https` in traefik mode, `http` in port mode. Set to `http` alongside `tls = false` when **nothing** terminates TLS in front — this also stops Traefik trusting inbound `X-Forwarded-*` on :80 (unless a per-team override still resolves to `https`). Overridable per team with `[team.X] public_scheme` |
+| `[routing].public_scheme` | *(derived)* | Scheme of public URLs Oduflow hands out (dashboard links, MCP endpoints, share links, reported environment/service URLs). Derived by default: `https` in traefik mode, `http` in port mode. Set to `http` alongside `tls = false` when **nothing** terminates TLS in front — this also stops Traefik trusting inbound `X-Forwarded-*` on :80 (unless a per-team override still resolves to `https`). Overridable per team with `[team.X] public_scheme` |
 
 ### Database settings
 
@@ -1117,7 +1141,7 @@ port_range = [50000, 50100]          # port range for Odoo containers [start, en
 |---|---|---|
 | `[database].user` | `odoo` | PostgreSQL user for the shared database container |
 | `[database].password` | *(generated)* | PostgreSQL password. The bundled config omits it and one is auto-generated on first launch; set explicitly to override |
-| `[database].image` | `postgres:16` | PostgreSQL Docker image for both the development and production clusters: PostgreSQL 15, 16 or 17. A newer major than a cluster's data upgrades it on the next start (see [Upgrading PostgreSQL](#upgrading-postgresql)); an older one is refused |
+| `[database].image` | `pgvector/pgvector:0.8.7-pg16-trixie` | PostgreSQL Docker image for both the development and production clusters: PostgreSQL 15, 16 or 17. A newer major than a cluster's data upgrades it on the next start (see [Upgrading PostgreSQL](#upgrading-postgresql)); an older one is refused |
 
 ### Storage settings
 
@@ -1126,7 +1150,7 @@ port_range = [50000, 50100]          # port range for Odoo containers [start, en
 | `[storage].data_dir` | `/srv/oduflow` or `~/.oduflow/data` | Base directory for all data. Team data directories are `team_{ID}` subdirectories inside |
 | `[storage].etc_dir` | directory of the loaded `oduflow.toml` | Config directory: `postgresql.conf`, `postgresql-prod.conf`, `traefik-dynamic/`, `license.key` (the overridable `odoo.conf` lives in each team's data directory, not here). The PostgreSQL and Traefik containers bind-mount files from here, so when Oduflow itself runs in Docker it must be a host path mounted at the same path inside the container (see [Running in Docker](docker.md#the-one-rule-both-directories-must-be-the-same-path-on-the-host)). Must exist and be writable at startup. Locked: existing containers keep mounting the old path, so move the files, edit it in Raw TOML, then recreate `oduflow-db` and Traefik |
 | `[storage].overlay_threshold_mb` | `50` | Template filestore size threshold (MB). Templates smaller than this use a simple copy per environment; larger templates use fuse-overlayfs. The decision is stored in `metadata.json` at template creation time |
-| `[lifecycle].auto_stop_hours` | `48` | Auto-stop environments after N hours without work (env-scoped MCP calls or dashboard actions). `0` disables. Protected environments are exempt |
+| `[lifecycle].auto_stop_hours` | `48` | Auto-stop environments after N hours without work (env-scoped MCP calls or dashboard actions). `0` disables. Protected environments are exempt. A team can override it with `[team.X] auto_stop_hours` |
 | `[lifecycle].auto_delete_hours` | `0` | Auto-delete stopped environments N hours after they stopped (manual stops count). Default `0` = **disabled** — auto-delete is opt-in and destructive; set a positive value to enable. Protected environments are exempt; `pull_and_apply` wakes a stopped environment automatically |
 | `[lifecycle].prod_purge_hours` | `0` | Purge the database and workspace kept by `delete_production` N hours after the deletion (tombstoned leftovers only; a re-created production is never purged). Default `0` = **disabled** — leftovers are kept forever; `oduflow cleanup --purge-deleted-productions --force` purges them immediately |
 
@@ -1211,6 +1235,7 @@ Each `[team.*]` section defines an isolated team with its own workspaces, templa
 | `db_quota_gb` | `50` | Combined size cap for the team's environment and template PostgreSQL databases. `0` disables the check |
 | `disk_quota_gb` | `0` | Kernel-enforced cap for team files and databases when the data filesystem supports XFS project quotas. `0` disables it |
 | `public_scheme` | *(empty — global value)* | Per-team override of `[routing].public_scheme` (`http` or `https`) for the URLs handed out for this team. Lets one `tls = false` deployment mix a plain-HTTP LAN team with a team fronted by a TLS-terminating upstream such as a Cloudflare tunnel — see [Traefik routing](traefik.md#mixing-http-and-https-teams-in-one-deployment). Same wire-reality rules as the global setting: `https` is rejected in port mode, `http` is rejected with `tls = true` or `tls = {}` |
+| `auto_stop_hours` | *(unset — global value)* | Per-team override of `[lifecycle].auto_stop_hours`: hours without work before this team's environments are auto-stopped. Unset uses the global value. `0` disables auto-stop for this team only. Must be a whole number `>= 0`. See [applying lifecycle settings](#applying-lifecycle-settings) below |
 | `[team.X.agent_env]` | *(empty)* | Sub-table of environment variables injected into the team's agent container — provider credentials (`CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENCODE_API_KEY`, or any provider-specific OpenCode variable) and custom vars |
 | `[team.X.image_registry]` | *(absent — default limits, no publishing)* | Sub-table for the container image build MCP tools. Building works without it; the section tunes the build limits, enables publishing, and can switch building off. Its keys are documented under [Image registry settings](#image-registry-settings) |
 
@@ -1232,6 +1257,20 @@ team_{ID}/
 ├── .git-credentials      # Git credentials for this team
 └── agent_guides/         # AI agent guides (markdown)
 ```
+
+### Applying lifecycle settings
+
+After editing `oduflow.toml` by hand, refresh the Server settings console
+(`/admin`) and click **Apply now** when offered. This button appears when
+all pending changes are marked **Live**. You can also restart Oduflow to
+load the file. Saving through the console applies **Live** changes as
+part of the save when they are valid with the running configuration.
+
+The reaper starts if, at Oduflow startup, any team has a positive effective
+auto-stop threshold (its own override or the inherited global value), or
+if global `auto_delete_hours` or `prod_purge_hours` is positive. A running
+reaper uses applied thresholds on its next sweep. If all three policies
+were inactive at startup, restart Oduflow after enabling one.
 
 ### Image registry settings
 
@@ -2350,10 +2389,13 @@ What this means for a dump:
 - **Extensions.** `CREATE EXTENSION` works for the extensions PostgreSQL marks
   as *trusted* — `pg_trgm`, `unaccent`, `btree_gin`, `btree_gist`,
   `fuzzystrmatch`, `pgcrypto`, `uuid-ossp`, `citext`, `hstore` and the rest of
-  that list — which covers what Odoo itself uses. An extension that needs a
-  superuser (for example `postgis`, `pg_stat_statements`, `dblink` or
-  `postgres_fdw`) or an untrusted language (`plpython3u`) cannot be created by
-  a dump any more. If you need one, use a `[database].image` in which the
+  that list. When the server image supplies pgvector, Oduflow also enables
+  `vector` in the empty database before the restricted restore. This supports
+  Odoo AI embedding tables and indexes. While replacing a template through
+  S3 or Odoo.sh, allow disk space for both databases until validation finishes.
+  PostgreSQL still restricts other
+  extensions that require a superuser (for example `postgis`, `dblink` and
+  `postgres_fdw`) and untrusted languages such as `plpython3u`. If you need one, use a `[database].image` in which the
   extension's control file sets `trusted = true`; that is the PostgreSQL-native
   way to let a database owner install it.
 - **Anything else reserved for superusers** — `ALTER ROLE ... SUPERUSER`,
@@ -3073,7 +3115,7 @@ Environments accumulate: agents create them faster than anyone cleans up. A
 background sweep inside the Oduflow server keeps the fleet tidy:
 
 - **Auto-stop** — a running environment with no *work* for `auto_stop_hours`
-  (default **48**) is stopped. Work means any env-scoped MCP tool call
+  (default **48**, overridable per team) is stopped. Work means any env-scoped MCP tool call
   (`pull_and_apply`, module installs, tests, logs, shell, queries, ...) or a
   lifecycle action in the Web Dashboard. Listing environments and dashboard
   polling do **not** count.
@@ -3104,7 +3146,8 @@ diagnosing why something died.
 The dashboard shows each environment's last activity (`Active: 2h ago`) and,
 for stopped ones, when and how it stopped (`Stopped: 1d ago (auto)`). Every
 auto-stop/auto-delete is logged by the server
-(`Auto-stopped environment 'x' (idle longer than 48h)`).
+(`Auto-stopped environment 'x' of team 1 (idle longer than 48h)` — the hours
+are the threshold actually applied to that team).
 
 Configure (or disable with `0`) in `oduflow.toml`:
 
@@ -3114,6 +3157,32 @@ auto_stop_hours = 48    # stop after N hours without work; 0 disables
 auto_delete_hours = 0   # delete N hours after stop; 0 disables (opt-in; DESTRUCTIVE)
 prod_purge_hours = 0    # purge leftovers of deleted productions after N hours; 0 disables
 ```
+
+**Per-team auto-stop.** A team whose environments must stay up longer (for
+example, a test environment a customer uses only now and then) can override
+the idle threshold in its own `[team.X]` section; teams without it use the
+global `[lifecycle]` value, and `0` disables auto-stop for that team only:
+
+```toml
+[team.avengers]
+auto_stop_hours = 168   # one week without work; 0 = never auto-stop this team
+```
+
+The same key is editable in the Server settings console (`/admin`, team
+section); leaving it empty falls back to the global value. Auto-delete and
+production purge stay global. Protecting an environment is still the way to
+exempt a single environment while the rest of the team keeps its threshold.
+
+After editing `oduflow.toml` by hand, refresh `/admin` and click **Apply now**
+when offered, or restart Oduflow. Saving through the console applies
+changes marked **Live** as part of the save when they are valid with the
+running configuration.
+
+The reaper uses applied thresholds on its next sweep. The thread starts
+when Oduflow starts with a positive effective auto-stop threshold for any
+team, a positive global `auto_delete_hours`, or a positive global
+`prod_purge_hours`. If all three policies were inactive at startup,
+restart Oduflow after enabling one.
 
 `prod_purge_hours` concerns [productions](production.md#deleting-a-production),
 not dev environments: it reclaims the database and files that
@@ -6605,13 +6674,13 @@ own security model:
 - Odoo.sh import ingest routes require a short-lived Bearer import token. The
   token-minting endpoint remains UI-authenticated.
 
-`/oduflow-connect` is a one-time, token-authenticated browser landing rather
+`/oduflow-connect` is a token-authenticated browser landing rather
 than a JSON API. It is served on each environment's own host and redeems two
 kinds of token: the dashboard's Connect As redirect (session already minted;
-the `GET` signs in), and a link from the
+the first `GET` signs in), and a link from the
 [`connect_link`](mcp-tools.md#connect_link) MCP tool (the `GET` only shows a
 page and changes nothing; the `POST` that page makes mints the session and
-signs in). The access log records both with the token masked. Production routes
+spends one use under the configured limits). The access log records both with the token masked. Production routes
 are registered only when `[production].enabled = true`.
 
 ## Environment endpoints
@@ -6886,7 +6955,7 @@ semantics.
 | `GET` | `/` | Dashboard application |
 | `GET`, `POST` | `/login` | UI login form |
 | `POST` | `/logout` | Clear the UI session |
-| `GET`, `POST` | `/oduflow-connect?token=` | One-time environment-host login handoff; sets Odoo `session_id` and redirects to `/web`. A `connect_link` token is redeemed by the `POST` (token in the form body) that the `GET` page makes |
+| `GET`, `POST` | `/oduflow-connect?token=` | Environment-host login handoff; sets Odoo `session_id` and redirects to `/web`. A `connect_link` token is redeemed by the `POST` (token in the form body) that the `GET` page makes |
 | `GET` | `/favicon.ico`, `/logo.png`, `/static/{filename}` | Packaged dashboard assets |
 
 ---
@@ -6934,6 +7003,7 @@ end to end.
     [`delete_environment`](#delete_environment)&nbsp;·
     [`recreate_environment`](#recreate_environment)&nbsp;·
     [`list_environments`](#list_environments)&nbsp;·
+    [`share_environment`](#share_environment)&nbsp;·
     [`get_environment_info`](#get_environment_info)&nbsp;·
     [`start_environment`](#start_environment)&nbsp;·
     [`stop_environment`](#stop_environment)&nbsp;·
@@ -7272,6 +7342,17 @@ ownership and operator note.
 
 - Taking stock before creating another environment (slot pressure).
 - Finding which environments are idle and can be reused or reclaimed.
+
+### `share_environment`
+
+Call `share_environment(env_name="feature/demo")` on the full team HTTP MCP
+endpoint (`/mcp`) to share an existing development environment. The returned
+`url` opens the same scoped dashboard as the environment card’s **More → Share
+UI** action. Anyone with the link can work in that environment. Repeated calls
+return the current link. Operators can regenerate or revoke it from the
+dashboard. Revoking does not block sharing: the next call creates a new link,
+and the old one stays invalid. In port mode the link uses the origin your MCP client connected to,
+so connect through an address the recipient can open.
 
 ### `get_environment_info`
 
@@ -8287,7 +8368,7 @@ the environment's host from its own origin.
 
 ### `connect_link`
 
-Create a one-time browser sign-in link for an environment. Redirect a person's
+Create a browser sign-in link for an environment. Redirect a person's
 browser to the returned URL — or hand it to them to click — and they land in
 Odoo already signed in as the chosen user, with no password and no cookie
 handling on the caller's side. This is the building block for an "Open as
@@ -8301,7 +8382,8 @@ text content):
 | `url` | The redirect target: `https://<environment-host>/oduflow-connect?token=…` |
 | `login`, `uid` | The user the link signs in as, resolved when the link is created |
 | `env_name` | The environment |
-| `expires_in` | Lifetime of the link in seconds (300) |
+| `expires_in` | Configured lifetime in seconds (0 for no time limit) |
+| `max_uses` | Configured number of successful sign-ins (0 for unlimited) |
 | `note` | Empty unless something needs saying — the environment was stopped and has been started |
 
 ```json
@@ -8311,6 +8393,7 @@ text content):
   "login": "admin",
   "uid": 2,
   "expires_in": 300,
+  "max_uses": 1,
   "note": ""
 }
 ```
@@ -8326,10 +8409,20 @@ Lock: environment.
 `user`
 :   *str · default empty* — The user to sign in as: a login (e.g. `"jane@acme.com"`) or a numeric id. Empty means the database's administrator, found through its `base.user_admin` record, so it keeps working when the administrator's login has been changed from `admin` to an email address. Passing `"admin"` looks up that literal login.
 
+`expires_in`
+:   *int · default 300* — Seconds from creation. Use 0 for no time limit.
+
+`max_uses`
+:   *int · default 1* — Number of successful sign-ins. Use 0 for unlimited uses.
+
+Both arguments accept non-negative integers. For example, `expires_in=3600`
+and `max_uses=0` allow repeated sign-ins for one hour. Setting both to 0
+allows repeated sign-ins until Oduflow restarts or the grant becomes invalid.
+
 **What the link does**
 
-- It works **once**, only on **that environment's host**, and for **five
-  minutes**.
+- It works only on **that environment's host**. By default it allows **one
+  sign-in within five minutes**.
 - **Nothing is minted until it is used.** The link carries only who to sign in
   as; the Odoo session is created when a browser redeems it. A link nobody
   opens leaves no session behind.
@@ -8340,13 +8433,13 @@ Lock: environment.
   browser driven by automation (`navigator.webdriver`) is shown the same page
   but has to press **Continue** itself. The protection ends there: a scanner
   that opens links in a full browser, runs the page's script and does not
-  report itself as automated continues exactly like a person, and uses the
-  link up.
+  report itself as automated continues exactly like a person, and spends
+  one use.
 - **A busy or stopped environment does not cost the link.** If another
   operation holds the environment when the link is opened, the page says so
-  and retries every few seconds until the link expires. A stopped environment
-  is started, and the browser is sent on once Odoo answers. The link is spent
-  only by a successful sign-in; if the environment or the user has been deleted
+  and retries every few seconds while the link is valid. A stopped environment
+  is started, and the browser is sent on once Odoo answers. Only a successful sign-in
+  counts toward the limit; if the environment or the user has been deleted
   in the meantime, the page says the link can no longer be used. Any other
   failure keeps the link and offers a retry; the page does not say what went
   wrong — its reader may be anyone holding the link — and the reason is in the
@@ -8374,8 +8467,8 @@ yourself.
 - An agent should give a person a way into the environment it just prepared,
   as a specific user, without sharing a password.
 
-!!! warning "The link is a bearer credential until it is used"
-    Anyone who opens it within five minutes is signed in as that user, so pass
+!!! warning "The link is a bearer credential while valid"
+    Anyone who redeems a valid link is signed in as that user, so pass
     it only to the person it is for. Oduflow keeps it out of its own log: the
     tool-call log line and the HTTP access log both show the URL with the
     token masked. Like `connect_as_user`, the tool grants no new privilege:
@@ -11041,6 +11134,46 @@ By default Oduflow uses **port mode**: each environment gets a dedicated host po
 
 For production-like access with HTTPS, Oduflow can deploy a **Traefik** reverse proxy that gives every environment its own subdomain with an automatically issued Let's Encrypt certificate.
 
+## Access from the Docker host
+
+With Docker Engine 28.0.0 or later and the default bridge network isolation,
+Traefik development environments also publish Odoo's HTTP port on the Docker
+host's IPv4 loopback interface. An agent running on that host can use the local
+URL for HTTP requests or browser tests even when the public tunnel is offline.
+When the server version is older or cannot be verified, create, update and
+recreate use the public Traefik URL alone and allocate no new loopback port.
+[Docker Engine documentation](https://docs.docker.com/engine/network/port-publishing/#publishing-ports)
+
+For example, the same environment can have a public URL of
+`https://feature.dev.example.com` and a local URL of
+`http://127.0.0.1:50023`. The API returns `url`, `local_url` and the numeric
+`local_port`. MCP reports both URLs. The dashboard shows the port next to the
+public link. Click the port to copy its number.
+
+The host port comes from the team's `port_range` and stays assigned across
+stop/start, updates, renames and recreation. Deletion frees it. Size the range
+for the number of development environments, including stopped ones. For an
+environment created before loopback publication was introduced, run
+`update_environment` to add the binding while keeping its database and
+filestore. An update or recreate checks port availability before stopping the
+existing environment. If the fixed port is busy or the range is exhausted,
+the operation stops before teardown. If the port becomes busy during startup
+after that check, the replacement starts with its public Traefik URL alone and
+the operation reports a warning.
+
+Odoo uses the public URL for links such as password resets, including after a
+local administrator login. Oduflow freezes the public `web.base.url` and
+updates the value it manages when the public route changes. An administrator
+can pin a different canonical URL by setting `web.base.url` and
+`web.base.url.freeze` in Odoo's system parameters.
+
+Browsers share the `session_id` cookie across all ports on `127.0.0.1` in one
+profile. Signing in to a second environment can replace the first
+environment's session cookie. Use a separate browser context or profile for
+each local environment, or a separate cookie jar for each HTTP client session.
+The distinct public Traefik hostnames also allow simultaneous sessions within
+one browser profile.
+
 ## Setup
 
 1. **Configure a wildcard DNS record.** Point `*.dev.example.com` to your server's IP address:
@@ -11310,7 +11443,7 @@ With `tls = false` Traefik:
 - Does **not** redirect HTTP→HTTPS and does **not** request Let's Encrypt certificates (`acme_email` is not required).
 - Routes by the same `Host` rules as before, so each environment keeps its own subdomain.
 
-Point the tunnel at the server's port 80 and route the wildcard hostname to it (e.g. `*.dev.example.com → http://localhost:80`). Cloudflare provides the certificate and forwards requests over HTTP; the tunnel sets `X-Forwarded-Proto: https`. On the `web` entrypoint Oduflow enables `forwardedHeaders.insecure` so Traefik passes those headers through (by default Traefik would overwrite `X-Forwarded-Proto` with the plain-HTTP connection scheme), letting Oduflow see the request as secure — the dashboard's session cookie stays `Secure` and every environment/service URL Oduflow reports is still `https://…`. Because this entrypoint trusts all forwarded headers, expose port 80 **only** to the tunnel, not to the public internet.
+Point the tunnel at the server's port 80 and route the wildcard hostname to it (e.g. `*.dev.example.com → http://localhost:80`). Cloudflare provides the certificate and forwards requests over HTTP; the tunnel sets `X-Forwarded-Proto: https`. On the `web` entrypoint Oduflow enables `forwardedHeaders.insecure` so Traefik passes those headers through (by default Traefik would overwrite `X-Forwarded-Proto` with the plain-HTTP connection scheme), letting Oduflow see the request as secure — the dashboard's session cookie stays `Secure` and every public environment/service URL Oduflow reports is still `https://…`. Because this entrypoint trusts all forwarded headers, expose port 80 **only** to the tunnel, not to the public internet.
 
 > **Changing `tls` on a running deployment recreates Traefik but not your environments.** Each environment and service bakes its Traefik routing labels in at creation time — `entrypoints=websecure` (with Let's Encrypt) when `tls = true`, `entrypoints=web` when `tls = false`. Restarting Oduflow recreates the Traefik container in the new mode, but pre-existing environments and services keep their old labels: after the switch their routers point at an entrypoint that no longer matches, so they become unreachable until **recreated** (or, going `false → true`, get caught by the HTTP→HTTPS redirect). Treat `tls` as a deploy-time choice; if you must flip it on a live server, recreate the existing environments and services afterwards. The default is `tls = true` (Traefik terminates TLS with Let's Encrypt, as described above).
 
@@ -11332,7 +11465,7 @@ public_scheme = "http"   # no TLS anywhere: hand out http:// links
 hostname = "dev.example.com"
 ```
 
-`public_scheme` sets the scheme of every URL Oduflow reports; it defaults to
+`public_scheme` sets the scheme of every public URL Oduflow reports; it defaults to
 `https` in traefik mode and `http` in port mode, and is independent of `tls`
 (which only decides whether *Traefik* terminates TLS). It also switches off
 `forwardedHeaders.insecure` on the `web` entrypoint: with no trusted terminator
@@ -11371,7 +11504,7 @@ public_scheme = "https"                 # its links are https://
 
 Point the tunnel at the server's port 80 for the second team's hostnames
 (e.g. `dev.example.com` and `*.dev.example.com → http://localhost:80`); the
-first team's clients resolve its hostname to the server directly. Every URL
+first team's clients resolve its hostname to the server directly. Every public URL
 Oduflow hands out — dashboard links, MCP endpoints, environment and service
 URLs — uses each team's resolved scheme. No `acme_email` is involved: with
 `tls = false` Traefik never talks to Let's Encrypt, and the tunnel's
@@ -11847,6 +11980,9 @@ Open **More → Share UI** on an environment card and Oduflow mints
 ```
 https://your-server.com/env/<env>?key=<share-secret>
 ```
+
+On the full team `/mcp` endpoint,
+[`share_environment`](mcp-tools.md#share_environment) returns the same link.
 
 Opening it trades the key for a signed, HTTP-only, SameSite=Strict cookie and
 moves on to the clean `/env/<env>`, so the key does not linger in the address

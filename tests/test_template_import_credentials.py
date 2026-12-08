@@ -266,6 +266,8 @@ def _patch_import(monkeypatch, *, reload_fails=False):
     monkeypatch.setattr("oduflow.docker_ops.client.get_client", lambda: MagicMock())
     monkeypatch.setattr(system_ops, "_db_exists", lambda *a, **k: False)
     monkeypatch.setattr(system_ops, "check_db_quota", lambda *a, **k: None)
+    monkeypatch.setattr(system_ops, "_discard_import_database", lambda *a, **k: None)
+    monkeypatch.setattr(system_ops, "_exec_sql", lambda *a, **k: "")
     monkeypatch.setattr(
         "oduflow.docker_ops.env_ops.remount_template_overlays",
         lambda *a, **k: _remount(),
@@ -279,22 +281,21 @@ def _patch_import(monkeypatch, *, reload_fails=False):
     if reload_fails:
         monkeypatch.setattr(
             system_ops,
-            "reload_template",
+            "restore_import_database",
             MagicMock(side_effect=RuntimeError("restore blew up")),
         )
     else:
         monkeypatch.setattr(
             system_ops,
-            "reload_template",
+            "restore_import_database",
             MagicMock(
-                return_value={"template_db": "tpl", "restore_seconds": 0.1},
+                return_value={
+                    "template_db": "tpl",
+                    "manifest": {"version": "18.0.1.0", "major_version": "18.0"},
+                    "restore_seconds": 0.1,
+                },
             ),
         )
-    monkeypatch.setattr(
-        system_ops,
-        "_read_template_manifest_from_db",
-        lambda *a, **k: {"version": "18.0.1.0", "major_version": "18.0"},
-    )
     return seen
 
 

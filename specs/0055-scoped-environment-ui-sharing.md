@@ -139,3 +139,7 @@ power to anyone holding its token.
   rationale were brought in line afterwards.
 - 2026-10-27 — Agent CLI allowed for scoped sessions (own environment only)
   and offered on the shared card.
+- `2260366` (2026-12-07, #400) — the `share_environment` MCP tool lets any caller
+  with full team MCP access mint or read a link, so creating one is no longer
+  operator-only. Regenerate and revoke stay in the dashboard, and scoped
+  sessions and `/mcp/<env>` endpoints still cannot share.

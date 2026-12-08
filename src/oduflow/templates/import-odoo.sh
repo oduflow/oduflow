@@ -19,8 +19,8 @@
 #   --with-enterprise    download Odoo Enterprise into a local extra-addons repo
 #   --with-themes        download Odoo Themes into a local extra-addons repo
 #   --with-extra-addons  add the extra repos (OCA etc.): reachable ones are
-#                        cloned from their origin (stay updatable), private ones
-#                        are downloaded as local extra-addons repos
+#                        cloned from their origin when on a named branch;
+#                        other checkouts are downloaded as local repos
 #
 # Database only (the "Database only" checkbox) skips the filestore entirely —
 # for a dev template the database and addons are usually enough:
@@ -206,6 +206,22 @@ done_chunks=" $(json_field "$STATUS_FILE" '" ".join(d.get("progress",{}).get("fi
 done_addons=" $(json_field "$STATUS_FILE" '" ".join(d.get("progress",{}).get("addons",[]))') "
 done_remote=" $(json_field "$STATUS_FILE" '" ".join(d.get("progress",{}).get("remote_addons",[]))') "
 
+ambiguous_addon_staging() {
+    echo "ERROR: cannot identify the staged addon '$1' safely." >&2
+    echo "       Start a new import from the dashboard with a different template name." >&2
+    exit 5
+}
+
+# Older clients could stage an extra under a name reserved for a standard
+# checkout. That entry would also affect finalization when no addons are requested.
+standard_addons=" $(json_field "$STATUS_FILE" '" ".join(n for n, category in d.get("progress",{}).get("addon_categories",{}).items() if n == category)') "
+for category in enterprise themes; do
+    if [[ "$done_remote" == *" $category "* ]] ||
+       [[ "$done_addons" == *" $category "* && "$standard_addons" != *" $category "* ]]; then
+        ambiguous_addon_staging "$category"
+    fi
+done
+
 # ---- manifest --------------------------------------------------------------
 
 if [ -z "$have_manifest" ]; then
@@ -317,8 +333,8 @@ fi
 # The daily backup holds only the database and filestore; the addons Odoo.sh
 # runs with live on the build filesystem. When asked (--with-*), inspect the
 # running server's --addons-path, classify each entry, and bring over what the
-# image doesn't already ship. Reachable extra repos are announced by their
-# origin (Oduflow clones them, keeping them updatable); everything else is
+# image doesn't already ship. HTTPS extras on named branches are announced by
+# their origin (Oduflow clones them, keeping them updatable); everything else is
 # tarred and streamed as a local (remote-less) extra-addons repo.
 
 detect_addons_path() {
@@ -342,14 +358,14 @@ detect_addons_path() {
     return 1
 }
 
-addon_branch() {  # path -> current branch name (may be empty / "HEAD")
-    git -C "$1" rev-parse --abbrev-ref HEAD 2>/dev/null || true
+addon_branch() {  # path -> named branch, or empty for a detached checkout
+    git -C "$1" symbolic-ref --quiet --short HEAD 2>/dev/null || true
 }
 
 sanitize_addon_name() {  # path -> [a-z0-9_-] name (<=63)
     local raw="$1" rel
     case "$raw" in
-        */src/user/*) rel="${raw##*/src/user/}" ;;
+        "$ADDON_SRC"/user/*) rel="${raw#"$ADDON_SRC"/user/}" ;;
         *) rel="$(basename "$raw")" ;;
     esac
     rel="$(printf '%s' "$rel" | tr '[:upper:]/' '[:lower:]-' | tr -cd 'a-z0-9_-')"
@@ -381,75 +397,199 @@ announce_addon_remote() {  # name origin branch
         -X POST "${API}/addon-remote" >/dev/null
 }
 
-process_addons() {
-    local addons_path="$1"
-    local p base name origin branch
-    local IFS=','
+MISSING_ADDONS=()    # requested addons that could not be found
+ADDON_DISCOVERY_WARNINGS=()
+declare -A EXTRA_PATHS=()
+ADDON_SRC="$HOME/src"
+
+collect_addon_dir() {  # one addons directory (never split on commas)
+    local p="${1%/}"
+    [ -n "$p" ] && [ -d "$p" ] || return 0
+    p="$(cd -- "$p" && pwd -P)" || return 0
+    if [[ "$p" -ef "$ADDON_SRC/odoo/addons" || "$p" -ef "$ADDON_SRC/odoo/odoo/addons" ]]; then
+        return 0  # shipped in the Odoo image
+    fi
+    # Odoo may list the addons/ subdirectory of a checkout. Stage the root,
+    # so a checkout found through either discovery path gets the same name.
+    case "$p" in
+        */addons)
+            if [ -e "${p%/addons}/.git" ] && [ ! -e "$p/.git" ]; then
+                p="${p%/addons}"
+            fi ;;
+    esac
+    if [[ "$p" -ef "$ADDON_SRC/user" || "$p" -ef "$ADDON_SRC/enterprise" ||
+          "$p" -ef "$ADDON_SRC/themes" || "$p" -ef "$ADDON_SRC/enterprise/addons" ||
+          "$p" -ef "$ADDON_SRC/themes/addons" ]]; then
+        return 0
+    fi
+    [ "$WITH_EXTRA" = 0 ] || EXTRA_PATHS["$p"]=1
+}
+
+import_extra_checkout() {  # checkout root, unique addon name
+    local path="$1" name="$2" origin branch
+    origin="$(git -C "$path" remote get-url origin 2>/dev/null || true)"
+    branch="$(addon_branch "$path")"
+    if [[ "$origin" == https://* && -n "$branch" ]]; then
+        if [[ "$done_remote" == *" $name "* ]]; then
+            echo ">> extra '$name': already announced, skipping"
+            return 0
+        fi
+        echo ">> extra '$name': from remote $origin @ $branch"
+        announce_addon_remote "$name" "$origin" "$branch" \
+            || { echo "ERROR: failed to announce extra repo '$name'." >&2; exit 5; }
+    else
+        # A detached submodule's files reflect the superproject's pinned commit.
+        # A previously announced remote alone can be replaced by this archive.
+        if [[ "$done_addons" == *" $name "* ]]; then
+            [[ "$done_remote" != *" $name "* ]] || ambiguous_addon_staging "$name"
+            echo ">> extra '$name': already uploaded, skipping"
+            return 0
+        fi
+        echo ">> extra '$name': uploading checkout files"
+        upload_addon_files "$path" "$name" "$branch" "extra" \
+            || { echo "ERROR: failed to upload extra repo '$name'." >&2; exit 5; }
+    fi
+}
+
+import_extra_checkouts() {
+    [ "${#EXTRA_PATHS[@]}" -gt 0 ] || return 0
+    local path name base digest suffix attempt
+    local -a paths=()
+    local -A bases=() counts=() used=([enterprise]=1 [themes]=1)
+    while IFS= read -r -d '' path; do
+        base="$(sanitize_addon_name "$path")"
+        [ -n "$base" ] || continue
+        paths+=("$path")
+        bases["$path"]="$base"
+        counts["$base"]=$(( ${counts[$base]:-0} + 1 ))
+        used["$base"]=1
+    done < <(printf '%s\0' "${!EXTRA_PATHS[@]}" | LC_ALL=C sort -z)
+
+    # Reserve every natural name before generating alternatives. If multiple
+    # paths share a natural name, none can safely claim an archive staged there.
+    for base in "${!counts[@]}"; do
+        case "$base" in enterprise|themes) continue ;; esac
+        if [ "${counts[$base]}" -gt 1 ] &&
+           [[ "$done_addons" == *" $base "* || "$done_remote" == *" $base "* ]]; then
+            ambiguous_addon_staging "$base"
+        fi
+    done
+    for path in "${paths[@]}"; do
+        base="${bases[$path]}"
+        name="$base"
+        if [[ "$base" == enterprise || "$base" == themes || "${counts[$base]}" -gt 1 ]]; then
+            digest="$(printf '%s' "${path#"$ADDON_SRC"/}" | sha256sum)"
+            suffix="-${digest:0:12}"
+            name="${base:0:63-${#suffix}}${suffix}"
+            attempt=0
+            while [[ -n "${used[$name]:-}" ]]; do
+                attempt=$((attempt + 1))
+                suffix="-${digest:0:12}-$attempt"
+                name="${base:0:63-${#suffix}}${suffix}"
+            done
+            used["$name"]=1
+        fi
+        import_extra_checkout "$path" "$name"
+    done
+}
+
+has_addon_modules() {  # a module directly under the checkout or under addons/
+    local m
+    for m in "$1"/*/__manifest__.py "$1"/*/__openerp__.py \
+             "$1"/addons/*/__manifest__.py "$1"/addons/*/__openerp__.py; do
+        [ -f "$m" ] && return 0
+    done
+    return 1
+}
+
+import_extra_submodules() {
+    # Odoo.sh checks extra repos out as git submodules of the user repo and
+    # puts each one holding modules on the addons-path. Without a detectable
+    # addons-path, find those submodule roots (a nested .git) directly.
+    local user="$ADDON_SRC/user" gitdir dir found=0
+    if [ ! -d "$user" ]; then
+        echo ">> WARNING: $user not found; skipping extra addon repositories." >&2
+        MISSING_ADDONS+=("extra addon repositories ($user not found)")
+        return 0
+    fi
+    while IFS= read -r -d '' gitdir; do
+        if [ -z "$gitdir" ]; then
+            ADDON_DISCOVERY_WARNINGS+=("incomplete checkout traversal under $user (find failed)")
+            break
+        fi
+        dir="${gitdir%/.git}"
+        has_addon_modules "$dir" || continue
+        found=1
+        collect_addon_dir "$dir"
+    done < <(find "$user" -mindepth 2 -name .git -prune -print0 2>/dev/null || printf '\0')
+    if [ "$found" = 0 ] && [ "${#ADDON_DISCOVERY_WARNINGS[@]}" = 0 ]; then
+        echo ">> extra: no addon submodules found under $user"
+    fi
+}
+
+inspect_registered_submodules() {
+    local repo="$1" record path prefix
+    # A missing submodule directory can still resolve to the parent Git repo.
+    if ! prefix="$(git -C "$repo" rev-parse --show-prefix 2>/dev/null)" || [ -n "$prefix" ]; then
+        return 1
+    fi
+    while IFS= read -r -d '' record; do
+        if [ -z "$record" ]; then
+            ADDON_DISCOVERY_WARNINGS+=("could not list registered submodules in $repo")
+            break
+        fi
+        [[ "$record" == "160000 "*$' 0\t'* ]] || continue
+        path="$repo/${record#*$'\t'}"
+        if ! inspect_registered_submodules "$path"; then
+            ADDON_DISCOVERY_WARNINGS+=("submodule $path unavailable for inspection")
+        fi
+    done < <(git -C "$repo" ls-files --stage -z 2>/dev/null || printf '\0')
+}
+
+import_addons() {
+    local addons_path category dir branch p
     local -a paths
-    read -ra paths <<< "$addons_path"
-    for p in "${paths[@]}"; do
-        p="${p%/}"
-        [ -n "$p" ] && [ -d "$p" ] || continue
-        case "$p" in
-            */src/odoo/addons|*/src/odoo/odoo/addons) continue ;;  # in the image
-            */src/user) continue ;;                                # customer's own repo
-            */src/enterprise)
-                [ "$WITH_ENTERPRISE" = 1 ] || continue
-                name="enterprise"; branch="$(addon_branch "$p")"
-                if [[ "$done_addons" == *" $name "* ]]; then
-                    echo ">> enterprise: already uploaded, skipping"; continue
-                fi
-                echo ">> enterprise: uploading ($(du -sh "$p" 2>/dev/null | cut -f1))"
-                upload_addon_files "$p" "$name" "$branch" "enterprise" \
-                    || { echo "ERROR: failed to upload enterprise addons." >&2; exit 5; }
-                ;;
-            */src/themes)
-                [ "$WITH_THEMES" = 1 ] || continue
-                name="themes"; branch="$(addon_branch "$p")"
-                if [[ "$done_addons" == *" $name "* ]]; then
-                    echo ">> themes: already uploaded, skipping"; continue
-                fi
-                echo ">> themes: uploading ($(du -sh "$p" 2>/dev/null | cut -f1))"
-                upload_addon_files "$p" "$name" "$branch" "themes" \
-                    || { echo "ERROR: failed to upload themes." >&2; exit 5; }
-                ;;
-            *)
-                [ "$WITH_EXTRA" = 1 ] || continue
-                name="$(sanitize_addon_name "$p")"
-                [ -n "$name" ] || continue
-                origin="$(git -C "$p" remote get-url origin 2>/dev/null || true)"
-                branch="$(addon_branch "$p")"
-                case "$origin" in
-                    https://*)
-                        if [[ "$done_remote" == *" $name "* ]]; then
-                            echo ">> extra '$name': already announced, skipping"; continue
-                        fi
-                        echo ">> extra '$name': from remote $origin @ ${branch:-?}"
-                        announce_addon_remote "$name" "$origin" "$branch" \
-                            || { echo "ERROR: failed to announce extra repo '$name'." >&2; exit 5; }
-                        ;;
-                    *)
-                        if [[ "$done_addons" == *" $name "* ]]; then
-                            echo ">> extra '$name': already uploaded, skipping"; continue
-                        fi
-                        echo ">> extra '$name': uploading files (origin: ${origin:-none})"
-                        upload_addon_files "$p" "$name" "$branch" "extra" \
-                            || { echo "ERROR: failed to upload extra repo '$name'." >&2; exit 5; }
-                        ;;
-                esac
-                ;;
+    ADDON_SRC="$(cd -- "$HOME/src" 2>/dev/null && pwd -P)" || ADDON_SRC="$HOME/src"
+    if [ "$WITH_EXTRA" = 1 ]; then
+        inspect_registered_submodules "$ADDON_SRC/user" || true
+    fi
+    addons_path="$(detect_addons_path || true)"
+    if [ -n "$addons_path" ]; then
+        IFS=',' read -ra paths <<< "$addons_path"
+        for p in "${paths[@]}"; do
+            collect_addon_dir "$p"
+        done
+    elif [ "$WITH_EXTRA" = 1 ]; then
+        # Some builds hide the daemon arguments and omit addons_path in odoo.conf.
+        echo ">> addons-path not found; looking for extra repos under ~/src/user"
+        import_extra_submodules
+    fi
+    import_extra_checkouts
+
+    # Enterprise and themes always live at a predictable place on Odoo.sh.
+    for category in enterprise themes; do
+        case "$category" in
+            enterprise) [ "$WITH_ENTERPRISE" = 1 ] || continue ;;
+            themes) [ "$WITH_THEMES" = 1 ] || continue ;;
         esac
+        dir="$ADDON_SRC/$category"
+        if [[ "$done_addons" == *" $category "* ]]; then
+            echo ">> $category: already uploaded, skipping"
+        elif [ -d "$dir" ]; then
+            dir="$(cd -- "$dir" && pwd -P)"
+            branch="$(addon_branch "$dir")"
+            echo ">> $category: uploading ($(du -sh "$dir" 2>/dev/null | cut -f1))"
+            upload_addon_files "$dir" "$category" "$branch" "$category" \
+                || { echo "ERROR: failed to upload $category addons." >&2; exit 5; }
+        else
+            echo ">> WARNING: $dir not found; skipping $category." >&2
+            MISSING_ADDONS+=("$category ($dir not found)")
+        fi
     done
 }
 
 if [ "$WITH_ENTERPRISE" = 1 ] || [ "$WITH_THEMES" = 1 ] || [ "$WITH_EXTRA" = 1 ]; then
-    ADDONS_PATH="$(detect_addons_path || true)"
-    if [ -z "$ADDONS_PATH" ]; then
-        echo ">> WARNING: could not determine the Odoo addons-path; skipping addon download." >&2
-        echo "   (the database and filestore import continues normally)" >&2
-    else
-        process_addons "$ADDONS_PATH"
-    fi
+    import_addons
 fi
 
 # ---- finalize --------------------------------------------------------------
@@ -498,3 +638,17 @@ if warnings:
         action = warning.get("action") or "warning"
         reason = warning.get("reason") or "No reason reported."
         print("   WARNING:", name, "—", action, "—", reason)' "$RESULT_FILE"
+
+if [ "${#MISSING_ADDONS[@]}" -gt 0 ]; then
+    echo ">> WARNING: requested addons were NOT imported:"
+    for missing in "${MISSING_ADDONS[@]}"; do
+        echo "   - $missing"
+    done
+fi
+
+if [ "${#ADDON_DISCOVERY_WARNINGS[@]}" -gt 0 ]; then
+    echo ">> WARNING: extra addon discovery was incomplete:"
+    for warning in "${ADDON_DISCOVERY_WARNINGS[@]}"; do
+        echo "   - $warning"
+    done
+fi

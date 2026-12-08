@@ -20,7 +20,7 @@ logger = logging.getLogger("oduflow")
 TRACE: bool = False
 
 DEFAULT_AGENT_IMAGE = "oduist/oduflow-coder:0.4.1"
-DEFAULT_POSTGRES_IMAGE = "postgres:16"
+DEFAULT_POSTGRES_IMAGE = "pgvector/pgvector:0.8.7-pg16-trixie"
 _LEGACY_AGENT_IMAGE = "oduist/oduflow-coder:latest"
 # Retired keys already reported: settings are re-parsed for every console
 # validation and live apply, and one warning per process is enough.
@@ -250,6 +250,10 @@ class TeamSettings:
     # mix teams reached over plain HTTP (e.g. LAN) with teams fronted by an
     # upstream TLS terminator such as a Cloudflare tunnel (https).
     public_scheme_setting: str = ""
+    # Per-team override of [lifecycle].auto_stop_hours; None inherits the
+    # global value, 0 disables auto-stop for this team only. Read the resolved
+    # value via :meth:`Settings.auto_stop_hours_for`, not this field.
+    auto_stop_hours: int | None = None
 
     @property
     def workspaces_dir(self) -> str:
@@ -657,6 +661,21 @@ class Settings:
         """
         return team.public_scheme_setting or self.public_scheme
 
+    def auto_stop_hours_for(self, team: TeamSettings) -> int:
+        """Resolved idle hours before one team's environments are auto-stopped.
+
+        A ``[team.X] auto_stop_hours`` overrides the global ``[lifecycle]``
+        value; ``0`` (either level) disables auto-stop.
+        """
+        if team.auto_stop_hours is not None:
+            return team.auto_stop_hours
+        return self.auto_stop_hours
+
+    @property
+    def auto_stop_enabled(self) -> bool:
+        """True when any team resolves to a positive auto-stop threshold."""
+        return any(self.auto_stop_hours_for(t) > 0 for t in self.teams.values())
+
     @property
     def any_public_scheme_https(self) -> bool:
         """Whether any team's resolved public scheme is https.
@@ -772,6 +791,10 @@ class Settings:
             if team.db_quota_gb < 0 or team.disk_quota_gb < 0:
                 raise ValueError(
                     f"Team '{team.team_id}': quotas must be >= 0 (0 disables)"
+                )
+            if team.auto_stop_hours is not None and team.auto_stop_hours < 0:
+                raise ValueError(
+                    f"Team '{team.team_id}': auto_stop_hours must be >= 0 (0 disables)"
                 )
             if team.environment_slots < 0:
                 raise ValueError(
@@ -1217,6 +1240,9 @@ class Settings:
                 public_scheme_setting=str(team_cfg.get("public_scheme", ""))
                 .strip()
                 .lower(),
+                auto_stop_hours=_optional_team_hours(
+                    team_id, "auto_stop_hours", team_cfg.get("auto_stop_hours")
+                ),
             )
 
         # Parse static extra routes ([route.<name>] → host + upstream url).
@@ -1305,6 +1331,18 @@ class Settings:
             toml_path=path,
             teams=teams,
         )
+
+
+def _optional_team_hours(team_id: str, key: str, value: Any) -> int | None:
+    """Parse an optional per-team hour count; absent means "use the global"."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(
+            f"Team '{team_id}': {key} must be a whole number of hours "
+            f"(0 disables), got {value!r}"
+        )
+    return value
 
 
 def _parse_image_registry_section(

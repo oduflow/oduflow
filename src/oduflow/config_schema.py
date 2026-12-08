@@ -160,7 +160,7 @@ class Group:
 
 def _lifecycle_off_at_boot(s: Settings) -> bool:
     return (
-        s.auto_stop_hours <= 0 and s.auto_delete_hours <= 0 and s.prod_purge_hours <= 0
+        not s.auto_stop_enabled and s.auto_delete_hours <= 0 and s.prod_purge_hours <= 0
     )
 
 
@@ -169,7 +169,7 @@ def _ui_auth_off_at_boot(s: Settings) -> bool:
 
 
 _PUBLIC_SCHEME_HELP = (
-    "Scheme of every URL the server hands out. Empty derives it from the routing "
+    "Scheme of public URLs the server hands out. Empty derives it from the routing "
     "mode (https with Traefik, http in port mode). Set http only when nothing "
     "terminates TLS in front of a tls = false deployment."
 )
@@ -402,7 +402,8 @@ GROUPS: tuple[Group, ...] = (
                 "auto_stop_hours",
                 "int",
                 "Auto-stop after (hours idle)",
-                "Stop idle environments. Non-destructive.",
+                "Stop idle environments. Non-destructive. A team can override "
+                "it with its own Auto-stop value.",
                 default=48,
                 minimum=0,
                 apply=LIVE,
@@ -850,6 +851,18 @@ GROUPS: tuple[Group, ...] = (
                 minimum=0,
                 note="Applied on restart; setting 0 does not lift an existing "
                 "kernel limit.",
+            ),
+            Field(
+                "auto_stop_hours",
+                "int",
+                "Auto-stop after (hours idle)",
+                "Per-team override of the Lifecycle auto-stop; empty = global, "
+                "0 = never auto-stop this team's environments.",
+                default=None,
+                minimum=0,
+                apply=LIVE,
+                restart_if=_lifecycle_off_at_boot,
+                placeholder="Global Lifecycle value",
             ),
             Field(
                 "public_scheme",

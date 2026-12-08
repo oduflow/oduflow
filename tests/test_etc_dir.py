@@ -260,6 +260,10 @@ def _absent_client():
 
 class TestContainerMounts:
     @pytest.fixture(autouse=True)
+    def _skip_collation_io(self, monkeypatch):
+        monkeypatch.setattr(system_ops, "_admit_pg_container", MagicMock())
+
+    @pytest.fixture(autouse=True)
     def _poison_module_global(self):
         # If any consumer still asked the module-level probe instead of the
         # Settings value, this is the path it would get.

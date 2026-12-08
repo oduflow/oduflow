@@ -8,6 +8,7 @@ import docker
 from docker import DockerClient
 from oduflow.docker_ops.system_ops import _exec_sql
 from oduflow.env_credentials import MissingCredentialsError, load_credentials
+from oduflow.fsutil import read_tenant_file
 from oduflow.naming import get_db_name, get_repo_path, get_resource_name
 from oduflow.odoo_version import major_from_container_labels
 from oduflow.settings import Settings, TeamSettings
@@ -27,6 +28,14 @@ def _detect_odoo_major_from_container(
     return major_from_container_labels(container, image_label)
 
 
+def _read_script(path: str, tenant_root: str) -> str:
+    """Read a sanitize script, refusing to follow one out of a tenant tree."""
+    if not tenant_root:
+        with open(path, encoding="utf-8") as handle:
+            return handle.read()
+    return read_tenant_file(path, tenant_root)
+
+
 def _run_scripts_from_dir(
     sanitize_dir: str,
     label: str,
@@ -37,8 +46,19 @@ def _run_scripts_from_dir(
     env_name: str,
     *,
     runner: Any = None,
+    tenant_root: str = "",
 ) -> list[str]:
     """Run .sql and .py sanitization scripts from a directory.
+
+    *tenant_root* is the tree the scripts must stay inside when the directory
+    belongs to a tenant — a repository checkout. A ``.py`` script's whole text
+    becomes the argument of ``python3 -c`` inside the tenant's own container,
+    where another script of the same repository can read it off the process
+    arguments, so a link out of the checkout would hand the tenant any file
+    the host account can read. Links *within* the tree stay legal: an
+    environment folder pointing at ``../_steps/wipe.sql`` is the documented
+    way to share a step. Empty for the team-level directory, which the team
+    administrator owns and the tenant cannot write.
 
     Returns a list of human-readable log lines.
     """
@@ -93,8 +113,7 @@ def _run_scripts_from_dir(
     for sql_file in sql_files:
         name = os.path.basename(sql_file)
         try:
-            with open(sql_file) as f:
-                sql = f.read().strip()
+            sql = _read_script(sql_file, tenant_root).strip()
             if not sql:
                 continue
             # The scoped role confines SQL, but psql itself interprets
@@ -140,8 +159,7 @@ def _run_scripts_from_dir(
     for py_file in py_files:
         name = os.path.basename(py_file)
         try:
-            with open(py_file) as f:
-                script = f.read()
+            script = _read_script(py_file, tenant_root)
             exit_code, output = container.exec_run(
                 ["python3", "-c", script],
                 environment={
@@ -185,6 +203,7 @@ def _run_scripts_for_scope(
     env_name: str,
     *,
     runner: Any = None,
+    tenant_root: str = "",
 ) -> list[str]:
     """Run a sanitize directory's scripts, then its env-named subfolder's.
 
@@ -202,7 +221,15 @@ def _run_scripts_for_scope(
     Returns a list of human-readable log lines.
     """
     logs = _run_scripts_from_dir(
-        sanitize_dir, label, client, settings, team, env_db, env_name, runner=runner
+        sanitize_dir,
+        label,
+        client,
+        settings,
+        team,
+        env_db,
+        env_name,
+        runner=runner,
+        tenant_root=tenant_root,
     )
 
     # Branch-like environment names may contain "/"; their filesystem identity
@@ -238,6 +265,7 @@ def _run_scripts_for_scope(
             env_db,
             env_name,
             runner=runner,
+            tenant_root=tenant_root,
         )
     )
     return logs
@@ -418,6 +446,7 @@ def sanitize_environment(
                 env_db,
                 env_name,
                 runner=runner,
+                tenant_root=repo_path,
             )
         )
 
@@ -432,6 +461,7 @@ def sanitize_environment(
             env_db,
             env_name,
             runner=runner,
+            tenant_root=repo_path,
         )
     )
 

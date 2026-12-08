@@ -13,12 +13,60 @@ from oduflow.naming import redact_url_credentials, sanitize_repo_url
 
 logger = logging.getLogger("oduflow")
 
-# Base env for git operations (no credentials — just disables interactive prompts)
+# Config git must not accept from the repository it is run in. Oduflow runs
+# git on the host, as the account it was started with (root by default),
+# inside a checkout whose working tree a tenant can write. Git honours that
+# repository's own config, and several of its keys name a program to execute.
+#
+# GIT_CONFIG_COUNT entries are applied "as if provided with -c", which
+# outranks every configuration file, so these win over anything planted in
+# .git/config. They are the second layer under the read-only .git mount
+# (docker_ops.env_ops.add_repo_git_mount), not a replacement for it: local
+# config has too many ways to name a program for a deny-list to be the whole
+# answer.
+_HARDENED_GIT_CONFIG: tuple[tuple[str, str], ...] = (
+    # No hook of the repository ever runs; checkout would run post-checkout.
+    ("core.hooksPath", "/dev/null"),
+    # core.fsmonitor names a program git starts on almost any command.
+    ("core.fsmonitor", "false"),
+    # An "ext::<command>" remote URL runs that command as the transport.
+    ("protocol.ext.allow", "never"),
+)
+
+
+def git_config_env(*extra: tuple[str, str]) -> dict[str, str]:
+    """The ``GIT_CONFIG_*`` variables for the hardening plus *extra* entries.
+
+    One builder so that a caller adding a setting cannot drop the hardening by
+    overwriting ``GIT_CONFIG_KEY_0``, which is what a hand-written count
+    invites.
+    """
+    pairs = (*_HARDENED_GIT_CONFIG, *extra)
+    env = {"GIT_CONFIG_COUNT": str(len(pairs))}
+    for index, (key, value) in enumerate(pairs):
+        env[f"GIT_CONFIG_KEY_{index}"] = key
+        env[f"GIT_CONFIG_VALUE_{index}"] = value
+    return env
+
+
+# Base env for git operations (no credentials — just disables interactive
+# prompts, and refuses the repository's own exec gadgets)
 _GIT_BASE_ENV = {
     **os.environ,
     "GIT_TERMINAL_PROMPT": "0",
     "HOME": os.environ.get("HOME", "/root"),
+    **git_config_env(),
 }
+
+
+def base_git_env() -> dict[str, str]:
+    """The host git environment for a call that needs no credentials.
+
+    Local-only commands (``rev-parse``, ``archive``) still run inside a
+    tenant's checkout, so they need the hardening even though they never reach
+    a remote.
+    """
+    return dict(_GIT_BASE_ENV)
 
 
 def git_env_for_team(cred_file: str, ssh_dir: str = "") -> dict[str, str]:
@@ -38,9 +86,7 @@ def git_env_for_team(cred_file: str, ssh_dir: str = "") -> dict[str, str]:
     """
     return {
         **_GIT_BASE_ENV,
-        "GIT_CONFIG_COUNT": "1",
-        "GIT_CONFIG_KEY_0": "credential.helper",
-        "GIT_CONFIG_VALUE_0": f"store --file {cred_file}",
+        **git_config_env(("credential.helper", f"store --file {cred_file}")),
         "GIT_SSH_COMMAND": team_ssh_command(
             ssh_dir or os.path.join(os.path.dirname(cred_file), "ssh")
         ),

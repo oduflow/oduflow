@@ -8,6 +8,8 @@ crash mid-write can never leave a truncated file behind.
 
 A filestore is the other kind of tree handled here: its tenant can write to
 it, so Oduflow copies it without following the links in it (copy_tenant_tree).
+A repository checkout is the same kind of tree, read rather than copied:
+read_tenant_file refuses to leave it.
 """
 
 from __future__ import annotations
@@ -18,6 +20,116 @@ import shutil
 import stat
 from collections.abc import Callable
 from typing import Any
+
+from oduflow.errors import FlowError
+
+# A tenant-written config file is a few lines; nothing Oduflow reads out of a
+# checkout is large. The cap is what keeps the read bounded: a sparse regular
+# file costs the tenant no disk and no quota (``truncate -s 100G
+# .oduflow/apt_packages.txt``) but would otherwise be pulled into the host
+# process whole, taking the server — every team's server — down with it.
+MAX_TENANT_FILE_BYTES = 4 * 1024 * 1024
+
+
+class TenantPathError(FlowError):
+    """A path under a tenant-writable tree does not resolve inside it.
+
+    A :class:`~oduflow.errors.FlowError` because the message is written to be
+    shown: it names the path the tenant asked for and nothing about what it
+    resolved to, so the tool and dashboard layers may surface it instead of
+    masking it as an internal error.
+    """
+
+
+def read_tenant_file(path: str, root: str) -> str:
+    """Read *path* from the tenant-writable tree *root*, or refuse.
+
+    Oduflow reads a handful of files out of a repository checkout —
+    ``.oduflow/apt_packages.txt``, ``.oduflow/odoo.conf``, the sanitize
+    scripts — and hands what it read to the tenant: as ``apt-get`` arguments
+    whose output is returned, as a conf copied into the container, as the
+    argument of ``python3 -c``. The host runs as the account Oduflow was
+    started with, usually root, so a link the tenant left in the checkout
+    (``.oduflow/apt_packages.txt -> /srv/oduflow/oduflow.toml``, or to another
+    team's ``env_credentials.json``) would be read with that account's reach
+    and delivered straight back. ``specs/0013`` states the invariant this
+    keeps: a tenant's files are never followed off its own tree.
+
+    A link *inside* the tree stays legal, and is used — a sanitize folder
+    points at shared steps with ``10_step.sql -> ../_steps/wipe.sql``. What is
+    refused is a target outside *root*, and anything that is not a regular
+    file (a FIFO would block, a device would return a disk).
+
+    The check cannot be done before the open and then trusted: the tenant can
+    swap the path in between. So the file is opened first and the open
+    descriptor is what gets verified — on Linux through
+    ``/proc/self/fd/<fd>``, which names the file the descriptor actually
+    holds, and elsewhere by comparing the pre-open realpath, which is all a
+    platform without it allows.
+
+    ``O_NONBLOCK`` is what makes "refuse a FIFO" possible at all: opening one
+    for reading otherwise blocks until a writer appears, so the refusal below
+    would never be reached and a named pipe in the checkout would hang the
+    create. On a regular file the flag does nothing.
+
+    Raises :class:`TenantPathError` with a message safe to show the tenant —
+    it names the path it was asked for, relative to the checkout, and never
+    the target it resolved to nor where the checkout lives on the host.
+    """
+    resolved_root = os.path.realpath(root)
+    shown = _relative_to(path, root)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    except OSError as exc:
+        raise TenantPathError(f"Cannot read '{shown}': {exc.strerror}.") from exc
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise TenantPathError(f"'{shown}' is not a regular file.")
+        actual = _path_of_fd(fd, fallback=path)
+        if not _within(actual, resolved_root):
+            raise TenantPathError(
+                f"'{shown}' resolves outside the repository; a link out of the "
+                "checkout is not followed."
+            )
+        if info.st_size > MAX_TENANT_FILE_BYTES:
+            raise TenantPathError(
+                f"'{shown}' is larger than "
+                f"{MAX_TENANT_FILE_BYTES // (1024 * 1024)} MiB."
+            )
+        with os.fdopen(os.dup(fd), encoding="utf-8", errors="replace") as handle:
+            return handle.read()
+    finally:
+        os.close(fd)
+
+
+def _relative_to(path: str, root: str) -> str:
+    """*path* as the tenant knows it: relative to its checkout when it is in it."""
+    try:
+        relative = os.path.relpath(path, root)
+    except ValueError:
+        return path
+    return path if relative.startswith(os.pardir) else relative
+
+
+def _path_of_fd(fd: int, *, fallback: str) -> str:
+    """The path *fd* actually holds, as the platform can tell it."""
+    try:
+        return os.readlink(f"/proc/self/fd/{fd}")
+    except OSError:
+        # No procfs (macOS dev machines): the pre-open realpath is the best
+        # answer available. It loses the swap race, which is why the server
+        # platform is the one with procfs.
+        return os.path.realpath(fallback)
+
+
+def _within(path: str, root: str) -> bool:
+    """True when *path* is *root* or below it."""
+    try:
+        return os.path.commonpath([root, path]) == root
+    except ValueError:
+        # Different drives (Windows) or a mix of absolute and relative.
+        return False
 
 
 def atomic_write_private_text(path: str, text: str) -> None:

@@ -167,10 +167,30 @@ output, including under `--force`.
 
 Oduflow supports PostgreSQL 15, 16 and 17; Odoo 20 needs 16 or newer, and the
 `postgres:18` images use a different data layout. New installations use
-`postgres:16`. An existing cluster keeps its major version until you raise
+`pgvector/pgvector:0.8.7-pg16-trixie`. An existing cluster keeps its major version until you raise
 `[database].image`: a newer default never upgrades a cluster. If
 `oduflow.toml` has no `image` key while a cluster holds older data, startup
 asks you to set the key explicitly, to keep the cluster or to upgrade it.
+
+For an existing development or production volume, use an image with the same
+collation versions as the volume. Recreated PostgreSQL containers check the
+catalog's recorded and actual database collation versions before joining the
+application networks. If you initialized the volume with Bookworm, pin a
+compatible image in `[database].image`, such as
+`pgvector/pgvector:0.8.7-pg16-bookworm`. A planned change of collation
+requires rebuilding affected objects before refreshing their recorded
+versions. Oduflow keeps the version recorded by PostgreSQL.
+
+Managed restores support pgvector in schema `public`. If an archive declares
+the extension in another schema, move it to `public` on the source
+database and take a new dump. Ordinary dumps, including dumps containing a
+table called `public.vector`, restore without preinstalling pgvector.
+
+To replace a published template and keep a recoverable copy of its files,
+import from an Odoo.sh upload, an S3 source or a local path outside the
+published template. When refreshing from the template's own directory,
+Oduflow can roll back its database and metadata changes. Files previously
+overwritten by an external sync are already the refresh inputs.
 
 Both clusters are upgraded together. Prepare the server first:
 
@@ -188,9 +208,10 @@ Both clusters are upgraded together. Prepare the server first:
 
 On startup, before changing anything, Oduflow checks that no environment
 remains, that the clusters hold only databases it can restore, that the new
-image provides every extension those databases use and marks the ones in
-production and service databases as trusted, and that there is room for the
-dumps. It then stops services and production Odoo containers, and dumps
+image provides every extension those databases use, and that there is room for
+the dumps. For production and service databases, the target image must mark
+extensions installed by a scoped role as trusted. Oduflow prepares pgvector
+itself when it was installed in `public` on the source. It then stops services and production Odoo containers, and dumps
 service databases and production databases (including productions deleted
 with their data kept) together with all PostgreSQL roles and their passwords.
 With `[backup]` configured, it then deletes the old WAL-G archive. Only then
@@ -208,8 +229,9 @@ credentials file, never by the superuser: restoring a database runs what its
 content defines, and the old cluster may run a PostgreSQL release in which
 dumping one could too. The superuser dumps only the roles, and recreates only
 the database itself (locale, tablespace, `ALTER DATABASE` settings, privileges
-on the database), making that role its owner. Everything inside ends up owned
-by that role, and privileges are restored as recorded. Three consequences are
+on the database) and its managed `vector` extension when present. The scoped
+role owns the database and restored application objects. Privileges are
+restored as recorded. Three consequences are
 checked before anything is changed:
 
 - an extension that only a superuser may create (for example `postgis` or
@@ -332,7 +354,7 @@ mode = "port"               # "port" (direct host port) | "traefik" (reverse pro
 [database]
 user = "odoo"               # PostgreSQL user for the shared database container
 # password = "..."          # auto-generated on first launch; set explicitly to override
-image = "postgres:16"       # PostgreSQL Docker image (15-17; a newer major upgrades)
+image = "pgvector/pgvector:0.8.7-pg16-trixie"  # PostgreSQL Docker image (15-17; a newer major upgrades)
 
 # ── Storage ───────────────────────────────────────────
 [storage]
@@ -403,6 +425,7 @@ port_range = [50000, 50100]          # port range for Odoo containers [start, en
 # agent_default = "claude"           # "claude" | "codex" | "opencode" — default agent
 # db_quota_gb = 50                   # combined PostgreSQL database cap; 0 disables
 # disk_quota_gb = 0                  # XFS project quota for team files + databases; 0 disables
+# auto_stop_hours = 168              # per-team override of [lifecycle].auto_stop_hours; unset = global, 0 = never
 # [team.1.agent_env]                 # provider credentials injected into the agent container
 # CLAUDE_CODE_OAUTH_TOKEN = ""
 # ANTHROPIC_API_KEY = ""
@@ -446,7 +469,7 @@ port_range = [50000, 50100]          # port range for Odoo containers [start, en
 | `[routing].mode` | `port` | `port` — direct host port mapping; `traefik` — reverse proxy with auto-HTTPS |
 | `[routing].acme_email` | *(empty)* | Let's Encrypt email for TLS certificates. Required when `mode = "traefik"` and `tls = true` |
 | `[routing].tls` | `true` | Traefik only. `true`: Traefik terminates TLS (:443, HTTP→HTTPS redirect, Let's Encrypt). `{}`: HTTPS on :443 with the default certificate (self-signed unless supplied), redirect, no ACME/email requirement. `false`: plain HTTP on :80 only, no redirect/ACME — for a TLS-terminating upstream (e.g. a Cloudflare tunnel). Public URLs stay `https://` either way unless `public_scheme` says otherwise |
-| `[routing].public_scheme` | *(derived)* | Scheme of every URL Oduflow hands out (dashboard links, MCP endpoints, share links, reported environment/service URLs). Derived by default: `https` in traefik mode, `http` in port mode. Set to `http` alongside `tls = false` when **nothing** terminates TLS in front — this also stops Traefik trusting inbound `X-Forwarded-*` on :80 (unless a per-team override still resolves to `https`). Overridable per team with `[team.X] public_scheme` |
+| `[routing].public_scheme` | *(derived)* | Scheme of public URLs Oduflow hands out (dashboard links, MCP endpoints, share links, reported environment/service URLs). Derived by default: `https` in traefik mode, `http` in port mode. Set to `http` alongside `tls = false` when **nothing** terminates TLS in front — this also stops Traefik trusting inbound `X-Forwarded-*` on :80 (unless a per-team override still resolves to `https`). Overridable per team with `[team.X] public_scheme` |
 
 ### Database settings
 
@@ -454,7 +477,7 @@ port_range = [50000, 50100]          # port range for Odoo containers [start, en
 |---|---|---|
 | `[database].user` | `odoo` | PostgreSQL user for the shared database container |
 | `[database].password` | *(generated)* | PostgreSQL password. The bundled config omits it and one is auto-generated on first launch; set explicitly to override |
-| `[database].image` | `postgres:16` | PostgreSQL Docker image for both the development and production clusters: PostgreSQL 15, 16 or 17. A newer major than a cluster's data upgrades it on the next start (see [Upgrading PostgreSQL](#upgrading-postgresql)); an older one is refused |
+| `[database].image` | `pgvector/pgvector:0.8.7-pg16-trixie` | PostgreSQL Docker image for both the development and production clusters: PostgreSQL 15, 16 or 17. A newer major than a cluster's data upgrades it on the next start (see [Upgrading PostgreSQL](#upgrading-postgresql)); an older one is refused |
 
 ### Storage settings
 
@@ -463,7 +486,7 @@ port_range = [50000, 50100]          # port range for Odoo containers [start, en
 | `[storage].data_dir` | `/srv/oduflow` or `~/.oduflow/data` | Base directory for all data. Team data directories are `team_{ID}` subdirectories inside |
 | `[storage].etc_dir` | directory of the loaded `oduflow.toml` | Config directory: `postgresql.conf`, `postgresql-prod.conf`, `traefik-dynamic/`, `license.key` (the overridable `odoo.conf` lives in each team's data directory, not here). The PostgreSQL and Traefik containers bind-mount files from here, so when Oduflow itself runs in Docker it must be a host path mounted at the same path inside the container (see [Running in Docker](docker.md#the-one-rule-both-directories-must-be-the-same-path-on-the-host)). Must exist and be writable at startup. Locked: existing containers keep mounting the old path, so move the files, edit it in Raw TOML, then recreate `oduflow-db` and Traefik |
 | `[storage].overlay_threshold_mb` | `50` | Template filestore size threshold (MB). Templates smaller than this use a simple copy per environment; larger templates use fuse-overlayfs. The decision is stored in `metadata.json` at template creation time |
-| `[lifecycle].auto_stop_hours` | `48` | Auto-stop environments after N hours without work (env-scoped MCP calls or dashboard actions). `0` disables. Protected environments are exempt |
+| `[lifecycle].auto_stop_hours` | `48` | Auto-stop environments after N hours without work (env-scoped MCP calls or dashboard actions). `0` disables. Protected environments are exempt. A team can override it with `[team.X] auto_stop_hours` |
 | `[lifecycle].auto_delete_hours` | `0` | Auto-delete stopped environments N hours after they stopped (manual stops count). Default `0` = **disabled** — auto-delete is opt-in and destructive; set a positive value to enable. Protected environments are exempt; `pull_and_apply` wakes a stopped environment automatically |
 | `[lifecycle].prod_purge_hours` | `0` | Purge the database and workspace kept by `delete_production` N hours after the deletion (tombstoned leftovers only; a re-created production is never purged). Default `0` = **disabled** — leftovers are kept forever; `oduflow cleanup --purge-deleted-productions --force` purges them immediately |
 
@@ -548,6 +571,7 @@ Each `[team.*]` section defines an isolated team with its own workspaces, templa
 | `db_quota_gb` | `50` | Combined size cap for the team's environment and template PostgreSQL databases. `0` disables the check |
 | `disk_quota_gb` | `0` | Kernel-enforced cap for team files and databases when the data filesystem supports XFS project quotas. `0` disables it |
 | `public_scheme` | *(empty — global value)* | Per-team override of `[routing].public_scheme` (`http` or `https`) for the URLs handed out for this team. Lets one `tls = false` deployment mix a plain-HTTP LAN team with a team fronted by a TLS-terminating upstream such as a Cloudflare tunnel — see [Traefik routing](traefik.md#mixing-http-and-https-teams-in-one-deployment). Same wire-reality rules as the global setting: `https` is rejected in port mode, `http` is rejected with `tls = true` or `tls = {}` |
+| `auto_stop_hours` | *(unset — global value)* | Per-team override of `[lifecycle].auto_stop_hours`: hours without work before this team's environments are auto-stopped. Unset uses the global value. `0` disables auto-stop for this team only. Must be a whole number `>= 0`. See [applying lifecycle settings](#applying-lifecycle-settings) below |
 | `[team.X.agent_env]` | *(empty)* | Sub-table of environment variables injected into the team's agent container — provider credentials (`CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENCODE_API_KEY`, or any provider-specific OpenCode variable) and custom vars |
 | `[team.X.image_registry]` | *(absent — default limits, no publishing)* | Sub-table for the container image build MCP tools. Building works without it; the section tunes the build limits, enables publishing, and can switch building off. Its keys are documented under [Image registry settings](#image-registry-settings) |
 
@@ -569,6 +593,20 @@ team_{ID}/
 ├── .git-credentials      # Git credentials for this team
 └── agent_guides/         # AI agent guides (markdown)
 ```
+
+### Applying lifecycle settings
+
+After editing `oduflow.toml` by hand, refresh the Server settings console
+(`/admin`) and click **Apply now** when offered. This button appears when
+all pending changes are marked **Live**. You can also restart Oduflow to
+load the file. Saving through the console applies **Live** changes as
+part of the save when they are valid with the running configuration.
+
+The reaper starts if, at Oduflow startup, any team has a positive effective
+auto-stop threshold (its own override or the inherited global value), or
+if global `auto_delete_hours` or `prod_purge_hours` is positive. A running
+reaper uses applied thresholds on its next sweep. If all three policies
+were inactive at startup, restart Oduflow after enabling one.
 
 ### Image registry settings
 

@@ -62,7 +62,9 @@ from oduflow.docker_ops.system_ops import (
     _own_public_schema,
     _resolve_conf,
     _resolve_instance_conf,
+    database_uses_vector,
     drop_signaling_sequences,
+    enable_vector_in_empty_database,
     ensure_prod_infra,
     ensure_team_network,
     explain_dump_failure,
@@ -74,6 +76,7 @@ from oduflow.docker_ops.system_ops import (
     scoped_dump_role,
     superuser_dump_environment,
     template_dump_role,
+    template_snapshot_lock,
 )
 from oduflow.domains import (
     NameIndex,
@@ -103,7 +106,6 @@ from oduflow.extra_addons import (
 )
 from oduflow.fsutil import copy_tenant_tree
 from oduflow.naming import (
-    PROD_ENV_PREFIX,
     PRODUCTION_TEMPLATE_PREFIX,
     get_db_name,
     get_filestore_paths,
@@ -112,6 +114,7 @@ from oduflow.naming import (
     get_team_network_name,
     get_template_db_name,
     get_workspace_path,
+    is_prod_env_name,
     normalize_env_vars,
     prod_env_name,
     sanitize_repo_url,
@@ -378,6 +381,56 @@ def _odoo_container_name(settings: Settings, team: TeamSettings, name: str) -> s
 
 def _workspace(team: TeamSettings, name: str) -> str:
     return get_workspace_path(prod_env_name(name), team.workspaces_dir)
+
+
+def production_owning_workspace(team: TeamSettings, env_name: str) -> str | None:
+    """Name of the production whose on-disk workspace *env_name* resolves to.
+
+    The name-independent backstop under :func:`naming.is_prod_env_name`. That
+    predicate rejects the dev names known to fold onto a production; this
+    answers the question the destructive dev paths actually need answered —
+    "is the directory I am about to rmtree a production's?" — from the
+    filesystem rather than from the spelling, so a folding nobody anticipated
+    still cannot cost a production its filestore, checkout and deploy history.
+
+    A workspace belongs to a production whether or not a container is there:
+    after ``delete_production(drop_database=False)`` only the workspace and
+    its tombstone remain, and that tombstone is what keeps the retained
+    database discoverable by the purge sweep.
+    """
+    from oduflow import production_registry
+
+    target = get_workspace_path(env_name, team.workspaces_dir)
+    try:
+        resolved = os.path.realpath(target)
+    except OSError:
+        return None
+    for name in production_registry.list_productions(team):
+        try:
+            if os.path.realpath(_workspace(team, name)) == resolved:
+                return name
+        except (OSError, ValueError):
+            # An unusable registry name cannot be compared; it also cannot be
+            # the production this workspace belongs to.
+            continue
+    # A tombstone marks the kept leftovers of a deleted production, which no
+    # longer has a registry record. Trust it only when the name it records
+    # maps back to this very directory: a stray file called deleted.json in a
+    # dev workspace must not be able to make that environment undeletable.
+    tombstone = os.path.join(target, TOMBSTONE_FILENAME)
+    if os.path.isfile(tombstone):
+        try:
+            with open(tombstone, encoding="utf-8") as f:
+                recorded = str(json.load(f).get("name") or "")
+        except Exception:
+            recorded = ""
+        if recorded:
+            try:
+                if os.path.realpath(_workspace(team, recorded)) == resolved:
+                    return recorded
+            except (OSError, ValueError):
+                pass
+    return None
 
 
 def prod_db_name(team: TeamSettings, name: str) -> str:
@@ -1256,7 +1309,7 @@ def _source_env_info(
     """Resolve the source dev environment of a promotion from its container
     labels: repo/branch/image/git_user/extra_addons defaults plus the template
     provenance (to warn when the data was sanitized on its way from prod)."""
-    if env_name.startswith(PROD_ENV_PREFIX):
+    if is_prod_env_name(env_name):
         raise ValueError(
             f"'{env_name}' is in the production namespace, not a dev environment."
         )
@@ -1511,6 +1564,11 @@ def _container_spec(
     odoo_volumes: dict[str, dict[str, str]] = {
         repo_path: {"bind": "/mnt/extra-addons", "mode": "rw"}
     }
+    # A production's main repository is mounted read-write too, and the host
+    # runs git in it on every deploy; see add_repo_git_mount.
+    from oduflow.docker_ops.env_ops import add_repo_git_mount
+
+    add_repo_git_mount(odoo_volumes, repo_path, "/mnt/extra-addons")
     from oduflow.production_mcp import MOUNT, managed_module, mounts_managed_module
 
     # The managed odumcp copy is mounted only while the client repositories
@@ -1848,6 +1906,24 @@ def create_production(
         restrict_database_access(
             client, settings, env_db, container_name=settings.prod_db_container
         )
+        vector_source = (
+            get_template_db_name(template_name, team.team_id)
+            if template_name is not None
+            else get_db_name(from_environment, team.team_id)
+            if from_environment is not None
+            else None
+        )
+        needs_vector = vector_source is not None and database_uses_vector(
+            client, settings, vector_source
+        )
+        if vector_source is None or needs_vector:
+            enabled = enable_vector_in_empty_database(
+                client, settings, env_db, container_name=settings.prod_db_container
+            )
+            if needs_vector and not enabled:
+                raise PrerequisiteNotMetError(
+                    "The production PostgreSQL image lacks source extension pgvector."
+                )
         # The role comes before the data: a seed is the content of a tenant's
         # database, and it is restored by the production's own role, never by
         # the cluster superuser (see _copy_db_into_prod_cluster).
@@ -1868,10 +1944,6 @@ def create_production(
                 env_creds["pg_user"],
                 container_name=settings.prod_db_container,
             )
-        if template_name is not None:
-            _seed_db_from_template(
-                client, settings, team, template_name, env_db, env_creds
-            )
         if source_env is not None:
             assert from_environment is not None
             # The source env is only touched here; scope its lock (when the
@@ -1890,6 +1962,20 @@ def create_production(
                     )
                 )
 
+        # Production takes its own filestore copy. Pin the template snapshot
+        # while reading both the source database and its files.
+        filestore_path = prod_filestore_dir(team, name)
+        os.makedirs(filestore_path, mode=0o777, exist_ok=True)
+        os.chmod(filestore_path, 0o777)
+        if template_name is not None:
+            with template_snapshot_lock(team, template_name):
+                _seed_db_from_template(
+                    client, settings, team, template_name, env_db, env_creds
+                )
+                tpl_filestore = team.get_template_filestore_path(template_name)
+                if os.path.isdir(tpl_filestore):
+                    copy_tenant_tree(tpl_filestore, filestore_path, dirs_exist_ok=True)
+
         if template_name is not None or source_env is not None:
             reassign_db_ownership(
                 client,
@@ -1905,15 +1991,6 @@ def create_production(
                 container_name=settings.prod_db_container,
             )
 
-        # Plain filestore directory — production is long-lived and must not
-        # depend on a fuse overlay over a template.
-        filestore_path = prod_filestore_dir(team, name)
-        os.makedirs(filestore_path, mode=0o777, exist_ok=True)
-        os.chmod(filestore_path, 0o777)
-        if template_name is not None:
-            tpl_filestore = team.get_template_filestore_path(template_name)
-            if os.path.isdir(tpl_filestore):
-                copy_tenant_tree(tpl_filestore, filestore_path, dirs_exist_ok=True)
         uid_str, gid_str = get_odoo_uid_gid(client, odoo_image).split(":")
         chown_recursive(filestore_path, int(uid_str), int(gid_str), client, odoo_image)
 
