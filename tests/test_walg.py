@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+import docker
 from oduflow import walg
 from oduflow.errors import ExternalCommandError, PrerequisiteNotMetError
 from oduflow.settings import BackupSettings, Settings, TeamSettings
@@ -468,3 +469,48 @@ class TestPitrStopGuard:
 
         # The helper container that displaces PGDATA was never started.
         client.containers.run.assert_not_called()
+
+
+class TestPitrReplay:
+    def test_replay_longer_than_a_normal_start_is_waited_out(self, tmp_path):
+        """The collation check of the recreated container needs a reachable
+        consistent state, which may take minutes of WAL replay."""
+        from oduflow.docker_ops import system_ops
+
+        settings = Settings(
+            base_data_dir=str(tmp_path),
+            etc_dir=str(tmp_path / "etc"),
+            backup=BackupSettings(bucket="b", access_key="k", secret_key="s"),
+        )
+        pg, helper = MagicMock(), MagicMock()
+        helper.wait.return_value = {"StatusCode": 0}
+        helper.logs.return_value = b""
+        pg.attrs = {"NetworkSettings": {"Networks": {settings.shared_network: {}}}}
+        client = MagicMock()
+        client.containers.get.side_effect = docker.errors.NotFound("nf")
+        client.containers.run.side_effect = [helper, pg]
+
+        def slow(_client, _settings, timeout=30, **_kwargs):
+            if timeout < 600:
+                raise PrerequisiteNotMetError("still replaying WAL")
+
+        with (
+            patch("oduflow.docker_ops.client.get_client", return_value=client),
+            patch.object(walg, "ensure_walg"),
+            patch.object(walg, "write_walg_config"),
+            patch.object(walg, "apply_walg_config_ownership"),
+            patch.object(walg, "apply_archive_command"),
+            patch.object(walg, "_select_pitr_base_backup", return_value="LATEST"),
+            patch.object(system_ops, "_ensure_prod_pg_conf", return_value=""),
+            patch.object(system_ops, "_wait_pg_ready", side_effect=slow),
+            patch.object(
+                system_ops,
+                "_exec_sql",
+                side_effect=lambda c, s, sql, **k: (
+                    "f" if "pg_is_in_recovery" in sql else "[]"
+                ),
+            ),
+        ):
+            assert walg.pitr_restore_cluster(settings)["status"] == "restored"
+
+        pg.remove.assert_not_called()

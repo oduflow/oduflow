@@ -1,17 +1,20 @@
 import configparser
 import datetime
+import fcntl
 import json
 import os
 import sqlite3
 import tempfile
+from contextlib import contextmanager
 from dataclasses import replace
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
 
 import docker
 from oduflow import production_registry
-from oduflow.docker_ops import production_ops
+from oduflow.docker_ops import production_ops, system_ops
 from oduflow.errors import ConflictError, NotFoundError, PrerequisiteNotMetError
 from oduflow.settings import Settings, TeamSettings
 
@@ -2865,6 +2868,98 @@ class TestSeedRunsAsTheProductionsRole:
         mocks["_seed_db_from_environment"].assert_called_once_with(
             client, settings, team, "feature-x", db, self.CREDS
         )
+
+    def test_template_cannot_be_replaced_between_its_check_and_its_copy(
+        self, settings, team
+    ):
+        """What the template needs decides how the database is prepared."""
+        client = _mock_client()
+        template_fs = Path(team.get_template_filestore_path("tpl"))
+        template_fs.mkdir(parents=True)
+        publisher_waits = {}
+
+        def probe(step):
+            def run(*_args, **_kwargs):
+                directory = system_ops._template_publication_dir(team, "tpl")
+                path = directory.parent / (directory.name + ".lock")
+                with path.open("a") as lock:
+                    try:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        publisher_waits[step] = False
+                    except BlockingIOError:
+                        publisher_waits[step] = True
+                return True
+
+            return run
+
+        patches = self._stack(client, [])
+        for key, target in (
+            ("database_uses_vector", "database_uses_vector"),
+            ("enable_vector", "enable_vector_in_empty_database"),
+            ("_create_pg_role", "_create_pg_role"),
+            ("_seed_db_from_template", "_seed_db_from_template"),
+            ("copy_tenant_tree", "copy_tenant_tree"),
+            # The copy is over: the build must not hold up an import.
+            ("reassign_db_ownership", "reassign_db_ownership"),
+        ):
+            patches[key] = patch.object(
+                production_ops, target, side_effect=probe(target)
+            )
+        with _PatchAll(patches):
+            production_ops.create_production(
+                settings,
+                team,
+                "erp",
+                "https://github.com/o/r.git",
+                "main",
+                "erp.example.com",
+                "odoo:18.0",
+                template_name="tpl",
+            )
+
+        assert publisher_waits == {
+            "database_uses_vector": True,
+            "enable_vector_in_empty_database": True,
+            "_create_pg_role": True,
+            "_seed_db_from_template": True,
+            "copy_tenant_tree": True,
+            "reassign_db_ownership": False,
+        }
+
+    def test_environment_is_locked_from_its_check_to_its_copy(self, settings, team):
+        helper = TestCreateFromEnvironment()
+        client = helper._client_with_env(settings, helper._env_container(settings))
+        order = []
+
+        @contextmanager
+        def env_lock():
+            order.append("lock")
+            yield
+            order.append("unlock")
+
+        patches = self._stack(client, order)
+        patches["database_uses_vector"] = patch.object(
+            production_ops,
+            "database_uses_vector",
+            side_effect=lambda *a, **k: order.append("database_uses_vector"),
+        )
+        with _PatchAll(patches):
+            production_ops.create_production(
+                settings,
+                team,
+                "erp",
+                "",
+                "",
+                "erp.example.com",
+                "",
+                from_environment="feature-x",
+                env_lock=env_lock,
+            )
+
+        steps = order[order.index("lock") : order.index("unlock")]
+        assert "database_uses_vector" in steps
+        assert "_seed_db_from_environment" in steps
+        assert "reassign_db_ownership" not in steps
 
     def test_an_empty_production_needs_no_schema_handover(self, settings, team):
         client = _mock_client()

@@ -1906,49 +1906,55 @@ def create_production(
         restrict_database_access(
             client, settings, env_db, container_name=settings.prod_db_container
         )
-        vector_source = (
-            get_template_db_name(template_name, team.team_id)
-            if template_name is not None
-            else get_db_name(from_environment, team.team_id)
-            if from_environment is not None
-            else None
-        )
-        needs_vector = vector_source is not None and database_uses_vector(
-            client, settings, vector_source
-        )
-        if vector_source is None or needs_vector:
-            enabled = enable_vector_in_empty_database(
-                client, settings, env_db, container_name=settings.prod_db_container
+        # Hold the source still from the check of what it needs to the end of
+        # the copy: replaced in between, it would no longer match the database
+        # prepared for it. Not for the whole build, which can take minutes.
+        source_lock: ContextManager[None] = nullcontext()
+        if template_name is not None:
+            source_lock = template_snapshot_lock(team, template_name)
+        elif source_env is not None and env_lock is not None:
+            source_lock = env_lock()
+        with source_lock:
+            vector_source = (
+                get_template_db_name(template_name, team.team_id)
+                if template_name is not None
+                else get_db_name(from_environment, team.team_id)
+                if from_environment is not None
+                else None
             )
-            if needs_vector and not enabled:
-                raise PrerequisiteNotMetError(
-                    "The production PostgreSQL image lacks source extension pgvector."
+            needs_vector = vector_source is not None and database_uses_vector(
+                client, settings, vector_source
+            )
+            if vector_source is None or needs_vector:
+                enabled = enable_vector_in_empty_database(
+                    client, settings, env_db, container_name=settings.prod_db_container
                 )
-        # The role comes before the data: a seed is the content of a tenant's
-        # database, and it is restored by the production's own role, never by
-        # the cluster superuser (see _copy_db_into_prod_cluster).
-        env_creds = create_credentials(env_name, team.team_id, team.workspaces_dir)
-        _create_pg_role(
-            client,
-            settings,
-            env_creds["pg_user"],
-            env_creds["pg_password"],
-            env_db,
-            container_name=settings.prod_db_container,
-        )
-        if template_name is not None or source_env is not None:
-            _own_public_schema(
+                if needs_vector and not enabled:
+                    raise PrerequisiteNotMetError(
+                        "The production PostgreSQL image lacks source extension pgvector."
+                    )
+            # The role comes before the data: a seed is the content of a tenant's
+            # database, and it is restored by the production's own role, never by
+            # the cluster superuser (see _copy_db_into_prod_cluster).
+            env_creds = create_credentials(env_name, team.team_id, team.workspaces_dir)
+            _create_pg_role(
                 client,
                 settings,
-                env_db,
                 env_creds["pg_user"],
+                env_creds["pg_password"],
+                env_db,
                 container_name=settings.prod_db_container,
             )
-        if source_env is not None:
-            assert from_environment is not None
-            # The source env is only touched here; scope its lock (when the
-            # caller provides one) to this slice instead of the whole build.
-            with env_lock() if env_lock is not None else nullcontext():
+            if template_name is not None or source_env is not None:
+                _own_public_schema(
+                    client,
+                    settings,
+                    env_db,
+                    env_creds["pg_user"],
+                    container_name=settings.prod_db_container,
+                )
+            if source_env is not None:
+                assert from_environment is not None
                 promo_notes.extend(
                     _copy_env_data_into_production(
                         client,
@@ -1962,13 +1968,11 @@ def create_production(
                     )
                 )
 
-        # Production takes its own filestore copy. Pin the template snapshot
-        # while reading both the source database and its files.
-        filestore_path = prod_filestore_dir(team, name)
-        os.makedirs(filestore_path, mode=0o777, exist_ok=True)
-        os.chmod(filestore_path, 0o777)
-        if template_name is not None:
-            with template_snapshot_lock(team, template_name):
+            # Production takes its own filestore copy.
+            filestore_path = prod_filestore_dir(team, name)
+            os.makedirs(filestore_path, mode=0o777, exist_ok=True)
+            os.chmod(filestore_path, 0o777)
+            if template_name is not None:
                 _seed_db_from_template(
                     client, settings, team, template_name, env_db, env_creds
                 )

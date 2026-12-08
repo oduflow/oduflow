@@ -6,10 +6,12 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 from threading import Event
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 
+import docker
 from oduflow.docker_ops import env_ops, system_ops
 from oduflow.errors import ConflictError, PrerequisiteNotMetError
 from oduflow.fsutil import atomic_write_private_json
@@ -180,23 +182,114 @@ def test_clone_waits_for_the_template_and_two_replacements_commit(publication):
     assert (live / "filestore" / "attachment").read_text() == "old attachment"
 
 
-@pytest.mark.parametrize("kind", ["dev", "prod"])
-def test_collation_mismatch_blocks_network_admission(kind, monkeypatch):
-    settings = Settings()
-    name = settings.shared_db_container if kind == "dev" else settings.prod_db_container
-    client, container = MagicMock(), MagicMock()
-    container.attrs = {"NetworkSettings": {"Networks": {f"{name}-startup": {}}}}
+@pytest.fixture(params=["dev", "prod"])
+def pg(request, tmp_path, monkeypatch):
+    """A shared PostgreSQL container, started the way Oduflow starts it."""
+    settings = Settings(base_data_dir=str(tmp_path), etc_dir=str(tmp_path / "etc"))
+    dev = request.param == "dev"
+    container = MagicMock(status="exited")
+    client = MagicMock()
+    client.containers.get.return_value = container
+    client.containers.run.return_value = container
     monkeypatch.setattr(system_ops, "_wait_pg_ready", MagicMock())
-    monkeypatch.setattr(
-        system_ops,
-        "_exec_sql",
-        MagicMock(return_value='WARNING: version mismatch\n["customer"]'),
+    monkeypatch.setattr(system_ops, "_resolve_conf", MagicMock())
+    monkeypatch.setattr(system_ops, "_ensure_prod_pg_conf", MagicMock(return_value=""))
+    sql = MagicMock(return_value="[]")
+    monkeypatch.setattr(system_ops, "_exec_sql", sql)
+
+    def attach(*networks):
+        container.attrs = {"NetworkSettings": {"Networks": dict.fromkeys(networks, {})}}
+
+    attach(settings.shared_network)
+    ensure = (
+        system_ops._ensure_pg_container if dev else system_ops._ensure_prod_pg_container
+    )
+    return SimpleNamespace(
+        name=settings.shared_db_container if dev else settings.prod_db_container,
+        shared=settings.shared_network,
+        client=client,
+        container=container,
+        sql=sql,
+        attach=attach,
+        start=lambda: ensure(client, settings, {}),
     )
 
-    with pytest.raises(PrerequisiteNotMetError, match="customer"):
-        system_ops._admit_pg_container(client, settings, container, name)
-    client.networks.get.assert_not_called()
-    container.remove.assert_called_once_with(force=True)
+
+MISMATCH = 'WARNING: version mismatch\n["customer", "template1"]'
+TEAM_NETWORK = "oduflow-7-net"
+
+
+def test_new_container_lives_on_a_network_that_stays(pg):
+    """Docker cannot restart a container whose original network is gone."""
+    pg.client.containers.get.side_effect = docker.errors.NotFound("nf")
+
+    pg.start()
+
+    assert pg.client.containers.run.call_args.kwargs["network"] == pg.shared
+    pg.client.networks.create.assert_not_called()
+    pg.client.networks.get.assert_not_called()
+    pg.container.remove.assert_not_called()
+
+
+@pytest.mark.parametrize("created", [True, False], ids=["created", "interrupted"])
+def test_collation_mismatch_refuses_a_container_not_in_use(pg, created):
+    """An interrupted start leaves it off the team networks as well."""
+    pg.sql.return_value = MISMATCH
+    if created:
+        pg.client.containers.get.side_effect = docker.errors.NotFound("nf")
+
+    with pytest.raises(PrerequisiteNotMetError, match="customer, template1"):
+        pg.start()
+
+    assert pg.client.containers.run.called is created
+    pg.container.remove.assert_called_once_with(force=True)
+
+
+def test_collation_mismatch_is_reported_for_a_container_in_use(pg, caplog):
+    pg.attach(pg.shared, TEAM_NETWORK)
+    pg.sql.return_value = MISMATCH
+
+    pg.start()
+
+    (warning,) = [r for r in caplog.records if "collation" in r.getMessage()]
+    message = warning.getMessage()
+    assert warning.levelname == "WARNING"
+    assert f"{pg.name}: customer, template1." in message
+    assert 0 < message.index("REINDEX") < message.index("REFRESH COLLATION VERSION")
+    pg.container.start.assert_called_once_with()
+    pg.container.remove.assert_not_called()
+    pg.client.containers.run.assert_not_called()
+
+
+@pytest.mark.parametrize("in_use", [False, True])
+def test_matching_collations_are_not_reported(pg, in_use, caplog):
+    pg.attach(pg.shared, *([TEAM_NETWORK] if in_use else []))
+
+    pg.start()
+
+    pg.container.remove.assert_not_called()
+    assert "collation" not in caplog.text
+
+
+@pytest.mark.parametrize("in_use", [False, True])
+@pytest.mark.parametrize("failure", ["unready", "query", "unreadable"])
+def test_failed_collation_check_is_an_error_that_keeps_the_container(
+    pg, in_use, failure, monkeypatch
+):
+    """PostgreSQL that does not answer yet may be replaying WAL."""
+    pg.attach(pg.shared, *([TEAM_NETWORK] if in_use else []))
+    error = PrerequisiteNotMetError("no answer")
+    if failure == "unready":
+        monkeypatch.setattr(system_ops, "_wait_pg_ready", MagicMock(side_effect=error))
+    elif failure == "query":
+        pg.sql.side_effect = error
+    else:
+        pg.sql.return_value = "unexpected output"
+
+    with pytest.raises(PrerequisiteNotMetError, match="no answer|Could not verify"):
+        pg.start()
+
+    pg.container.remove.assert_not_called()
 
 
 def test_recovery_remounts_absent_overlays_and_restarts_only_the_running_environment(

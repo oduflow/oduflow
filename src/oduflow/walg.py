@@ -817,7 +817,6 @@ def pitr_restore_cluster(
     from oduflow.docker_ops.system_ops import (
         _ensure_prod_pg_container,
         _exec_sql,
-        _wait_pg_ready,
     )
 
     if settings.backup is None:
@@ -935,12 +934,8 @@ def pitr_restore_cluster(
         client.networks.get(settings.shared_network)
     except docker.errors.NotFound:
         client.networks.create(settings.shared_network, labels=system_labels)
-    _ensure_prod_pg_container(client, settings, system_labels)
-    _wait_pg_ready(
-        client,
-        settings,
-        timeout=_PITR_TIMEOUT,
-        container_name=settings.prod_db_container,
+    _ensure_prod_pg_container(
+        client, settings, system_labels, ready_timeout=_PITR_TIMEOUT
     )
     deadline = time.monotonic() + _PITR_TIMEOUT
     while time.monotonic() < deadline:
