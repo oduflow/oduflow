@@ -608,6 +608,30 @@ def test_queue_size_does_not_hide_a_failed_upload(settings, queued):
     assert latest["detail"] == latest["archive_detail"] == "storage probe"
 
 
+@pytest.mark.parametrize(
+    ("stalled_for", "oldest", "status"),
+    [
+        (0, 30, "warn"),
+        (0, 900, "warn"),  # draining an old backlog
+        (150, 150, "warn"),  # wal_warn_after
+        (900, 900, "error"),  # wal_stall_after
+    ],
+)
+@pytest.mark.parametrize("queued", [5, 130])
+def test_queue_age_does_not_hide_a_failed_upload(
+    settings, queued, stalled_for, oldest, status
+):
+    current = sample(free=50 * wal.GIB, queued=queued)
+    current.update(oldest_ready_seconds=oldest, last_attempt={"exit_code": 1})
+    previous = {"last_progress_at": current["sampled_at"] - stalled_for}
+    result = wal.assess(settings, current, previous, [], {})
+    assert result["status"] == result["archive_status"] == status
+    assert result["detail"] == result["archive_detail"] == wal._UPLOAD_FAILED
+    # Unreachable storage explains the failed upload itself.
+    latest, _ = _incident_tick(settings, current, storage="error")
+    assert latest["detail"] == latest["archive_detail"] == "storage probe"
+
+
 def test_storage_error_does_not_hide_a_local_cause(settings):
     current = sample(free=50 * wal.GIB, queued=600)
     current["archiver"]["archive_command"] = "/bin/true"
