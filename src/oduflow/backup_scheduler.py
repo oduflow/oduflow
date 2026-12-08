@@ -268,14 +268,13 @@ def _run_basebackup_job(
     from oduflow import walg
     from oduflow.docker_ops.client import get_client
 
-    state = _load_cluster_state(settings)
-    base = state.setdefault("basebackup", {})
-    prev_attempt = _parse_ts(str(base.get("last_attempt_at", "")))
-    attempts = (
-        0
-        if prev_attempt is None or prev_attempt < fire
-        else int(base.get("slot_attempts", 0) or 0)
-    )
+    client = get_client()
+    # Unreachable storage is not a failed try: after a PostgreSQL upgrade there
+    # is no base backup at all until the first one succeeds. Denied access is an
+    # answer, and may concern only the listing: that attempt counts. Probe before
+    # locking: during an outage every tick waits here, and the cluster lock would
+    # refuse the operator's `oduflow wal` actions meanwhile.
+    storage = walg.storage_status(client, settings, timeout=_STORAGE_TIMEOUT)
     # Acquire BEFORE recording the attempt: lock contention is not a failed
     # try — the slot must stay due on the next tick (mirroring the snapshot
     # job). Recording first let three contended ticks burn the whole retry
@@ -284,12 +283,14 @@ def _run_basebackup_job(
         locks.acquire_env("prod:__cluster__", operation="scheduled base backup")
     except BusyError:
         return
+    # Only now: the probe takes long enough for another process to take this
+    # backup, and an unlocked write could discard its result.
+    state = _load_cluster_state(settings)
+    base = state.setdefault("basebackup", {})
     try:
-        client = get_client()
-        # Nor is unreachable storage: after a PostgreSQL upgrade there is no
-        # base backup at all until the first one succeeds. Denied access is an
-        # answer, and may concern only the listing: that attempt counts.
-        storage = walg.storage_status(client, settings, timeout=_STORAGE_TIMEOUT)
+        last_success = _parse_ts(str(base.get("last_success_at", "")))
+        if last_success is not None and last_success >= fire:
+            return
         if storage["status"] == "error" and storage["detail"] != walg.STORAGE_DENIED:
             base["last_error"] = storage["detail"]
             global _storage_warn_at
@@ -297,6 +298,12 @@ def _run_basebackup_job(
                 _storage_warn_at = time.monotonic() + _STORAGE_WARN_SECONDS
                 logger.warning("WAL-G base backup is waiting: %s", storage["detail"])
             return
+        prev_attempt = _parse_ts(str(base.get("last_attempt_at", "")))
+        attempts = (
+            0
+            if prev_attempt is None or prev_attempt < fire
+            else int(base.get("slot_attempts", 0) or 0)
+        )
         base["last_attempt_at"] = now.isoformat()
         base["slot_attempts"] = attempts + 1
         _save_cluster_state(settings, state)
@@ -311,8 +318,8 @@ def _run_basebackup_job(
         base["last_error"] = str(exc)[:500]
         logger.warning("WAL-G base backup failed: %s", exc)
     finally:
-        locks.release_env("prod:__cluster__")
         _save_cluster_state(settings, state)
+        locks.release_env("prod:__cluster__")
 
 
 def _run_prune_job(

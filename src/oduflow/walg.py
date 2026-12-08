@@ -491,7 +491,10 @@ def _storage_error_detail(error: str) -> str:
         return "WAL-G executable or configuration missing in production PostgreSQL"
     if "timed out" in error or "timeout" in error:
         return "WAL-G storage probe timed out"
-    if "accessdenied" in error or "invalidaccesskeyid" in error:
+    if any(
+        code in error
+        for code in ("accessdenied", "invalidaccesskeyid", "signaturedoesnotmatch")
+    ):
         return STORAGE_DENIED
     return "WAL-G storage probe failed; check production backup status"
 

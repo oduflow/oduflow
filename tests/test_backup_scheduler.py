@@ -214,7 +214,11 @@ class TestBusyLockKeepsSlotDue:
     def test_basebackup_busy_lock_does_not_spend_attempts(self, settings):
         locks = LockManager()
         locks.acquire_env("prod:__cluster__", operation="restore_cluster_pitr")
-        with patch("oduflow.walg.backup_push") as push:
+        with (
+            patch("oduflow.docker_ops.client.get_client"),
+            patch("oduflow.walg.storage_status", return_value={"status": "ok"}),
+            patch("oduflow.walg.backup_push") as push,
+        ):
             sched._run_basebackup_job(settings, locks, _dt(10, 8), _dt(10, 3, 30))
         push.assert_not_called()
         # No attempt recorded: the slot is still due on the next tick.
@@ -277,6 +281,52 @@ class TestBusyLockKeepsSlotDue:
                 assert caplog.text.count("base backup is waiting") == expected
                 clock += sched._STORAGE_WARN_SECONDS / 2
         assert probe.call_args.kwargs["timeout"] > 5  # slow storage is not down
+
+    @pytest.mark.parametrize("status", ["ok", "error"])
+    def test_backup_taken_by_another_process_during_the_probe(self, settings, status):
+        done = {"last_success_at": _dt(10, 8).isoformat(), "last_error": ""}
+
+        def probe(*args, **kwargs):
+            sched._save_cluster_state(settings, {"basebackup": done})
+            return {"status": status, "detail": "unreachable"}
+
+        with (
+            patch("oduflow.docker_ops.client.get_client"),
+            patch("oduflow.walg.storage_status", side_effect=probe),
+            patch("oduflow.walg.backup_push") as push,
+        ):
+            sched._run_basebackup_job(
+                settings, LockManager(), _dt(10, 8), _dt(10, 3, 30)
+            )
+        push.assert_not_called()
+        assert sched._load_cluster_state(settings)["basebackup"] == done
+
+    def test_storage_error_during_pitr_is_not_recorded(self, settings):
+        # The restore itself makes the probe fail: PostgreSQL is stopped.
+        locks = LockManager()
+        locks.acquire_system(operation="restore_cluster_pitr")
+        storage = {"status": "error", "detail": "unreachable"}
+        with (
+            patch("oduflow.docker_ops.client.get_client"),
+            patch("oduflow.walg.storage_status", return_value=storage),
+        ):
+            sched._run_basebackup_job(settings, locks, _dt(10, 8), _dt(10, 3, 30))
+        assert sched._load_cluster_state(settings) == {}
+
+    def test_storage_probe_does_not_block_operator_actions(self, settings):
+        locks = LockManager()
+
+        def probe(*args, **kwargs):
+            locks.acquire_system(operation="control_production_wal")
+            locks.release_system()
+            return {"status": "error", "detail": "unreachable"}
+
+        with (
+            patch("oduflow.docker_ops.client.get_client"),
+            patch("oduflow.walg.storage_status", side_effect=probe) as storage,
+        ):
+            sched._run_basebackup_job(settings, locks, _dt(10, 8), _dt(10, 3, 30))
+        storage.assert_called_once()
 
     def test_basebackup_waits_for_storage_without_spending_attempts(self, settings):
         storage = {"status": "error", "detail": "unreachable"}

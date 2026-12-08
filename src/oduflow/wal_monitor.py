@@ -84,7 +84,7 @@ def _guard_lock(settings: Settings, timeout: float) -> Iterator[None]:
 
 
 @contextmanager
-def guard_decision(settings: Settings) -> Iterator[bool]:
+def guard_decision(settings: Settings, timeout: float = _GUARD_WAIT) -> Iterator[bool]:
     """Protective use of the lock: wait for it, but never give up protection.
 
     Yields False while another process still holds the lock: it may be in the
@@ -93,7 +93,7 @@ def guard_decision(settings: Settings) -> Iterator[bool]:
     decided = True
     with ExitStack() as held:
         try:
-            held.enter_context(_guard_lock(settings, _GUARD_WAIT))
+            held.enter_context(_guard_lock(settings, timeout))
         except (BusyError, PrerequisiteNotMetError) as exc:
             # Nobody can recover with an unusable lock, only with a busy one.
             decided = not isinstance(exc, BusyError)
@@ -393,7 +393,7 @@ def assess(
     if guard.get("latched"):
         status, detail = (
             "error",
-            guard.get("reason", "Production disk protection is active"),
+            guard.get("reason") or "Production disk protection is active",
         )
     return {
         **sample,
@@ -827,7 +827,8 @@ class Monitor:
             # While another process decides, keep sampling, but leave the latch
             # it may be changing alone.
             if local_only:
-                may_decide = guarded.enter_context(guard_decision(settings))
+                # This blocks the monitor thread too: wait for one sample at most.
+                may_decide = guarded.enter_context(guard_decision(settings, INTERVAL))
             else:
                 may_decide = self._enter_guard(settings, guarded)
             sampled_at: float | None = None
@@ -839,6 +840,10 @@ class Monitor:
                     lambda: self._record_incident(settings, client, sampled_at)
                 )
             guard = state(settings)
+            if not guard.get("latched"):
+                # Another process may have released the latch: a later one must
+                # not restore the policies remembered for this one.
+                _policies.pop(settings.base_data_dir, None)
             if may_decide and not os.path.exists(_path(settings)):
                 try:
                     _save(settings, guard)
@@ -927,9 +932,8 @@ class Monitor:
                 result = {
                     **self.latest,
                     "status": "error",
-                    "detail": guard.get(
-                        "reason", "Production disk protection is active"
-                    ),
+                    "detail": guard.get("reason")
+                    or "Production disk protection is active",
                 }
                 self.latest = result
             if local_only:
@@ -953,7 +957,8 @@ class Monitor:
                             f"{prefix}detail"
                         ] in {_STALLED, _QUEUE_CRITICAL, _UPLOAD_FAILED}:
                             result[f"{prefix}status"] = "error"
-                            result[f"{prefix}detail"] = storage["detail"]
+                            if result[f"{prefix}detail"] != _PAUSED:
+                                result[f"{prefix}detail"] = storage["detail"]
                 # Live evidence supersedes the last activation attempt: without
                 # this, one transient preflight failure would keep /healthz and
                 # the dashboard red forever (nothing else clears the record).
@@ -1040,7 +1045,7 @@ def status(settings: Settings) -> dict[str, Any]:
             archive_detail=preflight["detail"],
         )
     if guard.get("latched"):
-        reason = guard.get("reason", "Production disk protection is active")
+        reason = guard.get("reason") or "Production disk protection is active"
         result.update(
             disk_status="error", disk_detail=reason, status="error", detail=reason
         )
