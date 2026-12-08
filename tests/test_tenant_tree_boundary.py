@@ -371,3 +371,384 @@ def test_transferred_paths_are_given_away_without_following_links(tmp_path):
         str(root / "aa" / "inner-link"): False,
     }
     assert stat.S_ISLNK(os.lstat(root / "aa" / "inner-link").st_mode)
+
+
+# --- The same tree, read rather than copied -------------------------------
+#
+# Oduflow reads a handful of files out of a repository checkout and hands what
+# it read to the tenant: .oduflow/apt_packages.txt becomes apt-get arguments
+# whose output is returned, .oduflow/odoo.conf is merged and copied into the
+# container, and a sanitize .py script's whole text becomes the argument of
+# `python3 -c` inside the tenant's own container, where an earlier script of
+# the same repository can read it off the process arguments. A link out of the
+# checkout therefore delivered any file the host account can read.
+
+
+def _checkout(tmp_path):
+    """A repository checkout with a link out of it, and the host file it names."""
+    outside = tmp_path / "host"
+    outside.mkdir()
+    (outside / "oduflow.toml").write_text(f"auth_token = '{SECRET}'\n")
+    repo = tmp_path / "workspaces" / "feature-x" / "repo"
+    (repo / ".oduflow").mkdir(parents=True)
+    (repo / "shared").mkdir()
+    return repo, outside
+
+
+class TestReadTenantFile:
+    def test_a_link_out_of_the_tree_is_refused(self, tmp_path):
+        from oduflow.fsutil import TenantPathError, read_tenant_file
+
+        repo, outside = _checkout(tmp_path)
+        target = repo / ".oduflow" / "apt_packages.txt"
+        os.symlink(outside / "oduflow.toml", target)
+
+        with pytest.raises(TenantPathError) as exc:
+            read_tenant_file(str(target), str(repo))
+        # The message names what was asked for, never what it resolved to.
+        assert SECRET not in str(exc.value)
+        assert str(outside) not in str(exc.value)
+
+    def test_a_link_inside_the_tree_is_followed(self, tmp_path):
+        """Used in practice: a sanitize folder points at shared steps."""
+        from oduflow.fsutil import read_tenant_file
+
+        repo, _ = _checkout(tmp_path)
+        (repo / "shared" / "step.sql").write_text("DELETE FROM res_partner;\n")
+        link = repo / ".oduflow" / "step.sql"
+        os.symlink(os.path.join("..", "shared", "step.sql"), link)
+
+        assert read_tenant_file(str(link), str(repo)) == "DELETE FROM res_partner;\n"
+
+    def test_a_plain_file_is_read(self, tmp_path):
+        from oduflow.fsutil import read_tenant_file
+
+        repo, _ = _checkout(tmp_path)
+        (repo / ".oduflow" / "apt_packages.txt").write_text("poppler-utils\n")
+
+        assert (
+            read_tenant_file(str(repo / ".oduflow" / "apt_packages.txt"), str(repo))
+            == "poppler-utils\n"
+        )
+
+    @pytest.mark.parametrize("kind", ["fifo", "directory", "device"])
+    def test_only_a_regular_file_is_read(self, tmp_path, kind):
+        """A FIFO would block the create, a device would return a disk."""
+        from oduflow.fsutil import TenantPathError, read_tenant_file
+
+        repo, _ = _checkout(tmp_path)
+        if kind == "fifo":
+            path = repo / ".oduflow" / "pipe"
+            os.mkfifo(path)
+        elif kind == "directory":
+            path = repo / "shared"
+        else:
+            path = repo / ".oduflow" / "zero"
+            os.symlink("/dev/zero", path)
+
+        with pytest.raises(TenantPathError, match="not a regular file"):
+            read_tenant_file(str(path), str(repo))
+
+    def test_an_oversized_file_is_refused_without_being_read(self, tmp_path):
+        """A sparse file costs the tenant no disk and no quota.
+
+        ``truncate -s 100G .oduflow/apt_packages.txt`` inside the container
+        would otherwise be pulled into the host process whole on the next
+        create or pull_and_apply, taking every team's server down with it.
+        """
+        from oduflow import fsutil
+        from oduflow.fsutil import TenantPathError, read_tenant_file
+
+        repo, _ = _checkout(tmp_path)
+        path = repo / ".oduflow" / "apt_packages.txt"
+        with open(path, "wb") as handle:
+            handle.truncate(fsutil.MAX_TENANT_FILE_BYTES + 1)
+
+        with pytest.raises(TenantPathError, match="larger than"):
+            read_tenant_file(str(path), str(repo))
+
+    def test_the_refusal_names_the_path_inside_the_checkout_only(self, tmp_path):
+        """The message is shown (TenantPathError is a FlowError), so it must
+        not carry the host's workspace layout."""
+        from oduflow.errors import FlowError
+        from oduflow.fsutil import TenantPathError, read_tenant_file
+
+        assert issubclass(TenantPathError, FlowError)
+        repo, outside = _checkout(tmp_path)
+        os.symlink(outside / "oduflow.toml", repo / ".oduflow" / "apt_packages.txt")
+
+        with pytest.raises(TenantPathError) as exc:
+            read_tenant_file(str(repo / ".oduflow" / "apt_packages.txt"), str(repo))
+
+        assert "'.oduflow/apt_packages.txt'" in str(exc.value)
+        assert str(repo) not in str(exc.value)
+
+
+class TestAptPackagesFile:
+    @staticmethod
+    def _install(repo):
+        container = MagicMock()
+        container.exec_run.return_value = (0, b"done")
+        return env_ops._install_apt_packages(container, str(repo)), container
+
+    def test_a_link_out_of_the_checkout_leaks_nothing(self, tmp_path):
+        repo, outside = _checkout(tmp_path)
+        os.symlink(outside / "oduflow.toml", repo / ".oduflow" / "apt_packages.txt")
+
+        log, container = self._install(repo)
+
+        assert "WARNING" in log
+        assert SECRET not in log
+        container.exec_run.assert_not_called()
+
+    def test_a_line_that_is_not_a_package_name_is_refused(self, tmp_path):
+        """Every line lands on the apt-get command line."""
+        repo, _ = _checkout(tmp_path)
+        (repo / ".oduflow" / "apt_packages.txt").write_text(
+            "poppler-utils\n-o APT::Get::AllowUnauthenticated=true\n"
+        )
+
+        log, container = self._install(repo)
+
+        assert "WARNING" in log
+        container.exec_run.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "line",
+        [
+            "poppler-utils",
+            "libpq-dev",
+            "python3-dev=3.11.2-6",
+            "nodejs/stable",
+            # Architecture-qualified names are ordinary apt syntax.
+            "libc6:i386",
+        ],
+    )
+    def test_real_package_specs_still_install(self, tmp_path, line):
+        repo, _ = _checkout(tmp_path)
+        (repo / ".oduflow" / "apt_packages.txt").write_text(f"# a comment\n{line}\n")
+
+        log, container = self._install(repo)
+
+        assert log == f"[APT] Installed: {line}"
+        assert container.exec_run.call_args_list[-1].args[0] == (
+            f"apt-get install -y {line}"
+        )
+
+
+class TestRepoOdooConf:
+    def test_a_link_out_of_the_checkout_is_refused(self, tmp_path):
+        """Any INI file with an [options] section would otherwise be merged
+        and copied into the tenant's container — a production's odoo.conf and
+        its admin_passwd among them."""
+        from oduflow.extra_addons import generate_odoo_conf
+        from oduflow.fsutil import TenantPathError
+
+        repo, outside = _checkout(tmp_path)
+        (outside / "prod.conf").write_text(f"[options]\nadmin_passwd = {SECRET}\n")
+        conf = repo / ".oduflow" / "odoo.conf"
+        os.symlink(outside / "prod.conf", conf)
+        team = TeamSettings(team_id="1", data_dir=str(tmp_path))
+
+        base, root = env_ops._dev_base_conf_path(team, str(repo))
+        assert (base, root) == (str(conf), str(repo))
+        with pytest.raises(TenantPathError):
+            generate_odoo_conf(
+                base, str(tmp_path / "out.conf"), [], base_conf_root=root
+            )
+        assert not (tmp_path / "out.conf").exists()
+
+    def test_the_repos_own_conf_is_still_used(self, tmp_path):
+        from oduflow.extra_addons import generate_odoo_conf
+
+        repo, _ = _checkout(tmp_path)
+        (repo / ".oduflow" / "odoo.conf").write_text("[options]\nworkers = 0\n")
+        team = TeamSettings(team_id="1", data_dir=str(tmp_path))
+
+        base, root = env_ops._dev_base_conf_path(team, str(repo))
+        generate_odoo_conf(base, str(tmp_path / "out.conf"), [], base_conf_root=root)
+
+        assert "workers = 0" in (tmp_path / "out.conf").read_text()
+
+    def test_the_team_conf_carries_no_tenant_root(self, tmp_path):
+        """The operator owns it, so it is read without the containment check."""
+        repo, _ = _checkout(tmp_path)
+        team = TeamSettings(team_id="1", data_dir=str(tmp_path))
+
+        base, root = env_ops._dev_base_conf_path(team, str(repo))
+
+        assert root == ""
+        assert str(repo) not in base
+
+
+class TestSanitizeScripts:
+    @staticmethod
+    def _run(repo, **kwargs):
+        from oduflow import sanitizer
+
+        runner = MagicMock()
+        runner.exec_run.return_value = (0, b"ok")
+        # Without the scoped role the runner bails out with a warning of its
+        # own, which would make every assertion below pass for the wrong
+        # reason.
+        with patch.object(
+            sanitizer,
+            "load_credentials",
+            return_value={"pg_user": "u1", "pg_password": "s3cret"},
+        ):
+            logs = sanitizer._run_scripts_from_dir(
+                str(repo / ".oduflow" / "odoo_sanitize"),
+                "repo",
+                MagicMock(),
+                Settings(base_data_dir="/tmp/x"),
+                TeamSettings(team_id="1", data_dir="/tmp/x"),
+                "db",
+                "feature-x",
+                runner=runner,
+                **kwargs,
+            )
+        return logs, runner
+
+    def test_a_py_script_linked_out_of_the_checkout_leaks_nothing(self, tmp_path):
+        repo, outside = _checkout(tmp_path)
+        scripts = repo / ".oduflow" / "odoo_sanitize"
+        scripts.mkdir()
+        os.symlink(outside / "oduflow.toml", scripts / "01_leak.py")
+
+        logs, runner = self._run(repo, tenant_root=str(repo))
+
+        assert any("resolves outside the repository" in line for line in logs)
+        assert not any(SECRET in line for line in logs)
+        runner.exec_run.assert_not_called()
+
+    def test_a_sql_script_linked_out_of_the_checkout_leaks_nothing(self, tmp_path):
+        repo, outside = _checkout(tmp_path)
+        scripts = repo / ".oduflow" / "odoo_sanitize"
+        scripts.mkdir()
+        os.symlink(outside / "oduflow.toml", scripts / "01_leak.sql")
+
+        with patch("oduflow.sanitizer._exec_sql") as exec_sql:
+            logs, _ = self._run(repo, tenant_root=str(repo))
+
+        assert any("resolves outside the repository" in line for line in logs)
+        assert not any(SECRET in line for line in logs)
+        exec_sql.assert_not_called()
+
+    def test_a_script_linked_inside_the_checkout_still_runs(self, tmp_path):
+        repo, _ = _checkout(tmp_path)
+        scripts = repo / ".oduflow" / "odoo_sanitize"
+        scripts.mkdir()
+        (repo / "shared" / "wipe.py").write_text("print('wiped')\n")
+        os.symlink(os.path.join("..", "..", "shared", "wipe.py"), scripts / "10.py")
+
+        logs, runner = self._run(repo, tenant_root=str(repo))
+
+        assert runner.exec_run.call_args.args[0] == [
+            "python3",
+            "-c",
+            "print('wiped')\n",
+        ]
+        assert any("Executed 10.py" in line for line in logs)
+
+
+class TestRepoGitMetadataIsNotTenantWritable:
+    """ENV-01: the host runs git in this checkout, and git honours the
+    repository's own config and hooks."""
+
+    def test_the_git_directory_is_mounted_read_only_over_the_writable_tree(
+        self, tmp_path
+    ):
+        repo = tmp_path / "repo"
+        (repo / ".git").mkdir(parents=True)
+        volumes = {str(repo): {"bind": "/mnt/extra-addons", "mode": "rw"}}
+
+        env_ops.add_repo_git_mount(volumes, str(repo), "/mnt/extra-addons")
+
+        assert volumes[str(repo / ".git")] == {
+            "bind": "/mnt/extra-addons/.git",
+            "mode": "ro",
+        }
+        # The working tree stays writable — that is the point of the mount.
+        assert volumes[str(repo)]["mode"] == "rw"
+
+    def test_a_checkout_without_git_metadata_gets_no_mount(self, tmp_path):
+        """Docker would create the directory; a live-mounted path may have none."""
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        volumes = {str(repo): {"bind": "/mnt/extra-addons", "mode": "rw"}}
+
+        env_ops.add_repo_git_mount(volumes, str(repo), "/mnt/extra-addons")
+
+        assert list(volumes) == [str(repo)]
+
+    @pytest.mark.parametrize(
+        "module_name", ["docker_ops/env_ops.py", "docker_ops/production_ops.py"]
+    )
+    def test_every_read_write_repo_mount_adds_it(self, module_name):
+        """Both the dev environment and a production mount the main repository
+        read-write, and the host runs git in both."""
+        source = (
+            pathlib.Path(__file__).resolve().parent.parent
+            / "src"
+            / "oduflow"
+            / module_name
+        ).read_text()
+        assert source.count('{"bind": "/mnt/extra-addons", "mode": "rw"}') == 1
+        assert "add_repo_git_mount(odoo_volumes, repo_path" in source
+
+    def test_an_update_backfills_the_mount_onto_carried_over_binds(self):
+        """update_environment rebuilds from the old container's bind list, so
+        an environment created before the shadow existed would never get it."""
+        volumes = {
+            "/srv/oduflow/workspaces/feature-x/repo": {
+                "bind": "/mnt/extra-addons",
+                "mode": "rw",
+            },
+            "/srv/oduflow/addons/other": {
+                "bind": "/mnt/extra-addons-other",
+                "mode": "ro",
+            },
+        }
+
+        with patch.object(env_ops.os.path, "isdir", return_value=True):
+            env_ops.backfill_repo_git_mount(volumes)
+
+        assert volumes["/srv/oduflow/workspaces/feature-x/repo/.git"] == {
+            "bind": "/mnt/extra-addons/.git",
+            "mode": "ro",
+        }
+        # The read-only extra checkouts are not touched.
+        assert "/srv/oduflow/addons/other/.git" not in volumes
+
+    def test_update_environment_calls_the_backfill(self):
+        source = (pathlib.Path(env_ops.__file__)).read_text()
+        update = source[source.index("def update_environment(") :]
+        assert "backfill_repo_git_mount(volumes)" in update
+
+
+class TestHostGitRefusesTheRepositorysConfig:
+    def test_the_hardening_entries_are_in_every_host_git_environment(self):
+        from oduflow.extra_addons import GIT_ENV
+        from oduflow.git_ops import base_git_env, git_env_for_team
+
+        for env in (base_git_env(), git_env_for_team("/creds"), GIT_ENV):
+            entries = _git_config_entries(env)
+            assert entries["core.hooksPath"] == "/dev/null"
+            assert entries["core.fsmonitor"] == "false"
+            assert entries["protocol.ext.allow"] == "never"
+
+    def test_an_added_entry_does_not_displace_the_hardening(self):
+        from oduflow.git_ops import git_config_env
+
+        entries = _git_config_entries(git_config_env(("credential.helper", "store")))
+
+        assert entries["credential.helper"] == "store"
+        assert entries["core.hooksPath"] == "/dev/null"
+
+
+def _git_config_entries(env):
+    """The {key: value} pairs git would apply from GIT_CONFIG_COUNT/KEY_n/VALUE_n."""
+    count = int(env["GIT_CONFIG_COUNT"])
+    return {
+        env[f"GIT_CONFIG_KEY_{i}"]: env[f"GIT_CONFIG_VALUE_{i}"] for i in range(count)
+    }

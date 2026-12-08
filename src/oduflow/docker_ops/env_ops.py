@@ -75,8 +75,8 @@ from oduflow.errors import (
     PrerequisiteNotMetError,
     ProtectedError,
 )
-from oduflow.fsutil import copy_tenant_tree
-from oduflow.git_ops import RepoAuthError, git_env_for_team
+from oduflow.fsutil import TenantPathError, copy_tenant_tree, read_tenant_file
+from oduflow.git_ops import RepoAuthError, base_git_env, git_env_for_team
 from oduflow.hostname_registry import (
     CAPACITY_RESERVATION,
     allocate_hostname,
@@ -1553,6 +1553,75 @@ def _reconcile_team_overlays(
         results.append(record)
 
 
+# A Debian package name, optionally architecture-qualified (``libc6:i386``)
+# and pinned to a version or a release. Every
+# line of .oduflow/apt_packages.txt lands on the apt-get command line, so a
+# line that is not a package name — "-o APT::Get::AllowUnauthenticated=true",
+# or a whitespace-separated dump of some other file — must not be passed as
+# one.
+_APT_PACKAGE_RE = re.compile(
+    r"^[a-z0-9][a-z0-9+.-]*(:[a-z0-9][a-z0-9-]*)?"
+    r"(=[A-Za-z0-9.+:~-]+|/[a-z0-9.-]+)?$"
+)
+
+
+def add_repo_git_mount(
+    volumes: dict[str, dict[str, str]], repo_path: str, container_base: str
+) -> None:
+    """Shadow the checkout's ``.git`` with a read-only mount of itself.
+
+    The checkout is bind-mounted read-write so the code in it can be edited
+    from inside the container, and that mount carries ``.git`` with it. But
+    Oduflow runs ``git`` in this very directory **on the host**, as the
+    account it was started with (root by default): pull, fetch,
+    ``reset --hard``, ``checkout`` (which runs the repository's hooks),
+    ``rev-parse`` and ``archive`` for an image build. Git honours the
+    repository's own ``config`` and ``hooks/``, and both have plenty of ways
+    to name a program to execute — ``core.fsmonitor``,
+    ``credential.helper = !cmd``, an ``ext::`` remote, a ``filter`` smudge
+    command, any file under ``hooks/``. A tenant who is root in its own
+    container could write them, and the next pull ran them on the host with
+    every team's data, the Docker socket and oduflow.toml in reach.
+
+    Mounting the same directory read-only over the writable one takes that
+    away without taking away the point of the mount: the working tree stays
+    writable, only the metadata is frozen, and a mount point cannot be
+    unlinked from inside the container. Oduflow's own git keeps working, since
+    the host writes the real directory, not the mount.
+
+    Nothing legitimate loses: Oduflow never runs git inside this container,
+    the coding agent works in its own full clone (``/workspace/<slug>``), and
+    this checkout carries no git credentials, so only purely local commands
+    could ever have worked here — in a tree the next pull resets with
+    ``reset --hard`` anyway.
+
+    No-op when there is no ``.git`` directory (a live-mounted path that is not
+    a checkout), so Docker is never asked to create one.
+    """
+    git_dir = os.path.join(repo_path, ".git")
+    if os.path.isdir(git_dir):
+        volumes[git_dir] = {"bind": f"{container_base}/.git", "mode": "ro"}
+
+
+def backfill_repo_git_mount(volumes: dict[str, dict[str, str]]) -> None:
+    """Add :func:`add_repo_git_mount` to binds carried over from a container.
+
+    ``update_environment`` rebuilds the container from the *old* one's bind
+    list rather than from scratch, so an environment created before the
+    read-only ``.git`` shadow existed would carry a writable ``.git`` into
+    every new container it ever gets — while the host keeps running git in
+    that checkout on each pull. Update is the operation an existing
+    environment actually receives, so the mount is backfilled here; create and
+    recreate build the set themselves.
+    """
+    for source in [
+        source
+        for source, spec in volumes.items()
+        if spec.get("bind") == "/mnt/extra-addons"
+    ]:
+        add_repo_git_mount(volumes, source, "/mnt/extra-addons")
+
+
 def _install_apt_packages(container: Any, repo_path: str) -> str:
     """Install apt packages. Returns a human-readable log of what happened."""
     apt_file = os.path.join(repo_path, ".oduflow", "apt_packages.txt")
@@ -1560,12 +1629,32 @@ def _install_apt_packages(container: Any, repo_path: str) -> str:
         logger.debug("No .oduflow/apt_packages.txt in repo, skipping apt install")
         return ""
 
-    with open(apt_file) as f:
-        packages = [
-            line.strip() for line in f if line.strip() and not line.startswith("#")
-        ]
+    # The file comes out of a checkout the tenant can write, and what it holds
+    # is echoed back in this function's return value, so a link out of the
+    # checkout would read any file the host account can and hand it over.
+    try:
+        content = read_tenant_file(apt_file, repo_path)
+    except TenantPathError as exc:
+        warning = f"[APT] WARNING: .oduflow/apt_packages.txt skipped: {exc}"
+        logger.warning(warning)
+        return warning
+
+    packages = [
+        line.strip()
+        for line in content.splitlines()
+        if line.strip() and not line.startswith("#")
+    ]
     if not packages:
         return ""
+
+    rejected = [pkg for pkg in packages if not _APT_PACKAGE_RE.match(pkg)]
+    if rejected:
+        warning = (
+            "[APT] WARNING: .oduflow/apt_packages.txt skipped: "
+            f"not package names: {', '.join(rejected[:5])}"
+        )
+        logger.warning(warning)
+        return warning
 
     logger.info("Updating apt and installing packages: %s", " ".join(packages))
     exit_code, output = container.exec_run("apt-get update", user="root")
@@ -3476,6 +3565,7 @@ def _create_environment_impl(
         **(resolved_env_vars or {}),
     }
     odoo_volumes = {repo_path: {"bind": "/mnt/extra-addons", "mode": "rw"}}
+    add_repo_git_mount(odoo_volumes, repo_path, "/mnt/extra-addons")
 
     for host_path, container_path in extra_mount_paths:
         odoo_volumes[host_path] = {"bind": container_path, "mode": "ro"}
@@ -3483,12 +3573,14 @@ def _create_environment_impl(
     from oduflow.extra_addons import generate_odoo_conf, resolve_main_addons_path
 
     odoo_conf_to_copy = os.path.join(workspace_path, "odoo.conf")
+    base_conf, base_conf_root = _dev_base_conf_path(team, repo_path)
     generate_odoo_conf(
-        _dev_base_conf_path(team, repo_path),
+        base_conf,
         odoo_conf_to_copy,
         extra_conf_paths,
         resolve_main_addons_path(repo_path),
         odoo_image=odoo_image,
+        base_conf_root=base_conf_root,
     )
 
     template_upgrades: dict[str, tuple[str, str]] = {}
@@ -5639,8 +5731,13 @@ def _detect_local_changes(
     return None, changed
 
 
-def _dev_base_conf_path(team: TeamSettings, repo_path: str) -> str:
+def _dev_base_conf_path(team: TeamSettings, repo_path: str) -> tuple[str, str]:
     """Resolve the dev base conf: repo ``.oduflow/odoo.conf`` > team > bundled.
+
+    Returns ``(path, tenant_root)``. *tenant_root* is the checkout when the
+    conf came from the repository, so :func:`generate_odoo_conf` knows it is
+    reading a tenant's file and must not follow it out of that tree; it is
+    empty for the team and bundled confs, which the operator owns.
 
     Always a path: :func:`_resolve_instance_conf` falls back to the bundled
     ``odoo.conf``.
@@ -5648,8 +5745,8 @@ def _dev_base_conf_path(team: TeamSettings, repo_path: str) -> str:
     repo_conf = os.path.join(repo_path, ".oduflow", "odoo.conf")
     if os.path.isfile(repo_conf):
         logger.info("Using odoo.conf from repository")
-        return repo_conf
-    return str(_resolve_instance_conf("odoo.conf", team.data_dir))
+        return repo_conf, repo_path
+    return str(_resolve_instance_conf("odoo.conf", team.data_dir)), ""
 
 
 def _reapply_odoo_conf(
@@ -5700,12 +5797,14 @@ def _reapply_odoo_conf(
         ]
     generated_conf = os.path.join(workspace_path, "odoo.conf")
     main_addons_path = resolve_main_addons_path(repo_path)
+    base_conf, base_conf_root = _dev_base_conf_path(team, repo_path)
     generate_odoo_conf(
-        _dev_base_conf_path(team, repo_path),
+        base_conf,
         generated_conf,
         extra_container_paths,
         main_addons_path,
         odoo_image=labels.get(settings.image_label, ""),
+        base_conf_root=base_conf_root,
     )
     _copy_file_to_container(container, generated_conf, "/etc/odoo")
     return True
@@ -6936,6 +7035,7 @@ def _repair_extra_worktrees(workspace_path: str) -> None:
                 check=True,
                 capture_output=True,
                 timeout=60,
+                env=base_git_env(),
             )
         except (OSError, subprocess.SubprocessError) as exc:
             logger.warning("Could not repair extra worktree %s: %s", worktree_path, exc)
@@ -7211,6 +7311,8 @@ def update_environment(
             volumes[parts[0]] = {"bind": parts[1], "mode": parts[2]}
         elif len(parts) == 2:
             volumes[parts[0]] = {"bind": parts[1], "mode": "rw"}
+
+    backfill_repo_git_mount(volumes)
 
     if extra_checkout_overrides is not None:
         _replace_extra_checkout_mounts(

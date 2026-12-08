@@ -29,6 +29,14 @@ def cred_file(tmp_path):
     return str(path)
 
 
+def _git_config_entries(env: dict) -> dict:
+    """The {key: value} pairs git would apply from GIT_CONFIG_COUNT/KEY_n/VALUE_n."""
+    count = int(env["GIT_CONFIG_COUNT"])
+    return {
+        env[f"GIT_CONFIG_KEY_{i}"]: env[f"GIT_CONFIG_VALUE_{i}"] for i in range(count)
+    }
+
+
 class TestListCredentials:
     def test_lists_host_and_username_per_entry(self, cred_file):
         entries = git_ops.list_credentials(cred_file)
@@ -356,10 +364,13 @@ class TestPullRepo:
         with patch("subprocess.run", side_effect=wrapped):
             git_ops.pull_repo("/repo", "main", cred_file="/creds")
 
-        assert envs and all(
-            e["GIT_CONFIG_VALUE_0"] == "store --file /creds" for e in envs
-        )
-        assert all(e["GIT_CONFIG_KEY_0"] == "credential.helper" for e in envs)
+        # By entry, not by index: the hardening entries come first, so the
+        # credential helper's position is an implementation detail.
+        assert envs
+        for env in envs:
+            assert _git_config_entries(env)["credential.helper"] == (
+                "store --file /creds"
+            )
 
     def test_without_a_credential_file_the_base_environment_is_used(self):
         run, _ = self._runner(["old", "new"])
@@ -372,7 +383,15 @@ class TestPullRepo:
         with patch("subprocess.run", side_effect=wrapped):
             git_ops.pull_repo("/repo", "main")
 
-        assert envs and all("GIT_CONFIG_VALUE_0" not in e for e in envs)
+        # No credential helper is configured, but the hardening entries are
+        # always there — they are what keeps the repository's own config from
+        # naming a program for the host git to run.
+        assert envs
+        for env in envs:
+            entries = _git_config_entries(env)
+            assert "credential.helper" not in entries
+            assert entries["core.hooksPath"] == "/dev/null"
+            assert entries["protocol.ext.allow"] == "never"
 
     def test_git_never_prompts_for_credentials(self):
         # An interactive prompt inside a server thread would hang the pull.
