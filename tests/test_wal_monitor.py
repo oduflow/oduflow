@@ -1,15 +1,20 @@
 import errno
+import fcntl
+import json
 import subprocess
+import threading
 import time
+from contextlib import ExitStack
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
 
+import docker
 from oduflow import wal_monitor as wal
 from oduflow.docker_ops import system_ops
-from oduflow.errors import PrerequisiteNotMetError
+from oduflow.errors import BusyError, PrerequisiteNotMetError
 from oduflow.settings import BackupSettings, Settings
 
 
@@ -174,6 +179,7 @@ def test_release_restores_the_original_restart_policy(settings):
         patch.object(wal, "sample_local", return_value=current),
         patch("oduflow.walg.storage_status", return_value={"status": "ok"}),
         patch.object(wal, "recovery_fence"),
+        patch("oduflow.walg.ensure_managed_archive"),
     ):
         wal.control(settings, client, "release", "ALL-PRODUCTIONS")
     for container in [app, pg]:
@@ -222,29 +228,304 @@ def test_recent_preflight_failure_still_drives_the_status(settings):
     walg._readiness.clear()
 
 
-def test_queue_size_stops_production_even_with_plenty_of_disk(settings):
+def test_oversized_queue_during_outage_allows_recovery_and_release(settings):
     client, pg, app, events = containers(settings)
     current = sample(free=50 * wal.GIB, queued=600)
-    with patch.object(wal, "sample_local", return_value=current):
-        wal.Monitor().tick(settings, client)
-    assert wal.state(settings)["latched"] is True
-    assert "queue" in wal.state(settings)["reason"]
-    assert events == [app.name, pg.name]
-
-
-def test_recovery_can_drain_oversized_queue_but_cannot_release(settings):
-    client, pg, app, events = containers(settings)
-    current = sample(free=50 * wal.GIB, queued=600)
-    wal._save(settings, {"version": 1, "latched": True, "recovering": True})
     with (
         patch.object(wal, "sample_local", return_value=current),
-        patch("oduflow.walg.storage_status", return_value={"status": "ok"}),
+        patch(
+            "oduflow.walg.storage_status",
+            return_value={"status": "error", "detail": "unreachable"},
+        ),
+        patch("oduflow.walg.ensure_managed_archive"),
+        patch.object(wal, "recovery_fence"),
     ):
         wal.Monitor().tick(settings, client)
-        with pytest.raises(PrerequisiteNotMetError, match="queue to fall"):
-            wal.control(settings, client, "release", "ALL-PRODUCTIONS")
-    pg.stop.assert_not_called()
-    assert app.name in events
+        assert not wal.state(settings)["latched"]
+        assert not events
+        # Legacy latch from an older version.
+        wal._save(settings, {"version": 1, "latched": True, "recovering": True})
+        wal.control(settings, client, "release", "ALL-PRODUCTIONS")
+        assert not wal.state(settings)["latched"]
+
+
+def test_archive_incident_repeats_and_closes_once_after_restart(settings, caplog):
+    caplog.set_level("INFO", logger="oduflow")
+
+    def tick(now, count, reachable, last=None):
+        current = sample(now=now, queued=count, free=50 * wal.GIB)
+        current["oldest_ready_seconds"] = 1
+        if last:
+            current["last_attempt"] = {"finished_at": last, "exit_code": 0}
+        with (
+            patch.object(wal, "sample_local", return_value=current),
+            patch(
+                "oduflow.walg.storage_status",
+                return_value={
+                    "status": "ok" if reachable else "error",
+                    "detail": "storage probe",
+                },
+            ),
+            patch("oduflow.walg.generate_segment"),
+        ):
+            monitor = wal.Monitor()
+            monitor.tick(settings, MagicMock())
+            return monitor.latest
+
+    tick(1000, 130, True)
+    tick(1015, 600, False)
+    tick(1030, 600, False)
+    tick(1316, 600, False)
+    assert tick(1331, 0, True, 999)["archive_status"] == "warn"
+    assert tick(1346, 0, True, 1345)["archive_status"] == "ok"
+    tick(1361, 0, True, 1345)
+    assert [
+        r.levelname for r in caplog.records if "event=wal_archive_degraded" in r.message
+    ] == ["WARNING", "ERROR", "ERROR"]
+    assert caplog.text.count("event=wal_archive_recovered") == 1
+
+
+def _incident_tick(settings, current, storage="ok", monitor=None):
+    monitor = monitor or wal.Monitor()
+    with (
+        patch.object(wal, "sample_local", side_effect=[current]),
+        patch(
+            "oduflow.walg.storage_status",
+            return_value={"status": storage, "detail": "storage probe"},
+        ),
+        patch("oduflow.walg.generate_segment") as segment,
+    ):
+        try:
+            monitor.tick(settings, MagicMock())
+        except RuntimeError:
+            pass
+    return monitor.latest, segment.call_count
+
+
+def test_idle_cluster_generates_wal_to_close_an_incident(settings, caplog):
+    caplog.set_level("INFO", logger="oduflow")
+
+    def idle(now, **extra):
+        return {**sample(now=now, queued=0, free=50 * wal.GIB), **extra}
+
+    # A cluster without an incident never generates WAL of its own.
+    assert _incident_tick(settings, idle(985))[1] == 0
+    assert _incident_tick(settings, idle(1000), storage="error")[1] == 0
+    latest, segments = _incident_tick(settings, idle(1015))
+    assert (latest["archive_status"], segments) == ("warn", 1)
+    # Across servers: bounded while waiting, retried if it got lost.
+    assert _incident_tick(settings, idle(1030))[1] == 0
+    assert _incident_tick(settings, idle(1315))[1] == 1
+    uploaded = {"finished_at": 1316, "exit_code": 0}
+    latest, segments = _incident_tick(settings, idle(1330, last_attempt=uploaded))
+    assert (latest["archive_status"], segments) == ("ok", 0)
+    assert "event=wal_archive_recovered" in caplog.text
+
+
+def test_disk_protection_never_generates_wal(settings):
+    current = sample(queued=0, free=50 * wal.GIB)
+    _incident_tick(settings, current, storage="error")
+    wal._save(settings, {"version": 1, "latched": True, "recovering": True})
+    with patch.object(wal, "enforce_stop"):
+        assert _incident_tick(settings, {**current, "sampled_at": 1015})[1] == 0
+
+
+def test_incident_lock_held_elsewhere_never_blocks_disk_protection(
+    settings, tmp_path, caplog
+):
+    with (tmp_path / "wal_incident.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        latest, _ = _incident_tick(settings, sample(), storage="error")
+    assert latest["archive_status"] == "error"
+    assert "wal_archive_degraded" not in caplog.text
+    assert "Could not record" not in caplog.text
+    _incident_tick(settings, sample(), storage="error")
+    assert caplog.text.count("event=wal_archive_degraded") == 1
+
+
+def test_incident_is_logged_after_the_lock_is_released(settings, tmp_path):
+    def log(*args):
+        with (tmp_path / "wal_incident.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    with patch.object(wal.logger, "log", side_effect=log) as logged:
+        _incident_tick(settings, sample(), storage="error")
+    logged.assert_called_once()
+    assert (tmp_path / "wal_incident.json").exists()
+
+
+def test_incident_is_logged_when_it_cannot_be_saved(settings, caplog):
+    with patch.object(wal, "_save_incident", side_effect=OSError(errno.ENOSPC, "full")):
+        _incident_tick(settings, sample(), storage="error")
+    assert "event=wal_archive_degraded" in caplog.text
+
+
+@pytest.mark.parametrize("read_only", [False, True])
+def test_unsaved_incident_is_not_logged_on_every_sample(
+    settings, tmp_path, caplog, read_only
+):
+    caplog.set_level("INFO", logger="oduflow")
+    monitor = wal.Monitor()
+    if read_only:
+        (tmp_path / "wal_incident.lock").mkdir()  # opening it fails
+
+    def degraded():
+        return [
+            r.levelname
+            for r in caplog.records
+            if "event=wal_archive_degraded" in r.message
+        ]
+
+    def tick(now, storage="error", **extra):
+        current = sample(now=now, queued=0, free=50 * wal.GIB)
+        return _incident_tick(settings, {**current, **extra}, storage, monitor)
+
+    with patch.object(wal, "_save_incident", side_effect=OSError(errno.ENOSPC, "full")):
+        # A rising severity is still logged at once.
+        tick(985, storage="ok", ready_bytes=3 * wal.GIB)
+        assert degraded() == ["WARNING"]
+        for now in (1000, 1015, 1030):
+            tick(now)
+        assert degraded() == ["WARNING", "ERROR"]
+        tick(1300)
+        assert degraded() == ["WARNING", "ERROR", "ERROR"]
+        assert caplog.text.count("Could not record") == 1
+        # Without a saved incident nothing bounds generated WAL across servers.
+        assert tick(1315, storage="ok")[1] == 0
+    assert tick(1330, storage="ok")[1] == 0
+
+    # The incident only ever existed in memory, and still closes exactly once.
+    uploaded = {"finished_at": 1340, "exit_code": 0}
+    for now in (1345, 1360):
+        tick(now, storage="ok", last_attempt=uploaded)
+    assert caplog.text.count("event=wal_archive_recovered") == 1
+    # Memory is a fallback: a new incident is not suppressed by the old one.
+    tick(1375)
+    assert len(degraded()) == 4
+
+
+def test_failed_sampling_opens_an_incident(settings, caplog):
+    latest, _ = _incident_tick(settings, RuntimeError("exec failed"))
+    assert "event=wal_archive_degraded" in caplog.text
+    assert "sampling failed" in caplog.text
+    assert "sampled_at" not in latest  # never pretend the sample is fresh
+
+
+def test_failed_protective_stop_still_records_the_incident(settings, caplog):
+    client, pg, app, events = containers(settings)
+    app.stop.side_effect = RuntimeError("stuck app")
+    monitor = wal.Monitor()
+    with (
+        patch.object(
+            wal, "sample_local", return_value=sample(free=wal.GIB, queued=600)
+        ),
+        pytest.raises(PrerequisiteNotMetError, match="will retry"),
+    ):
+        monitor.tick(settings, client)
+    assert "event=wal_archive_degraded" in caplog.text
+
+
+@pytest.mark.parametrize("contents", ["", "{", "[]", "{}", '{"opened_at": "x"}'])
+def test_corrupt_incident_is_rewritten_and_still_closes(
+    settings, tmp_path, caplog, contents
+):
+    caplog.set_level("INFO", logger="oduflow")
+    path = tmp_path / "wal_incident.json"
+    path.write_text(contents)
+    _incident_tick(settings, sample(queued=0, free=50 * wal.GIB))
+    assert caplog.text.count("event=wal_archive_degraded") == 1
+    assert "Could not record" not in caplog.text
+    assert json.loads(path.read_text())["opened_at"] == 1000
+    current = sample(now=1015, queued=0, free=50 * wal.GIB)
+    current["last_attempt"] = {"finished_at": 1010, "exit_code": 0}
+    _incident_tick(settings, current)
+    assert "event=wal_archive_recovered" in caplog.text
+    assert not path.exists()
+
+
+def test_unprovisioned_cluster_has_no_disk_error(settings):
+    monitor = wal._monitor(settings)
+    with patch.object(wal, "sample_local", side_effect=docker.errors.NotFound("pg")):
+        monitor.tick(settings, MagicMock())
+    assert wal.status(settings)["disk_status"] == "off"
+
+
+def test_container_state_follows_protective_stop_and_failed_sampling(settings):
+    client, pg, app, events = containers(settings)
+    pg.stop.side_effect = lambda timeout: setattr(pg, "status", "exited")
+    monitor = wal.Monitor()
+    with patch.object(wal, "sample_local", return_value=sample(free=wal.GIB)):
+        monitor.tick(settings, client)
+    assert monitor.latest["pg_status"] == "exited"
+    with (
+        patch.object(wal, "sample_local", side_effect=RuntimeError("failed")),
+        pytest.raises(RuntimeError),
+    ):
+        monitor.tick(settings, client)
+    assert "pg_status" not in monitor.latest
+
+
+def test_failed_sampling_publishes_only_complete_samples(settings):
+    published = []
+
+    class Recorder(wal.Monitor):
+        def __setattr__(self, name, value):
+            if name == "latest":
+                published.append(set(value))
+            super().__setattr__(name, value)
+
+    monitor = Recorder()
+    monitor.latest = sample()
+    with (
+        patch.object(wal, "sample_local", side_effect=RuntimeError("failed")),
+        pytest.raises(RuntimeError),
+    ):
+        monitor.tick(settings, MagicMock())
+    # Unlocked readers copy whatever was assigned.
+    assert "pg_status" not in published[-1]
+    assert published[-1] == set(monitor.latest)
+
+
+@pytest.mark.parametrize("queued", [130, 600])  # warning and critical size
+def test_queue_size_does_not_hide_a_pause(settings, queued):
+    current = sample(free=50 * wal.GIB, queued=queued)
+    result = wal.assess(settings, current, None, [], {"paused": True})
+    assert result["status"] == ("error" if result["critical_queue"] else "warn")
+    assert "paused" in result["detail"]
+
+
+def test_queue_size_does_not_hide_stalled_or_unreachable_archiving(settings):
+    current = sample(free=50 * wal.GIB, queued=600)
+    result = wal.assess(settings, current, {"last_progress_at": 0}, [], {})
+    assert result["critical_queue"] and "stopped making progress" in result["detail"]
+    latest, _ = _incident_tick(settings, current, storage="error")
+    assert latest["critical_queue"] and latest["detail"] == "storage probe"
+
+
+def test_storage_error_does_not_hide_a_local_cause(settings):
+    current = sample(free=50 * wal.GIB, queued=600)
+    current["archiver"]["archive_command"] = "/bin/true"
+    latest, _ = _incident_tick(settings, current, storage="error")
+    assert "command is not active" in latest["detail"]
+
+    wal._save(settings, {"version": 1, "latched": False, "paused": True})
+    latest, _ = _incident_tick(
+        settings, sample(free=50 * wal.GIB, queued=600), storage="error"
+    )
+    assert "paused" in latest["detail"]
+
+
+def test_storage_error_does_not_hide_disk_protection(settings):
+    wal._save(
+        settings,
+        {"version": 1, "latched": True, "recovering": True, "reason": "disk reserve"},
+    )
+    with patch.object(wal, "enforce_stop"):
+        latest, _ = _incident_tick(
+            settings, sample(free=50 * wal.GIB, queued=600), storage="error"
+        )
+    assert latest["detail"] == "disk reserve"
+    assert latest["archive_detail"] == "storage probe"
 
 
 def test_queue_warning_is_visible_before_stop(settings):
@@ -416,6 +697,38 @@ def test_critical_disk_stops_apps_then_pg_and_survives_restart(settings):
     ensure.assert_not_called()
 
 
+def test_release_from_another_process_is_respected(settings):
+    client, pg, app, events = containers(settings)
+    monitor = wal.Monitor()
+    with patch.object(wal, "sample_local", return_value=sample(free=wal.GIB)):
+        monitor.tick(settings, client)
+    assert events == [app.name, pg.name]
+    # `oduflow wal release` runs elsewhere: only the guard file changes here.
+    wal._save(settings, {"version": 1, "latched": False, "recovering": False})
+    events.clear()
+    with (
+        patch.object(
+            wal, "sample_local", return_value=sample(now=1015, free=50 * wal.GIB)
+        ),
+        patch("oduflow.walg.storage_status", return_value={"status": "ok"}),
+    ):
+        monitor.tick(settings, client)
+    assert not events
+    assert not wal.state(settings)["latched"]
+
+
+def test_unsaved_latch_stays_in_memory_until_it_is_saved(settings):
+    client, pg, app, events = containers(settings)
+    wal._save(settings, {"version": 1, "latched": False})
+    guard = {"version": 1, "latched": True}
+    with patch.object(wal, "_save", side_effect=OSError(errno.ENOSPC, "full")):
+        wal.enforce_stop(client, settings, guard)
+    assert wal.state(settings)["latched"]
+    wal.enforce_stop(client, settings, guard)
+    assert not wal._emergency
+    assert wal.state(settings)["latched"]
+
+
 def test_failed_app_stop_still_stops_pg_and_retries_next_tick(settings):
     client, pg, app, events = containers(settings)
     app.stop.side_effect = RuntimeError("stuck app")
@@ -429,40 +742,205 @@ def test_pg_only_recovery_never_restarts_apps(settings):
     client, pg, app, events = containers(settings)
     pg.exec_run.return_value = (0, b"")
     wal._save(settings, {"version": 1, "latched": True})
+    pg.start.side_effect = lambda: setattr(pg, "status", "running")
+    wal._monitor(settings).latest = {**sample(), "pg_status": "exited"}
     with (
         patch.object(wal, "sample_local", return_value=sample()),
         patch("oduflow.walg.write_walg_config"),
         patch("oduflow.walg.apply_walg_config_ownership"),
-        patch("oduflow.walg.apply_archive_command"),
         patch.object(system_ops, "_wait_pg_ready"),
         patch.object(wal, "recovery_fence"),
+        patch("oduflow.walg.ensure_managed_archive"),
     ):
         wal.control(settings, client, "recover", "ALL-PRODUCTIONS")
+    assert wal._monitor(settings).latest["pg_status"] == "running"
     pg.start.assert_called_once()
     app.start.assert_not_called()
     assert wal.state(settings)["recovering"] is True
     assert wal.state(settings)["latched"] is True
 
 
-def test_release_requires_actual_new_archive_even_if_queue_empty(settings):
-    client, pg, app, events = containers(settings)
-    wal._save(
-        settings,
-        {"version": 1, "latched": True, "recovering": True, "recovery_started_at": 900},
+def test_cli_control_reports_the_current_container_state(settings, tmp_path):
+    # A CLI process has no sample of its own, only the one the server published.
+    (tmp_path / "wal_status.json").write_text(
+        json.dumps(
+            {
+                **sample(now=time.time()),
+                "pg_status": "exited",
+                "status": "ok",
+                "detail": "Archiving WAL",
+            }
+        )
     )
-    current = sample(queued=0)
-    with patch.object(wal, "sample_local", return_value=current):
-        with pytest.raises(PrerequisiteNotMetError, match="confirmed WAL"):
-            wal.control(settings, client, "release", "ALL-PRODUCTIONS")
-    assert wal.state(settings)["latched"] is True
-    current["archiver"]["last_archived_time"] = "1970-01-01 00:16:00+00:00"
+    client, pg, app, events = containers(settings)
+    with patch.object(wal, "cancel_attempt"):
+        result = wal.control(settings, client, "retry", "ALL-PRODUCTIONS")
+    assert result["pg_status"] == "running"
+    assert not result["stale"]
+
+
+def _tick_elsewhere(settings, client):
+    """What the monitor of another process would do at this very moment."""
+    other = wal.Monitor()
+    with patch.object(wal, "sample_local", return_value=sample(free=50 * wal.GIB)):
+        other.tick(settings, client)
+    return other.latest
+
+
+def test_recovery_is_not_undone_by_another_process(settings):
+    client, pg, app, events = containers(settings)
+    pg.status = "exited"
+    wal._save(settings, {"version": 1, "latched": True})
+
+    def start():
+        pg.status = "running"
+        # Started, but recovering=True is only saved once PostgreSQL is ready.
+        assert _tick_elsewhere(settings, client) == {}
+
+    pg.start.side_effect = start
     with (
-        patch.object(wal, "sample_local", return_value=current),
-        patch("oduflow.walg.storage_status", return_value={"status": "ok"}),
+        patch.object(wal, "sample_local", return_value=sample(free=50 * wal.GIB)),
+        patch("oduflow.walg.write_walg_config"),
+        patch("oduflow.walg.apply_walg_config_ownership"),
+        patch.object(system_ops, "_wait_pg_ready"),
         patch.object(wal, "recovery_fence"),
+        patch("oduflow.walg.ensure_managed_archive"),
+    ):
+        wal.control(settings, client, "recover", "ALL-PRODUCTIONS")
+    assert pg.name not in events
+    assert wal.state(settings)["recovering"] is True
+    with patch("oduflow.walg.storage_status", return_value={"status": "ok"}):
+        assert _tick_elsewhere(settings, client)["pg_status"] == "running"
+    assert pg.name not in events
+
+
+def test_release_is_not_undone_by_another_process(settings):
+    client, pg, app, events = containers(settings)
+    wal._save(settings, {"version": 1, "latched": True, "recovering": True})
+    with (
+        patch.object(wal, "sample_local", return_value=sample(free=50 * wal.GIB)),
+        patch("oduflow.walg.ensure_managed_archive"),
+        patch.object(
+            wal,
+            "recovery_fence",
+            side_effect=lambda *a, **k: _tick_elsewhere(settings, client),
+        ) as fence,
     ):
         wal.control(settings, client, "release", "ALL-PRODUCTIONS")
-    assert wal.state(settings)["latched"] is False
+    fence.assert_called_once()
+    assert not wal.state(settings)["latched"]
+    for container in [app, pg]:
+        assert {"restart_policy": {"Name": "no"}} not in [
+            call.kwargs for call in container.update.call_args_list
+        ]
+
+
+def test_startup_waits_for_a_release_in_another_process(settings):
+    client, pg, app, events = containers(settings)
+    wal._save(settings, {"version": 1, "latched": True})
+    with (
+        patch.object(system_ops, "ensure_prod_infra") as ensure,
+        patch.object(system_ops, "_prod_pg_running", return_value=True),
+    ):
+        startup = threading.Thread(
+            target=system_ops.reconcile_prod_workloads, args=(client, settings)
+        )
+        with wal._guard_lock(settings, 0):
+            startup.start()
+            startup.join(0.2)
+            assert startup.is_alive()
+            wal._save(settings, {"version": 1, "latched": False})
+        startup.join(10)
+    assert not startup.is_alive()
+    assert not events
+    ensure.assert_called_once()
+
+
+def test_hung_process_does_not_switch_protection_off(settings, caplog):
+    client, pg, app, events = containers(settings)
+    monitor = wal.Monitor()
+    with patch.object(wal, "sample_local", return_value=sample(free=wal.GIB)):
+        with wal._guard_lock(settings, 0):
+            monitor.tick(settings, client)
+            assert not events
+            monitor.guard_busy_since -= wal._GUARD_STUCK
+            for _ in range(2):
+                monitor.tick(settings, client)
+        assert events[:2] == [app.name, pg.name]
+        assert caplog.text.count("without its lock") == 1
+        monitor.tick(settings, client)
+    assert monitor.guard_busy_since is None
+
+
+@pytest.mark.parametrize("busy", [True, False])
+def test_production_start_is_checked_even_without_the_lock(settings, tmp_path, busy):
+    client, pg, app, events = containers(settings)
+    with ExitStack() as held:
+        if busy:
+            held.enter_context(wal._guard_lock(settings, 0))
+        else:
+            (tmp_path / ".locks").touch()  # not a directory
+        with (
+            patch.object(wal, "_GUARD_WAIT", 0),
+            patch.object(wal, "sample_local", return_value=sample(free=wal.GIB)),
+        ):
+            wal.Monitor().tick(settings, client, local_only=True)
+    assert events == [app.name, pg.name]
+
+
+def test_unusable_lock_never_stops_the_monitor_but_refuses_control(
+    settings, tmp_path, caplog
+):
+    client, pg, app, events = containers(settings)
+    (tmp_path / ".locks").touch()  # not a directory
+    with patch.object(wal, "sample_local", return_value=sample(free=wal.GIB)):
+        monitor = wal.Monitor()
+        for _ in range(2):
+            monitor.tick(settings, client)
+        assert events[:2] == [app.name, pg.name]
+        assert caplog.text.count("without its lock") == 1
+        with pytest.raises(PrerequisiteNotMetError, match="Cannot take a lock"):
+            wal.control(settings, client, "recover", "ALL-PRODUCTIONS")
+    pg.start.assert_not_called()
+
+
+def test_control_refuses_while_another_process_decides(settings):
+    client, pg, app, events = containers(settings)
+    with (
+        wal._guard_lock(settings, 0),
+        patch.object(wal, "_GUARD_WAIT", 0),
+        pytest.raises(BusyError, match="Another Oduflow process"),
+    ):
+        wal.control(settings, client, "pause", "ALL-PRODUCTIONS")
+    assert not wal.state(settings)["paused"]
+
+
+def test_storage_probe_does_not_hold_up_other_processes(settings):
+    def probe(*args):
+        with wal._guard_lock(settings, 0):
+            return {"status": "ok"}
+
+    with (
+        patch.object(wal, "sample_local", return_value=sample(free=50 * wal.GIB)),
+        patch("oduflow.walg.storage_status", side_effect=probe) as probed,
+    ):
+        wal.Monitor().tick(settings, MagicMock())
+    probed.assert_called_once()
+
+
+def test_release_refuses_ineffective_archive_command(settings):
+    client, pg, app, events = containers(settings)
+    wal._save(settings, {"version": 1, "latched": True, "recovering": True})
+    with (
+        patch.object(wal, "sample_local", return_value=sample()),
+        patch(
+            "oduflow.walg.ensure_managed_archive",
+            side_effect=PrerequisiteNotMetError("archive_mode"),
+        ),
+        pytest.raises(PrerequisiteNotMetError, match="archive_mode"),
+    ):
+        wal.control(settings, client, "release", "ALL-PRODUCTIONS")
+    assert wal.state(settings)["latched"]
     app.start.assert_not_called()
 
 

@@ -110,7 +110,10 @@ def _check_walg(
     from oduflow import wal_monitor
 
     result = wal_monitor.status(settings)
-    return {"status": result["status"], "detail": result["detail"]}
+    return {
+        "status": result.get("archive_status", result["status"]),
+        "detail": result.get("archive_detail", result["detail"]),
+    }
 
 
 def _check_overlays(settings: Settings) -> dict[str, Any]:
@@ -428,9 +431,13 @@ def collect_health(settings: Settings, *, force: bool = False) -> dict[str, Any]
             from oduflow import wal_monitor
 
             result = wal_monitor.status(settings)
+            disk_status = result.get("disk_status", result["status"])
             checks["prod_wal_disk"] = {
-                "status": result["status"],
-                "detail": result["detail"],
+                "status": disk_status,
+                "detail": {
+                    "ok": "Disk headroom available",
+                    "warn": "Less than 15% free",
+                }.get(disk_status, result["detail"]),
                 "free_bytes": result.get("disk_free_bytes"),
             }
     checks["s3"] = _check_s3(settings)

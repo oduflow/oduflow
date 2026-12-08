@@ -349,7 +349,7 @@ def build_admin_routes(
             "schema": schema.schema_json(white_label=branding.is_white_label()),
             # None when the file does not even parse: the forms would show
             # empty values, so the page sends the admin to Raw TOML instead.
-            "values": config_store.mask_raw(file_raw) if file_raw else None,
+            "values": config_store.form_values(file_raw) if file_raw else None,
             # Keys whose value the running server takes from an environment
             # variable instead of the file: variable names, never values.
             "env_overrides": [

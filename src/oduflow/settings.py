@@ -518,7 +518,7 @@ class Settings:
     wal_resume_free_gb: float = 4.0
     wal_stop_within: int = 300
     wal_warn_queue_gb: float = 2.0
-    wal_stop_queue_gb: float = 8.0
+    wal_critical_queue_gb: float = 8.0
 
     # Backup subsystem ([backup] TOML section); None = backups disabled.
     backup: BackupSettings | None = None
@@ -1052,12 +1052,19 @@ class Settings:
             "wal_resume_free_gb": float(wal.get("resume_free_gb", 4)),
             "wal_stop_within": int(wal.get("stop_within", 300)),
             "wal_warn_queue_gb": float(wal.get("warn_queue_gb", 2)),
-            "wal_stop_queue_gb": float(wal.get("stop_queue_gb", 8)),
+            "wal_critical_queue_gb": float(
+                wal["critical_queue_gb"]
+                if "critical_queue_gb" in wal
+                else wal.get("stop_queue_gb", 8)
+            ),
         }
         if any(not 0 < value < 1e9 for value in wal_values.values()):
             raise ValueError("[production.wal] thresholds must be positive and finite")
-        if wal_values["wal_stop_queue_gb"] <= wal_values["wal_warn_queue_gb"]:
-            raise ValueError("[production.wal] stop_queue_gb must exceed warn_queue_gb")
+        if wal_values["wal_critical_queue_gb"] <= wal_values["wal_warn_queue_gb"]:
+            raise ValueError(
+                "[production.wal] critical_queue_gb (legacy stop_queue_gb) "
+                "must exceed warn_queue_gb"
+            )
         if wal_values["wal_resume_free_gb"] <= wal_values["wal_stop_free_gb"]:
             raise ValueError("[production.wal] resume_free_gb must exceed stop_free_gb")
         if wal_values["wal_stall_after"] < wal_values["wal_warn_after"]:
@@ -1292,7 +1299,7 @@ class Settings:
             wal_resume_free_gb=wal_values["wal_resume_free_gb"],
             wal_stop_within=int(wal_values["wal_stop_within"]),
             wal_warn_queue_gb=wal_values["wal_warn_queue_gb"],
-            wal_stop_queue_gb=wal_values["wal_stop_queue_gb"],
+            wal_critical_queue_gb=wal_values["wal_critical_queue_gb"],
             backup=backup,
             etc_dir=etc_dir,
             toml_path=path,

@@ -14,7 +14,7 @@ def _clear_cache():
     health._cache["at"] = 0.0
     with patch(
         "oduflow.wal_monitor.status",
-        return_value={"status": "ok", "detail": "WAL healthy"},
+        return_value={"status": "ok", "disk_status": "ok", "detail": "WAL healthy"},
     ):
         yield
     health._cache["result"] = None
@@ -63,14 +63,37 @@ class TestCollectHealth:
             patch("oduflow.s3_client.check_s3", return_value={"ok": True}),
             patch(
                 "oduflow.wal_monitor.status",
-                return_value={"status": "error", "detail": "TLS verification failed"},
+                return_value={
+                    "status": "error",
+                    "disk_status": "ok",
+                    "detail": "TLS verification failed",
+                },
             ) as probe,
         ):
             result = health.collect_health(settings, force=True)
         probe.assert_called_with(settings)
         assert result["checks"]["s3"]["status"] == "ok"
         assert result["checks"]["walg"]["status"] == "error"
+        assert (
+            result["checks"]["prod_pg"]["status"]
+            == result["checks"]["prod_wal_disk"]["status"]
+            == "ok"
+        )
         assert result["ok"] is False
+
+    def test_sample_from_before_provisioning_is_not_a_disk_error(self, settings):
+        client = _client(
+            {"oduflow-db": True, "oduflow-prod-db": True, "oduflow-traefik": True}
+        )
+        with (
+            patch("oduflow.docker_ops.client.get_client", return_value=client),
+            patch(
+                "oduflow.wal_monitor.status",
+                return_value={"status": "off", "detail": "not provisioned"},
+            ),
+        ):
+            result = health.collect_health(settings, force=True)
+        assert result["checks"]["prod_wal_disk"]["status"] == "off"
 
     @pytest.mark.parametrize("pg_status", ["off", "error"])
     def test_no_walg_probe_when_pg_unavailable(self, settings, pg_status):

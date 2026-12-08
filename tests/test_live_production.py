@@ -37,7 +37,7 @@ from oduflow import (
 from oduflow.docker_ops import env_ops, odoo_ops, system_ops
 from oduflow.docker_ops import production_ops as prod
 from oduflow.docker_ops.client import get_client
-from oduflow.errors import ExternalCommandError, PrerequisiteNotMetError
+from oduflow.errors import ExternalCommandError
 from oduflow.locking import LockManager
 from oduflow.naming import get_db_name, prod_env_name
 from oduflow.settings import BackupSettings
@@ -483,11 +483,26 @@ def test_cluster_pitr_replays_only_through_target(
     backup_scheduler.tick(settings, locks)
     assert backup_ops.list_snapshots(settings, team, NAME, refresh=True) == snapshots
     assert walg.backup_list(client, settings) == bases
-    sql("INSERT INTO live_replay VALUES ('before')", tenant=True)
-    target = sql("SELECT clock_timestamp()::text")
-    sql("INSERT INTO live_replay VALUES ('after')", tenant=True)
-    assert sql("SELECT count(*) FROM live_replay", tenant=True) == "2"
-    segment = sql("SELECT pg_walfile_name(pg_switch_wal())")
+    # Exercise a real outage on the fixture's isolated S3 service. Lower the
+    # alert threshold to one segment instead of writing 8 GiB on the runner.
+    storage = client.containers.get(settings.prefix + "s3")
+    outage = replace(settings, wal_warn_queue_gb=0.001, wal_critical_queue_gb=0.01)
+    storage.pause()
+    try:
+        prod.stop_production(outage, team, NAME)
+        prod.start_production(outage, team, NAME)
+        assert prod.wait_production_healthy(client, outage, team, NAME)
+        sql("INSERT INTO live_replay VALUES ('before')", tenant=True)
+        target = sql("SELECT clock_timestamp()::text")
+        sql("INSERT INTO live_replay VALUES ('after')", tenant=True)
+        assert sql("SELECT count(*) FROM live_replay", tenant=True) == "2"
+        segment = sql("SELECT pg_walfile_name(pg_switch_wal())")
+        monitor = wal_monitor.Monitor()
+        monitor.tick(outage, client)
+        assert monitor.latest["critical_queue"]
+        assert not wal_monitor.state(outage)["latched"]
+    finally:
+        storage.unpause()
     assert re.fullmatch(r"[0-9A-F]{24}", segment)
     deadline = time.monotonic() + settings.wal_upload_timeout + 75
     while True:
@@ -560,15 +575,7 @@ def test_wal_disk_guard_stops_and_releases_cluster(backed_up_settings, repo):
     assert pg.status == app.status == "exited"
     assert app.attrs["HostConfig"]["RestartPolicy"]["Name"] == "no"
     wal_monitor.control(settings, client, "recover", "ALL-PRODUCTIONS")
-    deadline = time.monotonic() + settings.wal_upload_timeout + 75
-    while True:
-        try:
-            wal_monitor.control(settings, client, "release", "ALL-PRODUCTIONS")
-            break
-        except PrerequisiteNotMetError as exc:
-            if "archiving progress" not in str(exc) or time.monotonic() >= deadline:
-                raise
-            time.sleep(1)
+    wal_monitor.control(settings, client, "release", "ALL-PRODUCTIONS")
     app.reload()
     assert not wal_monitor.state(settings)["latched"] and app.status == "exited"
     assert app.attrs["HostConfig"]["RestartPolicy"]["Name"] == "unless-stopped"

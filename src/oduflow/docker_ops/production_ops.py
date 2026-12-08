@@ -3032,7 +3032,7 @@ def restart_production(
     record = production_registry.get_production(team, name)
     client = get_client()
     if settings.backup is not None:
-        ensure_prod_infra(client, settings, force=True, accept_live_evidence=True)
+        ensure_prod_infra(client, settings, force=True)
     container = _require_container(client, settings, team, name)
     if _has_routing_drift(settings, team, name, container):
         # Labels are immutable: a restart would keep the outdated routing.
@@ -3339,7 +3339,7 @@ def _update_production(
     production_registry.get_production(team, name)  # NotFoundError if absent
     client = get_client()
     if settings.backup is not None:
-        ensure_prod_infra(client, settings, force=True, accept_live_evidence=True)
+        ensure_prod_infra(client, settings, force=True)
     env_name = prod_env_name(name)
     repo_path = get_repo_path(env_name, team.workspaces_dir)
     if not os.path.isdir(repo_path):
@@ -3631,7 +3631,7 @@ def rollback_production(
     production_registry.get_production(team, name)
     client = get_client()
     if settings.backup is not None:
-        ensure_prod_infra(client, settings, force=True, accept_live_evidence=True)
+        ensure_prod_infra(client, settings, force=True)
     env_name = prod_env_name(name)
     repo_path = get_repo_path(env_name, team.workspaces_dir)
     container = _require_container(client, settings, team, name)

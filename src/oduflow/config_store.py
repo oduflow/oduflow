@@ -663,6 +663,25 @@ def mask_raw(raw: Any, prefix: tuple[str, ...] = ()) -> Any:
     return str(raw)
 
 
+def form_values(raw: dict[str, Any]) -> dict[str, Any]:
+    """The masked document with legacy keys under the names the forms edit."""
+    values: dict[str, Any] = mask_raw(raw)
+
+    def walk(prefix: tuple[str, ...], node: dict[str, Any]) -> None:
+        group = schema.find_group(prefix)
+        for f in group.fields if group is not None else ():
+            for alias in f.aliases:
+                if alias in node:
+                    # The current name wins, as it does in Settings.from_raw.
+                    node.setdefault(f.key, node.pop(alias))
+        for key, value in node.items():
+            if isinstance(value, dict):
+                walk(prefix + (key,), value)
+
+    walk((), values)
+    return values
+
+
 def _changed_secret_paths(old_text: str, new_text: str) -> set[tuple[str, ...]]:
     try:
         old_raw = tomllib.loads(old_text)

@@ -1195,7 +1195,7 @@ def _create_new(
         from oduflow import walg
 
         # The production configuration keeps WAL until an archive command is
-        # set; a large restore would fill the disk before archiving is verified.
+        # set; a large restore would fill the disk before archiving is enabled.
         walg.apply_archive_command(client, settings, enabled=False)
 
 
@@ -1457,7 +1457,7 @@ def _start_applications(
     prod = clusters.get("prod")
     if prod is not None:
         if prod["was_running"] and settings.prod_enabled:
-            # Production starts only once its archiving is verified.
+            # Production starts only once PostgreSQL retains WAL for archiving.
             system_ops.ensure_prod_infra(client, settings, force=True)
         elif not prod["was_running"]:
             client.containers.get(settings.prod_db_container).stop()

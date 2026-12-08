@@ -1305,7 +1305,8 @@ function drawCluster(main) {
   var preflight = wal.preflight || {};
   var configured = !!wal.configured;
 
-  var rows = clusterRow('Status', walBadge(wal.status) + (wal.detail ? ' <span class="field-help">' + esc(wal.detail) + '</span>' : ''));
+  var rows = clusterRow('PostgreSQL container', esc(wal.stale ? 'unknown' : wal.pg_status || 'unknown'));
+  rows += clusterRow('WAL status', walBadge(wal.status) + (wal.detail ? ' <span class="field-help">' + esc(wal.detail) + '</span>' : ''));
   rows += clusterRow('Archiving', configured
     ? (guard.paused ? '<span class="badge badge-restart">paused</span>' : '<span class="badge badge-ok">enabled</span>')
     : '<span class="badge">not configured</span> <span class="field-help">Add a [backup] section in Backups.</span>');
@@ -1316,7 +1317,7 @@ function drawCluster(main) {
     ? '<span class="badge badge-missing">latched</span>' + (guard.recovering ? ' <span class="badge badge-restart">recovering</span>' : '') +
       (guard.reason ? ' <span class="field-help">' + esc(guard.reason) + '</span>' : '')
     : '<span class="badge badge-ok">inactive</span>');
-  if (preflight.status) rows += clusterRow('Storage preflight', walBadge(preflight.status) + (preflight.detail ? ' <span class="field-help">' + esc(preflight.detail) + '</span>' : ''));
+  if (preflight.status) rows += clusterRow('Last startup check', walBadge(preflight.status) + (preflight.detail ? ' <span class="field-help">' + esc(preflight.detail) + '</span>' : ''));
   rows += clusterRow('Last sample', '<span class="mono">' + esc(fmtEpoch(wal.sampled_at)) + '</span>' + (wal.stale ? ' <span class="badge badge-missing">stale</span>' : ''));
 
   var actions = '<button class="btn" type="button" onclick="renderCluster(document.getElementById(\'panel\'))">Refresh</button>';

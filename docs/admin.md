@@ -136,7 +136,7 @@ cluster — every team's productions at once — which is why it lives here and
 not on any team dashboard or MCP surface:
 
 - **WAL archiving**: the cached monitor state (queue, disk reserve,
-  disk-protection latch, storage preflight) with the cluster-wide actions
+  disk-protection latch, local archive setup) with the cluster-wide actions
   `pause` / `resume` / `retry`, and `recover` / `release` while disk
   protection is latched. Every action asks you to type `ALL-PRODUCTIONS`.
 - **Cluster restore (PITR)**: the base-backup inventory from S3 and a restore

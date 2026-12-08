@@ -654,12 +654,13 @@ GROUPS: tuple[Group, ...] = (
                 apply=LIVE,
             ),
             Field(
-                "stop_queue_gb",
+                "critical_queue_gb",
                 "float",
-                "Stop queue (GiB)",
-                "Stop productions at this much queued WAL; must exceed the "
+                "Critical queue (GiB)",
+                "Log a critical archive backlog at this size. Must exceed the "
                 "warning level.",
                 default=8.0,
+                aliases=("stop_queue_gb",),
                 apply=LIVE,
             ),
         ),

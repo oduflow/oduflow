@@ -1153,15 +1153,22 @@ class TestProductionSettings:
         with pytest.raises(ValueError, match=r"\[production.wal\]"):
             Settings.from_toml(str(toml))
 
-    def test_wal_thresholds_are_loaded(self, tmp_path):
+    def test_queue_threshold_error_names_the_legacy_key(self, tmp_path):
+        toml = tmp_path / "oduflow.toml"
+        toml.write_text("[production.wal]\nwarn_queue_gb = 8\nstop_queue_gb = 4\n")
+        with pytest.raises(ValueError, match="legacy stop_queue_gb"):
+            Settings.from_toml(str(toml))
+
+    @pytest.mark.parametrize("upper_key", ["stop_queue_gb", "critical_queue_gb"])
+    def test_wal_thresholds_are_loaded(self, tmp_path, upper_key):
         toml = tmp_path / "oduflow.toml"
         toml.write_text(
-            '[production.wal]\nupload_timeout=45\nwarn_queue_gb=3\nstop_queue_gb=12\nstop_free_gb=8\nresume_free_gb=16\n[team.1]\nhostname="localhost"\n'
+            f'[production.wal]\nupload_timeout=45\nwarn_queue_gb=3\n{upper_key}=12\nstop_free_gb=8\nresume_free_gb=16\n[team.1]\nhostname="localhost"\n'
         )
         settings = Settings.from_toml(str(toml))
         assert settings.wal_upload_timeout == 45
         assert settings.wal_warn_queue_gb == 3
-        assert settings.wal_stop_queue_gb == 12
+        assert settings.wal_critical_queue_gb == 12
         assert settings.wal_stop_free_gb == 8
         assert settings.wal_resume_free_gb == 16
 
