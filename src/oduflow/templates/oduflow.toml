@@ -132,7 +132,7 @@ prod_purge_hours = 0              # purge DB/files kept by a production deletion
 # resume_free_gb = 4              # must exceed stop_free_gb
 # stop_within = 300               # stop if estimated time to reserve is this short
 # warn_queue_gb = 2               # warn on queued unarchived WAL size (GiB)
-# stop_queue_gb = 8               # stop production; must exceed warn_queue_gb
+# critical_queue_gb = 8           # critical archive alert; must exceed warn_queue_gb
 
 # S3 backups for productions: continuous WAL archiving (WAL-G), scheduled
 # snapshots (pg_dump + deduplicated filestore) and retention. Presence of

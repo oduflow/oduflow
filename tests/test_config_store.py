@@ -520,7 +520,7 @@ def test_schema_defaults_match_the_parser():
         ("agent", "image"): settings.agent_image,
         ("production", "workers_cap"): settings.prod_workers_cap,
         ("production", "health_timeout"): settings.prod_health_timeout,
-        ("production", "wal", "stop_queue_gb"): settings.wal_stop_queue_gb,
+        ("production", "wal", "critical_queue_gb"): settings.wal_critical_queue_gb,
         ("team", "1", "environment_slots"): team.environment_slots,
         ("team", "1", "service_slots"): team.service_slots,
         ("team", "1", "db_quota_gb"): team.db_quota_gb,
@@ -531,6 +531,19 @@ def test_schema_defaults_match_the_parser():
     for path, actual in checks.items():
         _, f = schema.find_field(path)
         assert f.default == actual, path
+
+
+def test_forms_show_legacy_keys_under_their_current_names():
+    raw = {
+        "server": {"host": "127.0.0.1"},
+        "production": {"wal": {"stop_queue_gb": 12, "warn_queue_gb": 3}},
+    }
+    values = cs.form_values(raw)
+    assert values["server"] == {"bind": "127.0.0.1"}
+    assert values["production"]["wal"] == {"critical_queue_gb": 12, "warn_queue_gb": 3}
+    assert "stop_queue_gb" in raw["production"]["wal"]  # the file is untouched
+    raw["production"]["wal"]["critical_queue_gb"] = 9
+    assert cs.form_values(raw)["production"]["wal"]["critical_queue_gb"] == 9
 
 
 def test_every_parsed_section_has_a_schema_group():

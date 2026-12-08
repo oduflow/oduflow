@@ -1193,8 +1193,8 @@ hosting at call time.
 | `[production.wal].stop_free_gb` | `2` | GiB available to postgres, excluding root reserve, at which production is stopped |
 | `[production.wal].resume_free_gb` | `4` | Required GiB before recovery/release; must exceed `stop_free_gb` |
 | `[production.wal].stop_within` | `300` | Stop early if measured disk consumption predicts reaching the reserve within this many seconds |
-| `[production.wal].warn_queue_gb` | `2` | Warn when unarchived WAL reaches this size in GiB; recovery release requires a smaller queue |
-| `[production.wal].stop_queue_gb` | `8` | Stop production at this queued WAL size in GiB, even with ample free disk; must exceed `warn_queue_gb` |
+| `[production.wal].warn_queue_gb` | `2` | Warn when unarchived WAL reaches this size in GiB |
+| `[production.wal].critical_queue_gb` | `8` | Log an error at this queued WAL size in GiB (legacy name `stop_queue_gb`). Must exceed `warn_queue_gb` |
 
 ### Backup settings
 
@@ -4504,9 +4504,16 @@ Times are server-local. A job whose slot passed while the server was down runs
 once on the first check after startup. A restart right after a successful run
 does not run it again. A failing job is retried on later checks, up to
 three attempts per slot. A job skipped because a deploy, restore or prune held
-the lock is not counted as a failed attempt. Results appear in
+the lock is not counted as a failed attempt. A base backup also waits, without
+spending attempts, until WAL-G is installed and its storage is reachable. Results appear in
 `production_backup_status()`. While the WAL disk guard is latched, the
-scheduler does nothing.
+scheduler runs no jobs; it only retries a missing WAL-G download.
+
+A per-production snapshot is self-contained for its database and filestore. It
+does not advance the cluster WAL retention boundary. Set `walg_keep_full = 1`
+to retain the latest full cluster backup and the WAL needed to recover from it.
+PostgreSQL recycles locally retained WAL after successful archiving when its
+other retention requirements permit. Never delete segments from `pg_wal` by hand.
 
 **Retention (`keep`).** Each `"interval:age"` pair means *for snapshots older
 than `age` days, keep one per `interval` days*. `interval = 0` drops everything
@@ -4545,8 +4552,7 @@ The `[backup]` credentials need, on the bucket and `<prefix>/*`:
 
 The chunkstore checks whether a chunk exists with a `HEAD` request, and treats
 `403` the same as "missing". Credentials without read access do not fail
-loudly: they re-upload every chunk on every snapshot. The WAL-G storage
-preflight [below](#production-readiness-at-deployment) uses the same
+loudly: they re-upload every chunk on every snapshot. WAL-G uses the same
 credentials under `<prefix>/walg/`. S3-compatible stores without conditional
 writes (`If-None-Match`) work: Oduflow falls back to check-then-write and logs
 a warning.
@@ -4616,38 +4622,12 @@ WAL-G archive, as described in
 PostgreSQL 16 or newer: creating a production with an Odoo 20 image, or
 switching one to it, is refused on an older cluster.
 
-With `[backup]` configured, provisioning and production start/restart/deploy
-require a successful check **inside PostgreSQL as the postgres user**:
-
-1. Check the actual disk and queue safety thresholds.
-2. Check the mounted CA bundle, executable and credentials file, then use
-   WAL-G to list storage, upload a unique probe, read it back, compare its
-   content and delete the probe. The storage phase is limited to 30 seconds,
-   with bounded cleanup/forced termination. The credentials need read, list,
-   write and delete permissions for the probe under
-   `<backup.prefix>/walg/oduflow-preflight/`; backup objects are not modified.
-3. Enable the managed archive command and confirm PostgreSQL applied it.
-4. Generate a restore point and switch WAL, then wait up to
-   `upload_timeout + 75` seconds for that segment to be archived. Only then
-   allow the production application to start. This confirms current archive
-   delivery; a recoverable PITR chain additionally requires a base backup.
-
-Step 4 is skipped for an already admitted production — `restart_production`,
-a deploy or a rollback — when the sample from step 1 already proves archiving
-is healthy: the managed archive command is active, archiving is not stalled,
-and the storage listing in that same sample succeeded. A hung production stays
-restartable during a brief storage outage instead of waiting minutes for a new
-segment. Admitting a new production, or starting a stopped one, always runs
-the full check.
-
-An error blocks the operation and appears as **Last startup check** in the
-WAL panel. It stops driving the overall status once a newer healthy sample
-supersedes it; live sampling then reports the current state. It does not convert an existing archive command to `/bin/true` or
-delete retained WAL. An old no-op command is changed to an empty, retaining
-command before preflight; fresh generated configurations also retain WAL
-until provisioning decides. Existing working archiving continues during a
-preflight failure; the disk/queue guard remains responsible for emergency
-shutdown. Development environments can still start if production is unready.
+With `[backup]` configured, provisioning, start, restart and deploy check disk
+headroom, the PostgreSQL archive mode and the effective managed archive command.
+PostgreSQL retains WAL locally during a storage outage and retries automatically.
+The WAL panel reports storage failures independently of PostgreSQL availability.
+Re-enabling backups replaces a previous `/bin/true` command. After any period
+using that command, establish a fresh base backup and verify recovery.
 
 No package installation is performed inside PostgreSQL during deployment or
 emergency recovery.
@@ -4684,8 +4664,9 @@ warning or error.
 
 | Field | Meaning |
 | --- | --- |
+| **PostgreSQL container** | Docker state of the shared production PostgreSQL container, or `unknown` when the sample is stale. |
 | **Queue** | Segments waiting for upload (`.ready` files in `pg_wal/archive_status`) and their total size. |
-| **Queue stop limit** | `stop_queue_gb`. A queue this large trips protection even with ample free disk. A queue above `warn_queue_gb` only warns. |
+| **Critical queue threshold** | `critical_queue_gb` raises an archive error. The lower `warn_queue_gb` raises a warning. |
 | **Oldest waiting** | Age of the oldest segment still waiting for upload. |
 | **No progress** | How long archiving has made no progress while a queue exists. Warns after `warn_after`, errors after `stall_after`. |
 | **WAL on disk** | Total size of `pg_wal`, including already-archived segments that PostgreSQL keeps for reuse. With an empty queue, anything between `min_wal_size` and `max_wal_size` (512 MiB to a few GiB with the default tuning) is normal. |
@@ -4700,7 +4681,7 @@ warning or error.
 | **Current upload** | Shown only while an upload runs: the segment and its elapsed time. |
 | **Last upload failed** | Shown only when the last `wal-push` exited non-zero: its exit code. Details are in the PostgreSQL logs. |
 | **Storage probe** | How storage access was verified: a WAL-G list run inside production PostgreSQL (see above). |
-| **Last startup check** | Result of the deployment preflight, when one has run. |
+| **Last startup check** | Why the last production start or deploy was refused: disk protection, or an inactive archive command. |
 | **Sample** | When the shown data was collected, in the browser's local time. |
 
 **Pause archiving** / **Resume archiving**, **Retry upload**, **Start
@@ -4718,7 +4699,7 @@ stop_free_gb = 2        # GiB available to postgres: safety reserve
 resume_free_gb = 4      # recovery headroom; must exceed stop_free_gb
 stop_within = 300       # estimated seconds until the reserve is reached
 warn_queue_gb = 2       # GiB of unarchived WAL before warning
-stop_queue_gb = 8       # GiB of unarchived WAL before protective stop
+critical_queue_gb = 8   # GiB of unarchived WAL before an error alert
 ```
 
 Protection is active whenever production hosting is enabled, even without
@@ -4728,8 +4709,7 @@ between the two most recent samples must predict reaching the reserve within
 `stop_within`, and that prediction must hold for two consecutive samples.
 `df` covers the whole filesystem, so a finished burst from an unrelated
 consumer never stops the cluster, while a continuing leak still does.
-It also trips when the unarchived queue reaches
-`stop_queue_gb`, even on a large disk. Protection saves a persistent latch,
+Protection saves a persistent latch,
 disables Docker restart policies, stops managed production applications,
 then stops the shared PostgreSQL container. Failed stops are reported and retried. The latch blocks production
 starts, deploys, restores and new backup jobs, including after Oduflow or
@@ -4747,11 +4727,11 @@ actions:
 
 | Action | Effect |
 | --- | --- |
-| `pause` | Retains unarchived WAL and interrupts the active upload. The queue can grow; disk protection stays active. |
+| `pause` | Retains unarchived WAL and interrupts the active upload. The queue can grow; disk protection stays active. Production can still be started and deployed while paused. |
 | `resume` | Refreshes WAL-G config/certificates and resumes archiving. Does not restart stopped PostgreSQL. |
 | `retry` | Terminates only the current `wal-push`, including a legacy upload predating the timeout wrapper; PostgreSQL retries it. |
-| `recover` | Requires recovery headroom; starts only PostgreSQL, keeping applications stopped and rejecting network database connections. Local maintenance and outbound S3 access remain available. Requests a WAL switch to verify real archiving. |
-| `release` | Requires recovery headroom, a safe consumption rate, working storage access, and a successful archive after recovery began. Restores normal connections and restart policies; applications remain stopped until explicitly started. |
+| `recover` | Requires recovery headroom and archiving that is not paused; starts only PostgreSQL, keeping applications stopped and rejecting network database connections. Local maintenance and outbound S3 access remain available. |
+| `release` | Requires recovery headroom, a safe consumption rate, and the managed archive command when backups are configured. Restores normal connections and restart policies; applications remain stopped until explicitly started. |
 
 Use `production_wal_status()` (MCP), `GET /api/productions/wal-status`
 (dashboard) or `oduflow wal status` for cached read-only diagnostics. The
@@ -4763,11 +4743,17 @@ seconds old, status reports `stale: true`.
 Mutating actions are operator-only — the `/admin` console or
 `oduflow wal <action> --confirm ALL-PRODUCTIONS`. Environment-scoped access
 is excluded even from the read-only status.
-Queue size warns at `warn_queue_gb` and protects at `stop_queue_gb`. During
-fenced PostgreSQL-only recovery the queue may exceed the stop threshold so
-it can drain; disk pressure still stops PostgreSQL. Releasing protection
-requires the queue to fall below `warn_queue_gb` as well as free-space headroom
-and confirmed archive progress.
+The legacy `stop_queue_gb` setting is accepted as `critical_queue_gb`.
+Both queue thresholds control alerts. An existing latch still requires
+operator recovery and release. Those actions work while S3 is unavailable.
+
+Log analyzers can group `event=wal_archive_degraded` by server and `cluster`.
+The monitor logs immediately, again when severity increases, and every five
+minutes while degraded. Messages include queue size, age and free space.
+`event=wal_archive_recovered` closes the incident after a successful managed
+upload and a normal queue and storage sample. On an idle cluster the monitor
+generates a WAL segment, at most every five minutes, to obtain that upload.
+Incident state survives server restarts. Disabling backups leaves an existing incident open.
 
 The monitor's latch is stored in `<base_data_dir>/wal_guard.json`; do not
 delete it to bypass recovery checks. Recovery temporarily replaces the managed
@@ -12528,7 +12514,7 @@ cluster — every team's productions at once — which is why it lives here and
 not on any team dashboard or MCP surface:
 
 - **WAL archiving**: the cached monitor state (queue, disk reserve,
-  disk-protection latch, storage preflight) with the cluster-wide actions
+  disk-protection latch, local archive setup) with the cluster-wide actions
   `pause` / `resume` / `retry`, and `recover` / `release` while disk
   protection is latched. Every action asks you to type `ALL-PRODUCTIONS`.
 - **Cluster restore (PITR)**: the base-backup inventory from S3 and a restore

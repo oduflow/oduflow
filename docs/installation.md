@@ -529,8 +529,8 @@ hosting at call time.
 | `[production.wal].stop_free_gb` | `2` | GiB available to postgres, excluding root reserve, at which production is stopped |
 | `[production.wal].resume_free_gb` | `4` | Required GiB before recovery/release; must exceed `stop_free_gb` |
 | `[production.wal].stop_within` | `300` | Stop early if measured disk consumption predicts reaching the reserve within this many seconds |
-| `[production.wal].warn_queue_gb` | `2` | Warn when unarchived WAL reaches this size in GiB; recovery release requires a smaller queue |
-| `[production.wal].stop_queue_gb` | `8` | Stop production at this queued WAL size in GiB, even with ample free disk; must exceed `warn_queue_gb` |
+| `[production.wal].warn_queue_gb` | `2` | Warn when unarchived WAL reaches this size in GiB |
+| `[production.wal].critical_queue_gb` | `8` | Log an error at this queued WAL size in GiB (legacy name `stop_queue_gb`). Must exceed `warn_queue_gb` |
 
 ### Backup settings
 

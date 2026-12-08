@@ -43,9 +43,7 @@ import tempfile
 import threading
 import time
 import urllib.request
-import uuid
 from contextlib import ExitStack
-from pathlib import Path
 from typing import Any
 
 import docker
@@ -75,6 +73,8 @@ WALG_BIN = f"{BIN_MOUNT}/wal-g"
 WALG_CONF = f"{CONF_MOUNT}/walg.json"
 WALG_CA_BUNDLE = f"{CONF_MOUNT}/ca-certificates.crt"
 ARCHIVE_WRAPPER = f"{BIN_MOUNT}/wal-archive.sh"
+
+STORAGE_DENIED = "WAL-G storage access denied; check credentials and permissions"
 
 _PGDATA = "/var/lib/postgresql/data"
 _readiness: dict[str, dict[str, Any]] = {}
@@ -201,15 +201,13 @@ def ensure_walg(settings: Settings) -> str:
 
     # (Re)point the stable symlink at the pinned version.
     relative_target = os.path.basename(versioned)
-    if os.path.islink(link):
-        if os.readlink(link) != relative_target:
-            os.remove(link)
-            os.symlink(relative_target, link)
-    elif os.path.exists(link):
-        os.remove(link)
-        os.symlink(relative_target, link)
-    else:
-        os.symlink(relative_target, link)
+    if not os.path.islink(link) or os.readlink(link) != relative_target:
+        # Deploys and the backup scheduler can get here at the same time, and
+        # the archiver must never find the link missing: replace it atomically.
+        with tempfile.TemporaryDirectory(dir=bin_dir) as tmpdir:
+            staged = os.path.join(tmpdir, "wal-g")
+            os.symlink(relative_target, staged)
+            os.replace(staged, link)
     return versioned
 
 
@@ -248,6 +246,18 @@ def _write_ca_bundle(conf_dir: str) -> None:
         raise
 
 
+def mark_paused(settings: Settings) -> None:
+    """Make the archive wrapper refuse uploads.
+
+    A marker left by a root `oduflow wal pause` is not writable for the server,
+    and need not be: only its existence matters.
+    """
+    path = os.path.join(conf_host_dir(settings), "archive-paused")
+    if not os.path.exists(path):
+        with open(path, "a"):
+            pass
+
+
 def write_walg_config(settings: Settings) -> str | None:
     """Write (or refresh) walg.json from [backup] settings; return its path.
 
@@ -269,8 +279,7 @@ def write_walg_config(settings: Settings) -> str | None:
     from oduflow.wal_monitor import state
 
     if state(settings).get("paused"):
-        with open(os.path.join(conf_dir, "archive-paused"), "a"):
-            pass
+        mark_paused(settings)
     bin_dir = bin_host_dir(settings)
     os.makedirs(bin_dir, exist_ok=True)
     with open(
@@ -469,192 +478,83 @@ def clear_readiness(settings: Settings) -> None:
     _readiness.pop(settings.base_data_dir, None)
 
 
-def live_archiving_healthy(settings: Settings) -> bool:
-    """True when the freshest sample already proves archiving is working.
-
-    Evidence, not a cache: it reads the sample taken moments ago (including
-    that sample's storage probe), never a stored readiness verdict.
-    """
-    from oduflow.wal_monitor import STALE_AFTER, _monitor
-
-    latest = _monitor(settings).latest
-    if latest.get("status") != "ok":
-        return False
-    if time.time() - latest.get("sampled_at", 0) > STALE_AFTER:
-        return False
-    if (latest.get("storage") or {}).get("status") != "ok":
-        return False
-    archiver = latest.get("archiver") or {}
-    if archiver.get("archive_mode") not in {"on", "always"}:
-        return False
-    if "wal-archive.sh" not in (archiver.get("archive_command") or ""):
-        return False
-    return bool(latest.get("no_progress_seconds", 0) < settings.wal_stall_after)
-
-
 def _storage_error_detail(error: str) -> str:
     error = error.lower()
     if "x509:" in error or "certificate" in error:
         return "WAL-G TLS certificate verification failed; check CA bundle"
+    # Before the timeout: timeout(1) puts its own name in front of this error.
+    # A missing Docker socket is "no such file" too, but never names wal-g.
+    if "wal-g" in error and any(
+        text in error
+        for text in ("no such file", "failed to run command", "can't execute")
+    ):
+        return "WAL-G executable or configuration missing in production PostgreSQL"
     if "timed out" in error or "timeout" in error:
         return "WAL-G storage probe timed out"
-    if "accessdenied" in error or "invalidaccesskeyid" in error:
-        return "WAL-G storage access denied; check credentials and permissions"
-    if "preflight prerequisites" in error:
-        return (
-            "WAL-G preflight prerequisites missing: check binary, config and CA bundle"
-        )
-    if "preflight content" in error:
-        return "WAL-G preflight read-back did not match the uploaded object"
+    if any(
+        code in error
+        for code in ("accessdenied", "invalidaccesskeyid", "signaturedoesnotmatch")
+    ):
+        return STORAGE_DENIED
     return "WAL-G storage probe failed; check production backup status"
 
 
-def storage_preflight(client: Any, settings: Settings) -> None:
-    """Bounded LIST/PUT/GET/DELETE using the real postgres user and WAL-G config.
+def ensure_managed_archive(client: Any, settings: Settings) -> None:
+    """Verify locally that PostgreSQL will retain each WAL until its upload succeeds."""
+    from oduflow.wal_monitor import cancel_attempt
 
-    Only the unique probe namespace is cleaned up. No backup or WAL object is
-    overwritten/deleted, and credentials never enter the command line.
-    """
-    script = (Path(__file__).parent / "templates" / "wal-preflight.sh").read_text()
-    code, output = client.containers.get(settings.prod_db_container).exec_run(
-        [
-            "timeout",
-            "--kill-after=7s",
-            "30s",
-            "sh",
-            "-c",
-            script,
-            "wal-preflight",
-            uuid.uuid4().hex,
-        ],
-        user="postgres",
-        environment={"WALG_S3_MAX_RETRIES": "0"},
-    )
-    if code:
-        detail = _storage_error_detail(
-            "timeout"
-            if code in (124, 137)
-            else output.decode("utf-8", errors="replace")
+    if _pg_probe(client, settings, "SHOW archive_mode") not in {"on", "always"}:
+        raise PrerequisiteNotMetError(
+            "PostgreSQL archive_mode requires enabling and restart"
         )
-        raise PrerequisiteNotMetError(detail)
+    expected = archive_command(True, settings.wal_upload_timeout)
+    if _pg_probe(client, settings, "SHOW archive_command") == expected:
+        return
+    apply_archive_command(client, settings, enabled=True)
+    deadline = time.monotonic() + 10
+    while _pg_probe(client, settings, "SHOW archive_command") != expected:
+        if time.monotonic() >= deadline:
+            raise PrerequisiteNotMetError(
+                "Managed archive_command did not become active"
+            )
+        time.sleep(0.2)
+    cancel_attempt(client, settings)
 
 
-def prepare_archiving(
-    client: Any, settings: Settings, *, accept_live_evidence: bool = False
-) -> None:
-    """Gate production admission on storage access and an actual archived WAL.
+def generate_segment(client: Any, settings: Settings) -> None:
+    """Complete a WAL segment so an idle cluster has something to archive."""
+    # pg_switch_wal alone does nothing on an idle cluster. A restore point
+    # forces a WAL record without touching application tables.
+    _pg_probe(client, settings, "SELECT pg_create_restore_point('oduflow-wal-check')")
+    _pg_probe(client, settings, "SELECT pg_switch_wal()")
 
-    Failure preserves the current archive command/queue. An old no-op command
-    is first replaced with an empty (retaining) command. Existing working
-    archiving is never disabled just because storage is temporarily unavailable.
 
-    ``accept_live_evidence`` is for operations on an already-admitted
-    production (restart/deploy/rollback): when the sample taken below already
-    proves archiving is healthy, the forced verification segment is skipped so
-    a hung production stays restartable and the call does not block for
-    minutes. Admitting a new or stopped production always verifies in full.
-    """
-    from oduflow.wal_monitor import _monitor, assert_writable, cancel_attempt, state
+def prepare_archiving(client: Any, settings: Settings) -> None:
+    """Admit production when the disk is safe and WAL retention is active."""
+    from oduflow.wal_monitor import _monitor, assert_writable
 
     with _activation_registry_lock:
         lock = _activation_locks.setdefault(settings.base_data_dir, threading.Lock())
     with lock:
-
-        def report(status: str, detail: str) -> None:
-            _readiness[settings.base_data_dir] = {
-                "status": status,
-                "detail": detail,
-                "checked_at": time.time(),
-            }
-
-        report("pending", "Checking production WAL readiness")
         try:
             assert_writable(settings)
-            # Sample the actual filesystem before forcing another WAL segment.
-            # This also enforces protection during startup, before the daemon
-            # monitor has started its periodic loop.
-            _monitor(settings).tick(settings, client)
+            _monitor(settings).tick(settings, client, local_only=True)
             assert_writable(settings)
-            if state(settings).get("paused"):
-                raise PrerequisiteNotMetError(
-                    "Resume WAL archiving before starting production"
-                )
-            if accept_live_evidence and live_archiving_healthy(settings):
-                report("ok", "Live WAL archiving confirmed by the current sample")
-                return
-            command = _pg_probe(client, settings, "SHOW archive_command")
-            if command.strip() in {"/bin/true", "true", ":"}:
-                _set_archive_command(client, settings, "")
-            storage_preflight(client, settings)
-            assert_writable(settings)
-            apply_archive_command(client, settings, enabled=True)
-            expected = archive_command(True, settings.wal_upload_timeout)
-            # Reload is asynchronous; confirm the effective command before
-            # generating the verification segment (no success from an old no-op).
-            deadline = time.monotonic() + 10
-            while _pg_probe(client, settings, "SHOW archive_command") != expected:
-                if time.monotonic() >= deadline:
-                    raise PrerequisiteNotMetError(
-                        "Managed archive_command did not become active"
-                    )
-                time.sleep(0.2)
-            if command != expected:
-                # A legacy WAL-G process can still be stuck with the old trust
-                # context. Terminate only wal-push so PG retries the new command.
-                cancel_attempt(client, settings)
-            if _pg_probe(client, settings, "SHOW archive_mode") not in {"on", "always"}:
-                raise PrerequisiteNotMetError(
-                    "PostgreSQL archive_mode requires enabling and restart"
-                )
-            # pg_switch_wal alone does nothing on an idle cluster. A restore
-            # point forces a WAL record without creating application tables.
-            _pg_probe(
-                client,
-                settings,
-                f"SELECT pg_create_restore_point('oduflow-preflight-{uuid.uuid4().hex}')",
-            )
-            segment = _pg_probe(
-                client, settings, "SELECT pg_walfile_name(pg_switch_wal())"
-            )
-            if not re.fullmatch(r"[0-9A-F]{24}", segment):
-                raise PrerequisiteNotMetError(
-                    "PostgreSQL returned an invalid verification WAL segment"
-                )
-            report(
-                "pending", "Waiting for the verification WAL segment to reach storage"
-            )
-            deadline = time.monotonic() + settings.wal_upload_timeout + 75
-            while True:
-                assert_writable(settings)
-                if state(settings).get("paused"):
-                    raise PrerequisiteNotMetError(
-                        "WAL archiving was paused during verification"
-                    )
-                # Once a segment has been recycled its .done can be gone too.
-                # The archiver's last success covers that case on this timeline.
-                confirmed = _pg_probe(
-                    client,
-                    settings,
-                    f"SELECT (EXISTS (SELECT 1 FROM pg_stat_file('pg_wal/archive_status/{segment}.done', true) WHERE size IS NOT NULL) "
-                    f"OR (left(last_archived_wal, 8) = '{segment[:8]}' AND last_archived_wal >= '{segment}')) "
-                    "FROM pg_stat_archiver",
-                )
-                if confirmed == "t":
-                    break
-                if time.monotonic() >= deadline:
-                    raise PrerequisiteNotMetError(
-                        "Verification WAL was not archived before the deadline; production start blocked"
-                    )
-                time.sleep(1)
-            report("ok", "Storage read/write and verification WAL archive confirmed")
+            ensure_managed_archive(client, settings)
         except Exception as exc:
+            # Raw Docker errors are masked by MCP and unsafe for /healthz.
             detail = (
                 str(exc)
                 if isinstance(exc, PrerequisiteNotMetError)
                 else "Production WAL readiness check failed"
             )
-            report("error", detail)
+            _readiness[settings.base_data_dir] = {
+                "status": "error",
+                "detail": detail,
+                "checked_at": time.time(),
+            }
             raise PrerequisiteNotMetError(detail) from exc
+        clear_readiness(settings)
 
 
 def _exec_walg(
@@ -756,7 +656,9 @@ def backup_list(
     return data
 
 
-def storage_status(client: Any, settings: Settings) -> dict[str, str]:
+def storage_status(
+    client: Any, settings: Settings, *, timeout: int = 5
+) -> dict[str, str]:
     """Read-only storage probe using postgres's actual WAL-G TLS/config context.
 
     Success proves list access, not upload permissions or WAL/PITR continuity.
@@ -765,7 +667,7 @@ def storage_status(client: Any, settings: Settings) -> dict[str, str]:
     try:
         # Unlike backup-list --detail in v3.0.3, st ls propagates listing
         # errors and does not fetch metadata for every base backup.
-        _exec_walg(client, settings, ["st", "ls"], timeout=5)
+        _exec_walg(client, settings, ["st", "ls"], timeout=timeout)
     except Exception as exc:
         return {"status": "error", "detail": _storage_error_detail(str(exc))}
     return {"status": "ok", "detail": "WAL-G storage list access from production PG"}

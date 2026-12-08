@@ -1,0 +1,528 @@
+#!/usr/bin/env python3
+"""WAL protection checks with a real Oduflow server, its CLI and Docker.
+
+Destructive: uses the default Oduflow container names. Runs only on the Docker
+engine enrolled in /etc/oduflow-test/engine-id (docs/internals.md).
+
+    scripts/wal_stand.py prepare
+    scripts/wal_stand.py race [--runs 20] [--slow 20]
+    scripts/wal_stand.py disk | kill | hang | restart | s3
+    scripts/wal_stand.py cleanup
+
+Every command appends to ~/wal-stand/results.jsonl and exits 1 on a failure.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import random
+import secrets
+import signal
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+import docker
+import oduflow
+from oduflow import wal_monitor as wal
+from oduflow.docker_ops import system_ops
+from oduflow.settings import Settings
+
+ROOT = Path.home() / "wal-stand"
+TOML = ROOT / "conf" / "oduflow.toml"
+LOG = ROOT / "server.log"
+META = ROOT / "meta.json"
+APP, S3, FILL = "wal-stand-app", "wal-stand-s3", "wal-stand-fill"
+PORT = 8000
+GIB = 1024**3
+SETTLE = 35  # two monitor samples
+CLI = [str(Path(sys.executable).with_name("oduflow")), "--no-telemetry"]
+# The real CLI whose PostgreSQL takes longer to become ready.
+SLOW_CLI = """
+import sys, time
+from oduflow.docker_ops import system_ops
+ready, delay = system_ops._wait_pg_ready, float(sys.argv.pop(1))
+def slow(*args, **kwargs):
+    time.sleep(delay)
+    return ready(*args, **kwargs)
+system_ops._wait_pg_ready = slow
+from oduflow.server import main
+main()
+"""
+client: docker.DockerClient
+server: subprocess.Popen | None = None
+
+
+def require_disposable_engine() -> docker.DockerClient:
+    marker = Path("/etc/oduflow-test/engine-id")
+    if not sys.platform.startswith("linux") or not marker.is_file():
+        sys.exit(f"Refusing to run: no disposable engine enrolled in {marker}")
+    engine = docker.DockerClient(base_url="unix:///var/run/docker.sock")
+    if engine.info()["ID"] != marker.read_text().strip():
+        sys.exit("Refusing to run: this is not the enrolled Docker engine")
+    os.environ.pop("DOCKER_CONTEXT", None)
+    os.environ["DOCKER_HOST"] = "unix:///var/run/docker.sock"
+    os.environ["ODUFLOW_TOML"] = str(TOML)
+    return engine
+
+
+def settings() -> Settings:
+    return Settings.from_toml(str(TOML))
+
+
+def write_toml(stop_gb: float = 2, resume_gb: float = 4, backup: dict | None = None):
+    meta = json.loads(META.read_text()) if META.exists() else {}
+    meta.setdefault("token", secrets.token_hex(16))
+    meta.update(stop_gb=stop_gb, resume_gb=resume_gb)
+    ROOT.mkdir(exist_ok=True)
+    META.write_text(json.dumps(meta))
+    TOML.parent.mkdir(exist_ok=True)
+    (ROOT / "data").mkdir(exist_ok=True)
+    text = f"""[server]
+bind = "127.0.0.1"
+port = {PORT}
+disable_telemetry = true
+[storage]
+data_dir = "{ROOT / "data"}"
+[production]
+enabled = true
+[production.wal]
+stop_free_gb = {stop_gb}
+resume_free_gb = {resume_gb}
+stop_within = 5
+[team.1]
+hostname = "localhost"
+auth_token = "{meta["token"]}"
+ui_password = "{meta["token"]}"
+port_range = [52100, 52200]
+"""
+    if backup:
+        text += "[backup]\n" + "".join(f'{k} = "{v}"\n' for k, v in backup.items())
+    TOML.write_text(text)
+    TOML.chmod(0o600)
+
+
+def start_server(timeout: int = 900) -> None:
+    global server
+    with LOG.open("a") as log:
+        server = subprocess.Popen([*CLI, "--transport", "http"], stdout=log, stderr=log)
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if server.poll() is not None:
+            sys.exit(f"Server exited with {server.returncode}; see {LOG}")
+        try:
+            urllib.request.urlopen(f"http://127.0.0.1:{PORT}/healthz", timeout=10)
+            return
+        except urllib.error.HTTPError:
+            return  # it answers; a degraded verdict is not this check's concern
+        except OSError:
+            time.sleep(1)
+    sys.exit(f"Server did not start; see {LOG}")
+
+
+def stop_server() -> None:
+    global server
+    if server is not None:
+        server.terminate()
+        try:
+            server.wait(60)
+        except subprocess.TimeoutExpired:
+            server.kill()
+            server.wait()
+    server = None
+
+
+def control(action: str, slow: float = 0) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        control_command(action, slow), text=True, capture_output=True, timeout=900
+    )
+
+
+def control_command(action: str, slow: float = 0) -> list[str]:
+    tail = ["wal", action, "--confirm", "ALL-PRODUCTIONS"]
+    if slow:
+        return [sys.executable, "-c", SLOW_CLI, str(slow), "--no-telemetry", *tail]
+    return [*CLI, *tail]
+
+
+def pg():
+    return client.containers.get(settings().prod_db_container)
+
+
+def policy(container) -> str:
+    return container.attrs["HostConfig"]["RestartPolicy"]["Name"]
+
+
+def snapshot() -> dict:
+    guard = wal.state(settings())
+    database, app = pg(), client.containers.get(APP)
+    return {
+        "latched": bool(guard.get("latched")),
+        "recovering": bool(guard.get("recovering")),
+        "pg": database.status,
+        "app": app.status,
+        "pg_policy": policy(database),
+        "app_policy": policy(app),
+    }
+
+
+def wait_for(timeout: float, **expected) -> dict:
+    deadline = time.monotonic() + timeout
+    while True:
+        now = snapshot()
+        if all(now[k] == v for k, v in expected.items()):
+            return now
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"expected {expected} in {timeout}s, got {now}")
+        time.sleep(1)
+
+
+def check(stage: str, **expected) -> None:
+    now = snapshot()
+    wrong = {k: now[k] for k, v in expected.items() if now[k] != v}
+    assert not wrong, f"{stage}: expected {expected}, got {now}"
+
+
+def latch() -> None:
+    """Latch the guard like a full disk would; the server does the stopping."""
+    current = settings()
+
+    def save():
+        wal._save(
+            current,
+            {
+                **wal.state(current),
+                "latched": True,
+                "recovering": False,
+                "reason": "stand",
+            },
+        )
+
+    if hasattr(wal, "_guard_lock"):
+        with wal._guard_lock(current, 60):
+            save()
+    else:  # the version without the fix
+        save()
+    wait_for(120, pg="exited", app="exited", latched=True)
+
+
+def reset() -> None:
+    """Return to a healthy cluster without any monitor running."""
+    stop_server()
+    if wal.state(settings()).get("latched"):
+        for action in ("recover", "release"):
+            done = control(action)
+            assert done.returncode == 0, f"reset {action}: {done.stderr[-2000:]}"
+    for container in (pg(), client.containers.get(APP)):
+        container.update(restart_policy={"Name": "unless-stopped"})
+        container.start()
+    start_server()
+    wait_for(120, pg="running", app="running", latched=False)
+
+
+def recover_and_release(slow: float = 0) -> None:
+    time.sleep(random.uniform(0, wal.INTERVAL))  # any phase of the monitor
+    done = control("recover", slow)
+    assert done.returncode == 0, f"recover failed: {done.stderr[-2000:]}"
+    reported = json.loads(done.stdout[done.stdout.index("{") :]).get("pg_status")
+    time.sleep(SETTLE)
+    check("after recover", pg="running", app="exited", latched=True, recovering=True)
+    assert reported == "running", f"recover reported pg_status={reported}"
+    time.sleep(random.uniform(0, wal.INTERVAL))
+    done = control("release")
+    assert done.returncode == 0, f"release failed: {done.stderr[-2000:]}"
+    time.sleep(SETTLE)
+    check(
+        "after release",
+        pg="running",
+        latched=False,
+        recovering=False,
+        pg_policy="unless-stopped",
+        app_policy="unless-stopped",
+    )
+    code, _ = pg().exec_run(
+        ["test", "!", "-e", "/var/lib/postgresql/data/.oduflow-wal-pg_hba.conf"]
+    )
+    assert code == 0, "after release: the recovery connection fence is still there"
+
+
+def race(slow: float) -> None:
+    latch()
+    recover_and_release(slow)
+
+
+def disk(_: float) -> None:
+    """A really full disk: the server process that tripped must accept release."""
+    client.volumes.create(FILL)
+    fill = {FILL: {"bind": "/fill", "mode": "rw"}}
+    image = settings().postgres_image
+    try:
+        client.containers.run(
+            image,
+            entrypoint=["fallocate", "-l", str(6 * GIB), "/fill/file"],
+            volumes=fill,
+            remove=True,
+            user="root",
+        )
+        wait_for(120, pg="exited", app="exited", latched=True)
+        early = control("recover")
+        assert early.returncode != 0, "recover was accepted on a full disk"
+    finally:
+        client.volumes.get(FILL).remove(force=True)
+    recover_and_release()
+
+
+def started_slow_recover(delay: float) -> subprocess.Popen:
+    latch()
+    with LOG.open("a") as log:
+        cli = subprocess.Popen(
+            control_command("recover", delay), stdout=log, stderr=log
+        )
+    try:
+        wait_for(120, pg="running")
+    except BaseException:
+        cli.kill()
+        raise
+    return cli
+
+
+def kill(_: float) -> None:
+    """A killed CLI releases the lock; protection resumes by itself."""
+    cli = started_slow_recover(120)
+    time.sleep(SETTLE)
+    check("while the CLI works", pg="running", latched=True)
+    cli.kill()
+    cli.wait()
+    wait_for(90, pg="exited", latched=True)
+    recover_and_release()
+
+
+def hang(_: float) -> None:
+    """A stopped CLI keeps the lock, but protection resumes after 3 minutes."""
+    cli = started_slow_recover(900)
+    try:
+        cli.send_signal(signal.SIGSTOP)
+        offset = LOG.stat().st_size
+        began = time.monotonic()
+        time.sleep(120)
+        check("two minutes into the hang", pg="running", latched=True)
+        wait_for(180, pg="exited", latched=True)
+        print(f"protection resumed after {time.monotonic() - began:.0f}s")
+        with LOG.open() as log:
+            log.seek(offset)
+            assert "without its lock" in log.read(), "no warning in the server log"
+    finally:
+        cli.kill()
+        cli.wait()
+    recover_and_release()
+
+
+def restart(_: float) -> None:
+    """A server starting in the middle of a recovery must not undo it."""
+    cli = started_slow_recover(45)
+    stop_server()
+    start_server()
+    assert cli.wait(300) == 0, f"recover failed; see {LOG}"
+    time.sleep(SETTLE)
+    check("after restart", pg="running", latched=True, recovering=True)
+    done = control("release")
+    assert done.returncode == 0, f"release failed: {done.stderr[-2000:]}"
+    time.sleep(SETTLE)
+    check("after release", pg="running", latched=False)
+
+
+def wal_status() -> dict:
+    output = subprocess.run(
+        [*CLI, "wal", "status"], text=True, capture_output=True, check=True
+    ).stdout
+    return json.loads(output[output.index("{") :])
+
+
+def wait_archive_ok(timeout: float) -> None:
+    deadline = time.monotonic() + timeout
+    while (now := wal_status()).get("archive_status") != "ok" or (
+        now.get("storage") or {}
+    ).get("status") != "ok":
+        assert time.monotonic() < deadline, f"archiving is not healthy: {now}"
+        time.sleep(5)
+
+
+def events(offset: int, name: str) -> int:
+    with LOG.open() as log:
+        log.seek(offset)
+        return log.read().count(f"event={name}")
+
+
+def s3(_: float) -> None:
+    """Storage outage: production keeps running, alerts every five minutes."""
+    from oduflow import s3_client
+
+    meta = json.loads(META.read_text())
+    gateway = client.networks.get("bridge").attrs["IPAM"]["Config"][0]["Gateway"]
+    for variable in ("no_proxy", "NO_PROXY"):
+        os.environ[variable] = ",".join(filter(None, [os.getenv(variable), gateway]))
+    key, secret = secrets.token_hex(10), secrets.token_hex(24)
+    identities = ROOT / "s3.json"
+    identities.write_text(
+        json.dumps(
+            {
+                "identities": [
+                    {
+                        "name": "stand",
+                        "credentials": [{"accessKey": key, "secretKey": secret}],
+                        "actions": ["Admin", "Read", "Write", "List", "Tagging"],
+                    }
+                ]
+            }
+        )
+    )
+    storage = client.containers.run(
+        "chrislusf/seaweedfs:3.80",
+        "server -dir=/data -s3 -s3.config=/etc/s3.json -volume.max=2 "
+        "-master.volumeSizeLimitMB=100",
+        name=S3,
+        detach=True,
+        volumes={str(identities): {"bind": "/etc/s3.json", "mode": "ro"}},
+        ports={"8333/tcp": (gateway, None)},
+    )
+    try:
+        storage.reload()
+        port = storage.ports["8333/tcp"][0]["HostPort"]
+        backup = {
+            "bucket": "wal-stand",
+            "access_key": key,
+            "secret_key": secret,
+            "endpoint": f"http://{gateway}:{port}",
+            "region": "us-east-1",
+        }
+        stop_server()
+        write_toml(meta["stop_gb"], meta["resume_gb"], backup)
+        bucket = s3_client.make_client(settings().backup)
+        deadline = time.monotonic() + 90
+        while True:
+            try:
+                bucket.create_bucket(Bucket=backup["bucket"])
+                bucket.put_object(Bucket=backup["bucket"], Key="ready", Body=b"ready")
+                break
+            except Exception:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(1)
+        start_server()
+        wait_archive_ok(600)
+
+        offset = LOG.stat().st_size
+        storage.pause()
+        try:
+            user = settings().db_user
+            for sql in ("pg_create_restore_point('stand')", "pg_switch_wal()"):
+                code, output = pg().exec_run(
+                    ["psql", "-U", user, "-d", "postgres", "-Atc", f"SELECT {sql}"]
+                )
+                assert code == 0, output
+            time.sleep(360)
+            check("during the outage", pg="running", app="running", latched=False)
+            status = wal_status()
+            assert status["archive_status"] == "error", status
+            alerts = events(offset, "wal_archive_degraded")
+            # At once and after five minutes; one more if severity rose between.
+            assert 2 <= alerts <= 3, f"{alerts} alerts in six minutes"
+        finally:
+            storage.unpause()
+        wait_archive_ok(600)
+        time.sleep(SETTLE)
+        recovered = events(offset, "wal_archive_recovered")
+        assert recovered == 1, f"{recovered} recovery events"
+    finally:
+        stop_server()
+        write_toml(meta["stop_gb"], meta["resume_gb"])
+        storage.remove(force=True, v=True)
+        start_server()
+
+
+def prepare() -> None:
+    write_toml()
+    start_server()
+    current = settings()
+    system_ops.ensure_prod_infra(client, current, force=True)
+    image = current.postgres_image
+    # A stand-in for production Odoo: protection finds it by its labels.
+    client.containers.run(
+        image,
+        entrypoint=["sleep", "infinity"],
+        name=APP,
+        init=True,
+        detach=True,
+        restart_policy={"Name": "unless-stopped"},
+        labels={current.managed_label: "true", "oduflow.prod": "true"},
+    )
+    client.images.pull("chrislusf/seaweedfs", tag="3.80")
+    free = wal.sample_local(client, current)["disk_free_bytes"] / GIB
+    assert free >= 20, f"{free:.1f} GiB free; the stand needs at least 20"
+    # `disk` takes 6 GiB: enough to trip, and returning it is enough to recover.
+    write_toml(round(free - 4, 1), round(free - 2, 1))
+    stop_server()
+    start_server()
+    wait_for(120, pg="running", app="running", latched=False)
+    print(f"ready: {free:.1f} GiB free, config {TOML}")
+
+
+def cleanup() -> None:
+    for name in (APP, S3):
+        try:
+            client.containers.get(name).remove(force=True, v=True)
+        except docker.errors.NotFound:
+            pass
+    print("Now run:  ODUFLOW_TOML=%s oduflow --no-telemetry destroy" % TOML)
+
+
+def main() -> None:
+    global client
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    scenarios = {f.__name__: f for f in (race, disk, kill, hang, restart, s3)}
+    parser.add_argument("command", choices=["prepare", "cleanup", *scenarios])
+    parser.add_argument("--runs", type=int, default=1)
+    parser.add_argument("--slow", type=float, default=0, help="seconds PG is not ready")
+    args = parser.parse_args()
+    client = require_disposable_engine()
+    print(f"oduflow: {oduflow.__path__[0]}")
+    failed = 0
+    try:
+        if args.command in ("prepare", "cleanup"):
+            globals()[args.command]()
+            return
+        reset()
+        for run in range(1, args.runs + 1):
+            error = ""
+            try:
+                scenarios[args.command](args.slow)
+            except Exception as exc:
+                error = f"{type(exc).__name__}: {exc}"
+                failed += 1
+            record = {
+                "at": time.strftime("%FT%T%z"),
+                "code": oduflow.__path__[0],
+                "scenario": args.command,
+                "slow": args.slow,
+                "run": run,
+                "ok": not error,
+                "error": error,
+                "state": snapshot(),
+            }
+            with (ROOT / "results.jsonl").open("a") as results:
+                results.write(json.dumps(record) + "\n")
+            print(f"{args.command} {run}/{args.runs}: {error or 'ok'}", flush=True)
+            reset()
+    finally:
+        stop_server()
+    print(f"{args.command}: {args.runs - failed}/{args.runs} passed")
+    sys.exit(1 if failed else 0)
+
+
+if __name__ == "__main__":
+    main()

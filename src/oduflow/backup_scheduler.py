@@ -40,6 +40,11 @@ from oduflow.settings import Settings, TeamSettings
 logger = logging.getLogger("oduflow")
 
 TICK_SECONDS = 60
+_WALG_RETRY_SECONDS = 300
+_walg_retry_at = 0.0  # monotonic; after a failed wal-g download
+_STORAGE_TIMEOUT = 30  # nothing waits for this probe, unlike the monitor's
+_STORAGE_WARN_SECONDS = 300
+_storage_warn_at = 0.0  # monotonic; next warning about unreachable storage
 _MAX_ATTEMPTS_PER_SLOT = 3
 
 _LOG_MAX_BYTES = 5 * 1024 * 1024
@@ -263,14 +268,13 @@ def _run_basebackup_job(
     from oduflow import walg
     from oduflow.docker_ops.client import get_client
 
-    state = _load_cluster_state(settings)
-    base = state.setdefault("basebackup", {})
-    prev_attempt = _parse_ts(str(base.get("last_attempt_at", "")))
-    attempts = (
-        0
-        if prev_attempt is None or prev_attempt < fire
-        else int(base.get("slot_attempts", 0) or 0)
-    )
+    client = get_client()
+    # Unreachable storage is not a failed try: after a PostgreSQL upgrade there
+    # is no base backup at all until the first one succeeds. Denied access is an
+    # answer, and may concern only the listing: that attempt counts. Probe before
+    # locking: during an outage every tick waits here, and the cluster lock would
+    # refuse the operator's `oduflow wal` actions meanwhile.
+    storage = walg.storage_status(client, settings, timeout=_STORAGE_TIMEOUT)
     # Acquire BEFORE recording the attempt: lock contention is not a failed
     # try — the slot must stay due on the next tick (mirroring the snapshot
     # job). Recording first let three contended ticks burn the whole retry
@@ -279,11 +283,30 @@ def _run_basebackup_job(
         locks.acquire_env("prod:__cluster__", operation="scheduled base backup")
     except BusyError:
         return
+    # Only now: the probe takes long enough for another process to take this
+    # backup, and an unlocked write could discard its result.
+    state = _load_cluster_state(settings)
+    base = state.setdefault("basebackup", {})
     try:
+        last_success = _parse_ts(str(base.get("last_success_at", "")))
+        if last_success is not None and last_success >= fire:
+            return
+        if storage["status"] == "error" and storage["detail"] != walg.STORAGE_DENIED:
+            base["last_error"] = storage["detail"]
+            global _storage_warn_at
+            if time.monotonic() >= _storage_warn_at:
+                _storage_warn_at = time.monotonic() + _STORAGE_WARN_SECONDS
+                logger.warning("WAL-G base backup is waiting: %s", storage["detail"])
+            return
+        prev_attempt = _parse_ts(str(base.get("last_attempt_at", "")))
+        attempts = (
+            0
+            if prev_attempt is None or prev_attempt < fire
+            else int(base.get("slot_attempts", 0) or 0)
+        )
         base["last_attempt_at"] = now.isoformat()
         base["slot_attempts"] = attempts + 1
         _save_cluster_state(settings, state)
-        client = get_client()
         walg.backup_push(client, settings)
         if settings.backup is not None:
             walg.delete_retain(client, settings, settings.backup.walg_keep_full)
@@ -295,8 +318,8 @@ def _run_basebackup_job(
         base["last_error"] = str(exc)[:500]
         logger.warning("WAL-G base backup failed: %s", exc)
     finally:
-        locks.release_env("prod:__cluster__")
         _save_cluster_state(settings, state)
+        locks.release_env("prod:__cluster__")
 
 
 def _run_prune_job(
@@ -369,16 +392,47 @@ def _run_prune_job(
 # ---------------------------------------------------------------------------
 
 
+def _ensure_walg(settings: Settings) -> bool:
+    """Whether wal-g is installed, retrying a failed download now and then.
+
+    Production starts even when wal-g could not be downloaded. Without this it
+    would archive nothing until the next deploy or server restart.
+    """
+    global _walg_retry_at
+    from oduflow import walg
+    from oduflow.docker_ops.client import get_client
+    from oduflow.docker_ops.system_ops import prod_infra_exists
+
+    if os.path.exists(os.path.join(walg.bin_host_dir(settings), "wal-g")):
+        return True
+    if time.monotonic() < _walg_retry_at:
+        return False
+    try:
+        if not prod_infra_exists(get_client(), settings):
+            return False
+    except Exception:
+        return False  # Docker is unreachable: nothing is known about wal-g
+    try:
+        walg.ensure_walg(settings)
+        return True
+    except Exception as exc:
+        _walg_retry_at = time.monotonic() + _WALG_RETRY_SECONDS
+        logger.warning("wal-g unavailable (production WAL is retained): %s", exc)
+        return False
+
+
 def tick(settings: Settings, locks: LockManager) -> None:
     """One scheduler pass. Cheap when nothing is due."""
     if not settings.prod_enabled:
         return
-    from oduflow.wal_monitor import state as wal_guard_state
-
-    if wal_guard_state(settings).get("latched"):
-        return
     backup = settings.backup
     if backup is None:
+        return
+    from oduflow.wal_monitor import state as wal_guard_state
+
+    # Even while latched: recovery has to upload the queue that filled the disk.
+    walg_ready = _ensure_walg(settings)
+    if wal_guard_state(settings).get("latched"):
         return
     now = _local_now()
 
@@ -432,14 +486,18 @@ def tick(settings: Settings, locks: LockManager) -> None:
     state = _load_cluster_state(settings)
     base = state.get("basebackup", {})
     fire = last_fire_time(now, backup.basebackup_time)
-    # A stopped cluster cannot take one: the slot waits for it to run again
-    # instead of spending its attempts.
-    if running and is_due(
-        now,
-        fire,
-        _parse_ts(str(base.get("last_success_at", ""))),
-        _parse_ts(str(base.get("last_attempt_at", ""))),
-        int(base.get("slot_attempts", 0) or 0),
+    # A stopped cluster cannot take one, nor can one without wal-g: the slot
+    # waits for both instead of spending its attempts.
+    if (
+        running
+        and walg_ready
+        and is_due(
+            now,
+            fire,
+            _parse_ts(str(base.get("last_success_at", ""))),
+            _parse_ts(str(base.get("last_attempt_at", ""))),
+            int(base.get("slot_attempts", 0) or 0),
+        )
     ):
         _run_basebackup_job(settings, locks, now, fire)
 

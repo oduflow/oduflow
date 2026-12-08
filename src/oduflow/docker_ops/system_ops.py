@@ -4392,7 +4392,6 @@ def ensure_prod_infra(
     settings: Settings,
     *,
     force: bool = False,
-    accept_live_evidence: bool = False,
 ) -> bool:
     """Provision the production tier (idempotent, lazy).
 
@@ -4400,9 +4399,6 @@ def ensure_prod_infra(
     Dev-only installs never grow a second PostgreSQL: without ``force`` this
     is a no-op until a production exists or the container is already there.
     Returns True when the production infra is up.
-
-    ``accept_live_evidence`` is forwarded to :func:`walg.prepare_archiving`;
-    see there for when a healthy live sample replaces the full verification.
     """
     from oduflow import walg
     from oduflow.wal_monitor import assert_writable
@@ -4421,9 +4417,7 @@ def ensure_prod_infra(
         logger.info("Created volume %s", settings.prod_db_volume)
 
     # WAL-G binary + config. A download outage does not prevent PostgreSQL
-    # from starting for diagnosis/recovery. Configured production admission
-    # still requires the in-container preflight below; never acknowledge WAL
-    # merely because the binary is unavailable.
+    # from retaining WAL locally until the archiver can upload it.
     try:
         walg.ensure_walg(settings)
     except Exception as exc:
@@ -4445,13 +4439,10 @@ def ensure_prod_infra(
         container_name=settings.prod_db_container,
     )
 
-    # Production is not ready merely because PostgreSQL accepts connections.
-    # Propagate failures to the caller so applications are not started with
-    # an unverified archive. Existing failed archives keep retaining WAL.
+    # Verify local retention before admitting applications, including when
+    # enabling backups again after a period with the no-op command.
     if settings.backup is not None:
-        walg.prepare_archiving(
-            client, settings, accept_live_evidence=accept_live_evidence
-        )
+        walg.prepare_archiving(client, settings)
     else:
         walg.apply_archive_command(client, settings, enabled=False)
 
@@ -4495,10 +4486,14 @@ def reconcile_prod_workloads(client: DockerClient, settings: Settings) -> None:
     if settings.prod_enabled:
         from oduflow import wal_monitor
 
-        guard = wal_monitor.state(settings)
-        if guard.get("latched"):
-            wal_monitor.enforce_stop(client, settings, guard)
-            return
+        with wal_monitor.guard_decision(settings) as decided:
+            guard = wal_monitor.state(settings)
+            if guard.get("latched"):
+                # Otherwise the monitor enforces it, once the lock is free or
+                # its holder has had time to finish any operator action.
+                if decided:
+                    wal_monitor.enforce_stop(client, settings, guard)
+                return
         # Capture the transition signal before ensure_prod_infra starts PG.
         was_disabled = not _prod_pg_running(client, settings)
         ensure_prod_infra(client, settings)

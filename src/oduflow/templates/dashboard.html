@@ -10890,8 +10890,9 @@ function renderWalStatus() {
     '<span class="badge ' + badge + '">' + esc(s.stale ? 'unknown' : s.status) + '</span></div></div>' +
     '<p>' + esc(s.detail || '') + '</p>' +
     '<div class="env-meta">' +
+      metric('PostgreSQL container', s.stale ? 'unknown' : s.pg_status) + ' · ' +
       metric('Queue', s.ready_count == null ? null : s.ready_count + ' segments · ' + fmtBytes(s.ready_bytes)) + ' · ' +
-      metric('Queue stop limit', s.stop_queue_bytes == null ? null : fmtBytes(s.stop_queue_bytes)) + ' · ' +
+      metric('Critical queue threshold', s.critical_queue_bytes == null ? null : fmtBytes(s.critical_queue_bytes)) + ' · ' +
       metric('Oldest waiting', walDuration(s.oldest_ready_seconds)) + ' · ' +
       metric('No progress', walDuration(s.no_progress_seconds)) + '</div>' +
     '<div class="env-meta">' + metric('WAL on disk', s.wal_bytes == null ? null : fmtBytes(s.wal_bytes)) + ' · ' +

@@ -1,12 +1,12 @@
 import os
 import subprocess
 import threading
-import time
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
 
+import docker
 from oduflow import wal_monitor, walg
 from oduflow.docker_ops import production_ops, system_ops
 from oduflow.errors import PrerequisiteNotMetError
@@ -40,20 +40,6 @@ def reset_registries():
         registry.clear()
 
 
-def healthy_sample(**overrides):
-    return {
-        "status": "ok",
-        "sampled_at": time.time(),
-        "no_progress_seconds": 0,
-        "storage": {"status": "ok"},
-        "archiver": {
-            "archive_mode": "on",
-            "archive_command": walg.archive_command(True),
-        },
-        **overrides,
-    }
-
-
 @pytest.fixture
 def monitor():
     with (
@@ -63,132 +49,54 @@ def monitor():
         yield
 
 
-def test_preflight_runs_as_postgres_bounded_without_credentials_in_argv(settings):
-    client = MagicMock()
-    pg = client.containers.get.return_value
-    pg.exec_run.return_value = (0, b"")
-    walg.storage_preflight(client, settings)
-    args, kwargs = pg.exec_run.call_args
-    assert args[0][:4] == ["timeout", "--kill-after=7s", "30s", "sh"]
-    assert kwargs["user"] == "postgres"
-    assert kwargs["environment"] == {"WALG_S3_MAX_RETRIES": "0"}
-    assert len(args[0][-1]) == 32
-
-
-@pytest.mark.parametrize(
-    "code,output,match",
-    [
-        (
-            1,
-            b"x509: certificate signed by unknown authority secret-data",
-            "TLS certificate",
-        ),
-        (1, b"AccessDenied secret-data", "access denied"),
-        (124, b"secret-data", "timed out"),
-        (1, b"preflight content mismatch", "did not match"),
-        (1, b"preflight prerequisites missing", "prerequisites missing"),
-    ],
-)
-def test_preflight_failure_is_safe_for_ui(settings, code, output, match):
-    client = MagicMock()
-    client.containers.get.return_value.exec_run.return_value = (code, output)
-    with pytest.raises(PrerequisiteNotMetError, match=match) as error:
-        walg.storage_preflight(client, settings)
-    assert "secret-data" not in str(error.value)
-
-
-def test_failed_preflight_preserves_legacy_archive_and_never_enables_noop(
-    settings, monitor
-):
-    legacy = '/opt/oduflow-bin/wal-g --config /etc/walg/walg.json wal-push "%p"'
+@pytest.mark.parametrize("initial", ["/bin/true", "", "legacy wal-push"])
+def test_start_confirms_managed_command_without_storage(settings, monitor, initial):
+    expected = walg.archive_command(True)
     with (
-        patch.object(walg, "_pg_probe", return_value=legacy),
-        patch.object(
-            walg,
-            "storage_preflight",
-            side_effect=PrerequisiteNotMetError("TLS failure"),
-        ),
-        patch.object(walg, "_set_archive_command") as change,
-    ):
-        with pytest.raises(PrerequisiteNotMetError, match="TLS failure"):
-            walg.prepare_archiving(MagicMock(), settings)
-    change.assert_not_called()
-    assert walg.readiness_status(settings)["status"] == "error"
-    assert wal_monitor.status(settings)["detail"] == "TLS failure"
-
-
-def test_old_noop_is_made_retaining_before_failed_preflight(settings, monitor):
-    events = []
-
-    def preflight(*args):
-        events.append("preflight")
-        raise PrerequisiteNotMetError("denied")
-
-    with (
-        patch.object(walg, "_pg_probe", return_value="/bin/true"),
-        patch.object(
-            walg,
-            "_set_archive_command",
-            side_effect=lambda c, s, command: events.append(command),
-        ),
-        patch.object(walg, "storage_preflight", side_effect=preflight),
-    ):
-        with pytest.raises(PrerequisiteNotMetError):
-            walg.prepare_archiving(MagicMock(), settings)
-    assert events == ["", "preflight"]
-
-
-def test_verified_segment_required_after_storage_preflight(settings, monitor):
-    segment = "00000001000000000000000A"
-    events = []
-    queries = []
-    replies = iter(
-        ["", walg.archive_command(True), "on", "0/A000008", segment, "f", "t"]
-    )
-
-    def sql(c, s, query):
-        queries.append(query)
-        return next(replies)
-
-    with (
-        patch.object(walg, "_pg_probe", side_effect=sql),
-        patch.object(
-            walg, "storage_preflight", side_effect=lambda *a: events.append("preflight")
-        ),
-        patch.object(
-            walg,
-            "apply_archive_command",
-            side_effect=lambda *a, **kw: events.append("activate"),
-        ),
-        patch.object(walg.time, "sleep"),
+        patch.object(walg, "_pg_probe", side_effect=["on", initial, expected]),
+        patch.object(walg, "apply_archive_command") as apply,
+        patch.object(walg, "storage_status") as storage,
     ):
         walg.prepare_archiving(MagicMock(), settings)
-    assert events == ["preflight", "activate"]
-    assert any("pg_create_restore_point" in q for q in queries)
-    assert sum(segment + ".done" in q for q in queries) == 2
-    assert walg.readiness_status(settings)["status"] == "ok"
+    assert apply.call_args.kwargs == {"enabled": True}
+    storage.assert_not_called()
 
 
-def test_missing_archive_confirmation_blocks_start_even_when_s3_works(
-    settings, monitor
-):
-    replies = [
-        "",
-        walg.archive_command(True),
-        "on",
-        "lsn",
-        "00000001000000000000000A",
-        "f",
-    ]
-    with (
-        patch.object(walg, "_pg_probe", side_effect=replies),
-        patch.object(walg, "storage_preflight"),
-        patch.object(walg, "apply_archive_command"),
-        patch.object(walg.time, "monotonic", side_effect=[0, 0, 999]),
-    ):
-        with pytest.raises(PrerequisiteNotMetError, match="not archived"):
+def test_start_rejects_disabled_archive_mode(settings, monitor):
+    with patch.object(walg, "_pg_probe", return_value="off"):
+        with pytest.raises(PrerequisiteNotMetError, match="archive_mode"):
             walg.prepare_archiving(MagicMock(), settings)
-    assert walg.readiness_status(settings)["status"] == "error"
+    readiness = walg.readiness_status(settings)
+    assert readiness["status"] == "error"
+    assert "archive_mode" in readiness["detail"]
+
+
+@pytest.mark.parametrize("step", ["tick", "command"])
+def test_docker_failure_is_reported_as_a_readable_error(settings, step):
+    failure = docker.errors.APIError("secret-data")
+    with (
+        patch.object(
+            wal_monitor.Monitor,
+            "tick",
+            side_effect=failure if step == "tick" else None,
+        ),
+        patch.object(walg, "ensure_managed_archive", side_effect=failure),
+        pytest.raises(PrerequisiteNotMetError, match="readiness check failed"),
+    ):
+        walg.prepare_archiving(MagicMock(), settings)
+    assert walg.readiness_status(settings)["detail"] == (
+        "Production WAL readiness check failed"
+    )
+
+
+def test_start_rejects_noop_that_survived_reload(settings, monitor):
+    with (
+        patch.object(walg, "_pg_probe", side_effect=["on", "/bin/true", "/bin/true"]),
+        patch.object(walg, "apply_archive_command"),
+        patch.object(walg.time, "monotonic", side_effect=[0, 11]),
+        pytest.raises(PrerequisiteNotMetError, match="did not become active"),
+    ):
+        walg.prepare_archiving(MagicMock(), settings)
 
 
 def test_latch_blocks_preflight_before_generating_wal(settings):
@@ -240,88 +148,6 @@ def test_failed_admission_never_starts_or_restarts_application(settings, operati
                 settings, TeamSettings(team_id="1"), "erp"
             )
     app.assert_not_called()
-
-
-def test_live_evidence_skips_the_forced_verification_segment(settings, monitor):
-    # A restart of an already-admitted production must not wait minutes for a
-    # fresh S3 round trip when the current sample already proves archiving works.
-    wal_monitor._monitor(settings).latest = healthy_sample()
-    with (
-        patch.object(walg, "_pg_probe") as sql,
-        patch.object(walg, "storage_preflight") as preflight,
-        patch.object(walg, "apply_archive_command") as activate,
-    ):
-        walg.prepare_archiving(MagicMock(), settings, accept_live_evidence=True)
-    sql.assert_not_called()
-    preflight.assert_not_called()
-    activate.assert_not_called()
-    assert walg.readiness_status(settings)["status"] == "ok"
-
-
-@pytest.mark.parametrize(
-    "broken",
-    [
-        {"status": "warn"},
-        {"storage": {"status": "error", "detail": "probe failed"}},
-        {"no_progress_seconds": 10_000},
-        {"archiver": {"archive_mode": "off", "archive_command": "wal-archive.sh"}},
-        {"archiver": {"archive_mode": "on", "archive_command": "/bin/true"}},
-        {"sampled_at": time.time() - 10 * wal_monitor.STALE_AFTER},
-        {},  # no sample at all
-    ],
-)
-def test_without_live_evidence_the_full_verification_still_runs(
-    settings, monitor, broken
-):
-    wal_monitor._monitor(settings).latest = (
-        {**healthy_sample(), **broken} if broken else {}
-    )
-    with (
-        patch.object(walg, "_pg_probe", return_value=""),
-        patch.object(
-            walg, "storage_preflight", side_effect=PrerequisiteNotMetError("denied")
-        ),
-    ):
-        with pytest.raises(PrerequisiteNotMetError, match="denied"):
-            walg.prepare_archiving(MagicMock(), settings, accept_live_evidence=True)
-
-
-def test_admission_of_a_new_production_never_accepts_live_evidence(settings, monitor):
-    wal_monitor._monitor(settings).latest = healthy_sample()
-    with (
-        patch.object(walg, "_pg_probe", return_value=""),
-        patch.object(
-            walg, "storage_preflight", side_effect=PrerequisiteNotMetError("denied")
-        ),
-    ):
-        with pytest.raises(PrerequisiteNotMetError, match="denied"):
-            walg.prepare_archiving(MagicMock(), settings)
-
-
-@pytest.mark.parametrize(
-    "operation,accepts",
-    [
-        ("start_production", False),
-        ("restart_production", True),
-    ],
-)
-def test_only_running_productions_may_skip_the_verification_segment(
-    settings, operation, accepts
-):
-    from oduflow.settings import TeamSettings
-
-    client = MagicMock()
-    with (
-        # A real (dict) record: a bare MagicMock reads as unhealthy=truthy and
-        # sends restart_production into its recovery health wait.
-        patch("oduflow.production_registry.get_production", return_value={}),
-        patch.object(production_ops, "get_client", return_value=client),
-        patch.object(production_ops, "ensure_prod_infra") as ensure,
-        patch.object(production_ops, "_require_container"),
-        patch.object(production_ops, "_has_routing_drift", return_value=False),
-    ):
-        getattr(production_ops, operation)(settings, TeamSettings(team_id="1"), "erp")
-    assert ensure.call_args.kwargs.get("accept_live_evidence", False) is accepts
 
 
 def _run_sample_script(pgdata):

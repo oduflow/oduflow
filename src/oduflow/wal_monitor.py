@@ -8,7 +8,7 @@ those operations may themselves be stuck while the disk fills.
 from __future__ import annotations
 
 import copy
-import datetime
+import fcntl
 import json
 import logging
 import os
@@ -17,12 +17,13 @@ import threading
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 import docker
-from oduflow.errors import PrerequisiteNotMetError
+from oduflow.errors import BusyError, PrerequisiteNotMetError
+from oduflow.locking import LockManager
 from oduflow.settings import Settings
 
 logger = logging.getLogger("oduflow")
@@ -30,6 +31,13 @@ INTERVAL = 15
 STALE_AFTER = 60
 GIB = 1024**3
 _STATE_SIZE = 16384
+_GUARD_KEY = "wal:guard"
+_GUARD_WAIT = 60  # seconds to wait for another process's decision
+_GUARD_STUCK = 180  # longer than any operator action can take
+_STALLED = "WAL archiving has stopped making progress"
+_QUEUE_CRITICAL = "WAL archive queue reached its critical alert threshold"
+_UPLOAD_FAILED = "Last WAL upload failed; PostgreSQL will retry"
+_PAUSED = "Archiving paused; WAL continues to accumulate"
 _emergency: set[str] = set()
 _monitors: dict[str, Monitor] = {}
 _policies: dict[str, dict[str, Any]] = {}
@@ -55,6 +63,44 @@ def state(settings: Settings) -> dict[str, Any]:
     return value
 
 
+@contextmanager
+def _guard_lock(settings: Settings, timeout: float) -> Iterator[None]:
+    """Serialize decisions on the latch across processes, from reading to acting.
+
+    Without it a monitor acts on a latch it read before `oduflow wal recover` or
+    `release` in another process, and stops PostgreSQL or restores the latch.
+    Not reentrant, and the kernel releases it when its holder dies.
+    """
+    locks = LockManager(os.path.join(settings.base_data_dir, ".locks"))
+    if not locks.acquire_env_blocking(_GUARD_KEY, timeout):
+        raise BusyError(
+            "Another Oduflow process is handling production WAL protection. "
+            "Try again later."
+        )
+    try:
+        yield
+    finally:
+        locks.release_env(_GUARD_KEY)
+
+
+@contextmanager
+def guard_decision(settings: Settings, timeout: float = _GUARD_WAIT) -> Iterator[bool]:
+    """Protective use of the lock: wait for it, but never give up protection.
+
+    Yields False while another process still holds the lock: it may be in the
+    middle of a recovery, so a latch read now must not stop PostgreSQL.
+    """
+    decided = True
+    with ExitStack() as held:
+        try:
+            held.enter_context(_guard_lock(settings, timeout))
+        except (BusyError, PrerequisiteNotMetError) as exc:
+            # Nobody can recover with an unusable lock, only with a busy one.
+            decided = not isinstance(exc, BusyError)
+            logger.warning("Checking WAL protection without its lock: %s", exc)
+        yield decided
+
+
 def _save(settings: Settings, value: dict[str, Any]) -> None:
     """Reserve space early; retain an in-place fallback when disk is full.
 
@@ -68,6 +114,15 @@ def _save(settings: Settings, value: dict[str, Any]) -> None:
         try:
             fd, tmp = tempfile.mkstemp(dir=settings.base_data_dir, prefix="wal-guard.")
             with os.fdopen(fd, "wb") as f:
+                if os.geteuid() == 0:
+                    # A server running as the data directory's owner reads an
+                    # inaccessible file as a latch, and stops production.
+                    # Root may be refused too, such as in a user namespace or
+                    # on root-squashed storage: saving the state matters more.
+                    owner = os.stat(settings.base_data_dir)
+                    if os.fstat(f.fileno()).st_uid != owner.st_uid:
+                        with suppress(OSError):
+                            os.fchown(f.fileno(), owner.st_uid, owner.st_gid)
                 f.write(payload)
                 f.flush()
                 os.fsync(f.fileno())
@@ -89,6 +144,12 @@ def _save(settings: Settings, value: dict[str, Any]) -> None:
     finally:
         if tmp and os.path.exists(tmp):
             os.unlink(tmp)
+
+
+def _set_paused(settings: Settings, paused: bool) -> None:
+    """Change only the pause: a monitor that reaches the disk reserve saves the
+    latch without waiting for the guard lock, which the caller holds."""
+    _save(settings, {**state(settings), "paused": paused})
 
 
 def assert_writable(settings: Settings) -> None:
@@ -163,19 +224,25 @@ def sample_local(client: Any, settings: Settings) -> dict[str, Any]:
     else:
         # Docker's volume may live on another host/filesystem. Inspect it from
         # the daemon side, read-only, using the same postgres identity.
-        helper = client.containers.run(
-            pg.attrs.get("Image") or settings.postgres_image,
-            entrypoint=["timeout", "10s", "sh", "-c", script],
-            detach=True,
-            network_disabled=True,
-            user="postgres",
-            volumes={
-                settings.prod_db_volume: {
-                    "bind": "/var/lib/postgresql/data",
-                    "mode": "ro",
-                }
-            },
-        )
+        try:
+            helper = client.containers.run(
+                pg.attrs.get("Image") or settings.postgres_image,
+                entrypoint=["timeout", "10s", "sh", "-c", script],
+                detach=True,
+                network_disabled=True,
+                user="postgres",
+                volumes={
+                    settings.prod_db_volume: {
+                        "bind": "/var/lib/postgresql/data",
+                        "mode": "ro",
+                    }
+                },
+            )
+        except docker.errors.NotFound as exc:
+            # A missing image. Callers read NotFound as a missing cluster.
+            raise PrerequisiteNotMetError(
+                "Cannot inspect production WAL filesystem: image not found"
+            ) from exc
         try:
             code = helper.wait(timeout=15)["StatusCode"]
             output = helper.logs()
@@ -261,7 +328,7 @@ def assess(
     critical_disk = free <= reserve or (
         projected_breach and bool((previous or {}).get("projected_breach"))
     )
-    critical_queue = sample["ready_bytes"] >= settings.wal_stop_queue_gb * GIB
+    critical_queue = sample["ready_bytes"] >= settings.wal_critical_queue_gb * GIB
     archiver = sample.get("archiver", {})
     old_archiver = (previous or {}).get("archiver", {})
     progressed = bool(previous) and (
@@ -289,7 +356,7 @@ def assess(
     if settings.backup is None:
         status, detail = "off", "WAL archiving is not configured"
     elif guard.get("paused"):
-        status, detail = "warn", "Archiving paused; WAL continues to accumulate"
+        status, detail = "warn", _PAUSED
     elif sample.get("pg_status") != "running" or sample.get("archiver_error"):
         status, detail = "error", "PostgreSQL archiver unavailable"
     elif archiver.get("archive_mode") not in {
@@ -298,42 +365,54 @@ def assess(
     } or "wal-archive.sh" not in archiver.get("archive_command", ""):
         status, detail = "error", "Managed WAL archive command is not active"
     elif sample["ready_count"] and stalled_for >= settings.wal_stall_after:
-        status, detail = "error", "WAL archiving has stopped making progress"
+        status, detail = "error", _STALLED
     elif sample["ready_count"] and (
         stalled_for >= settings.wal_warn_after
         or sample["oldest_ready_seconds"] >= settings.wal_stall_after
     ):
         status, detail = "warn", "WAL archive backlog needs attention"
+    elif sample["ready_count"] and sample.get("last_attempt", {}).get("exit_code"):
+        status, detail = "warn", _UPLOAD_FAILED
+    # A growing queue is a symptom: it raises the severity, but must not hide a
+    # cause that is already known.
+    if status in {"ok", "warn", "off"}:
+        queue_detail = ""
+        if critical_queue:
+            status = "error"
+            queue_detail = _QUEUE_CRITICAL
+        elif sample["ready_bytes"] >= settings.wal_warn_queue_gb * GIB:
+            status = "warn"
+            queue_detail = "WAL archive queue exceeded its warning size"
+        if queue_detail and detail not in {_PAUSED, _UPLOAD_FAILED}:
+            detail = queue_detail
+    archive_status, archive_detail = status, detail
     if free / max(1, sample["disk_total_bytes"]) < 0.15 and status in {"ok", "off"}:
         status, detail = "warn", "Production WAL filesystem has less than 15% available"
-    if sample["ready_bytes"] >= settings.wal_warn_queue_gb * GIB and status in {
-        "ok",
-        "off",
-        "warn",
-    }:
-        status, detail = "warn", "WAL archive queue exceeded its warning size"
-    if critical_queue:
-        status, detail = "error", "WAL archive queue reached its safety size limit"
     if critical_disk:
         status, detail = "error", "Production WAL disk reached its safety reserve"
     if guard.get("latched"):
         status, detail = (
             "error",
-            guard.get("reason", "Production disk protection is active"),
+            guard.get("reason") or "Production disk protection is active",
         )
     return {
         **sample,
         "status": status,
         "detail": detail,
+        "archive_status": archive_status,
+        "archive_detail": archive_detail,
         "last_progress_at": last_progress,
         "no_progress_seconds": stalled_for,
         "disk_growth_bytes_per_second": round(rate, 1),
         "seconds_to_reserve": until_reserve,
         "projected_breach": projected_breach,
+        "disk_status": "error"
+        if critical_disk or guard.get("latched")
+        else ("warn" if free / max(1, sample["disk_total_bytes"]) < 0.15 else "ok"),
         "critical_disk": critical_disk,
         "critical_queue": critical_queue,
         "warn_queue_bytes": settings.wal_warn_queue_gb * GIB,
-        "stop_queue_bytes": settings.wal_stop_queue_gb * GIB,
+        "critical_queue_bytes": settings.wal_critical_queue_gb * GIB,
         "reserve_bytes": reserve,
         "resume_bytes": settings.wal_resume_free_gb * GIB,
     }
@@ -476,6 +555,11 @@ def enforce_stop(client: Any, settings: Settings, guard: dict[str, Any]) -> None
     except OSError:
         _emergency.add(settings.base_data_dir)
         logger.exception("Could not persist WAL protection; disabling Docker restarts")
+    else:
+        # The file is authoritative now. Keeping the memory latch would override
+        # a release made by another process, such as `oduflow wal release`.
+        if guard.get("latched"):
+            _emergency.discard(settings.base_data_dir)
     for container in containers:
         try:
             container.update(restart_policy={"Name": "no"})
@@ -496,12 +580,190 @@ def enforce_stop(client: Any, settings: Settings, guard: dict[str, Any]) -> None
         )
 
 
+def _load_incident(path: Path, now: float) -> dict[str, Any]:
+    try:
+        value = json.loads(path.read_text())
+        if isinstance(value, dict) and all(
+            isinstance(value.get(key), (int, float))
+            for key in ("opened_at", "logged_at", "level")
+        ):
+            return value
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError):
+        pass
+    # The file exists only while an incident is open. Keep an unreadable one
+    # open from now on, so it is logged, rewritten and eventually closed.
+    return {"opened_at": now, "logged_at": 0, "level": logging.NOTSET}
+
+
+def _save_incident(path: Path, record: dict[str, Any]) -> None:
+    # All incident writers hold the same lock through the rename.
+    pending = path.with_suffix(".tmp")
+    with pending.open("w") as f:
+        json.dump(record, f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(pending, path)
+
+
+def _archive_incident(
+    settings: Settings, sample: dict[str, Any], now: float, unsaved: dict[str, Any]
+) -> bool:
+    """Persist alert state independently of the safety latch, shared across servers.
+
+    ``unsaved`` is the caller's memory of an incident that could not be written,
+    so that a full or read-only disk does not repeat the alert on every sample.
+
+    Returns True when the caller must generate a WAL segment: an idle cluster
+    produces none, so nothing else would ever confirm that uploads work again.
+    """
+    path = Path(settings.base_data_dir) / "wal_incident.json"
+    status = sample["archive_status"]
+    level = logging.ERROR if status == "error" else logging.WARNING
+    event = "wal_archive_degraded"
+    detail = sample["archive_detail"]
+    attempt = sample.get("last_attempt", {})
+    log = need_segment = False
+    try:
+        with ExitStack() as locked:
+            owner = True
+            try:
+                # Never wait for another server: this runs in the thread that
+                # protects the disk. Whoever holds the lock does the logging.
+                lock = locked.enter_context(path.with_suffix(".lock").open("a"))
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                owner = False
+            except OSError:
+                # Nothing can be shared, such as on a read-only disk. Alert
+                # anyway; saving the incident below reports the same error.
+                pass
+            incident = dict(unsaved) or _load_incident(path, now)
+            # After the clock was set back, log at once and wait for uploads
+            # from now on. Servers sample at slightly different times.
+            if incident and incident["logged_at"] > now + STALE_AFTER:
+                incident["logged_at"] = 0
+                incident["opened_at"] = min(incident["opened_at"], now)
+            if incident.get("segment_requested_at", 0) > now + STALE_AFTER:
+                incident["segment_requested_at"] = 0
+            if status == "ok":
+                if not incident:
+                    return False
+                # Wrapper timestamps have one-second precision. A different
+                # successful attempt in the opening second is valid evidence too.
+                confirmed = (
+                    attempt.get("exit_code") == 0
+                    and attempt.get("finished_at", 0) >= int(incident["opened_at"])
+                    and attempt != incident.get("opening_attempt")
+                )
+                storage_ok = sample.get("storage", {}).get("status") == "ok"
+                if storage_ok and confirmed:
+                    event = "wal_archive_recovered"
+                    level = logging.INFO
+                else:
+                    detail = "Awaiting confirmed WAL upload"
+                    # An overall error here means disk protection: add no WAL.
+                    need_segment = (
+                        owner
+                        and storage_ok
+                        and sample["status"] != "error"
+                        and not sample["ready_count"]
+                        and now - incident.get("segment_requested_at", 0) >= 300
+                    )
+                    sample.update(archive_status="warn", archive_detail=detail)
+                    if sample["status"] == "ok":
+                        sample.update(status="warn", detail=detail)
+            if not owner:
+                return False
+            if event == "wal_archive_recovered":
+                # Announce it only once closed, or every sample would repeat it.
+                path.unlink(missing_ok=True)
+                unsaved.clear()
+                log = True
+                return False
+            log = (
+                not incident
+                or now - incident["logged_at"] >= 300
+                or level > incident["level"]
+            )
+            if log or need_segment:
+                record = {
+                    "opened_at": now,
+                    "opening_attempt": attempt,
+                    **incident,
+                }
+                if log:
+                    record.update(logged_at=now, level=level)
+                if need_segment:
+                    record["segment_requested_at"] = now
+                unsaved.update(record)
+                _save_incident(path, record)
+                unsaved.clear()
+        return need_segment
+    finally:
+        # After releasing the lock, because stderr can block; and even when
+        # the record could not be written, such as on a full disk.
+        if log:
+            logger.log(
+                level,
+                "event=%s cluster=%s ready_count=%s ready_bytes=%s oldest_ready_seconds=%.0f disk_free_bytes=%s detail=%s",
+                event,
+                settings.prod_db_container,
+                sample.get("ready_count", "unknown"),
+                sample.get("ready_bytes", "unknown"),
+                sample.get("oldest_ready_seconds", 0),
+                sample.get("disk_free_bytes", "unknown"),
+                detail,
+            )
+
+
+def _pg_status(settings: Settings, client: Any) -> str:
+    try:
+        return str(client.containers.get(settings.prod_db_container).status)
+    except Exception:
+        return "unknown"
+
+
 class Monitor:
     def __init__(self) -> None:
         self.lock = threading.RLock()
         self.latest: dict[str, Any] = {}
         self.history: deque[dict[str, Any]] = deque(maxlen=20)
         self.thread: threading.Thread | None = None
+        self.unsaved_incident: dict[str, Any] = {}
+        self.guard_busy_since: float | None = None
+        self.reported: dict[str, float] = {}
+
+    def _may_report(self, problem: str) -> bool:
+        """Limit a repeating problem like the alerts: the disk may be full."""
+        now = time.monotonic()
+        if now - self.reported.get(problem, float("-inf")) < 300:
+            return False
+        self.reported[problem] = now
+        return True
+
+    def _enter_guard(self, settings: Settings, held: ExitStack) -> bool:
+        """Take the guard lock. False while another process may be deciding.
+
+        A hung process or an unwritable disk must not switch protection off.
+        """
+        try:
+            held.enter_context(_guard_lock(settings, 0))
+            self.guard_busy_since = None
+            return True
+        except BusyError as exc:
+            now = time.monotonic()
+            if self.guard_busy_since is None:
+                self.guard_busy_since = now
+            if now - self.guard_busy_since < _GUARD_STUCK:
+                return False
+            problem: Exception = exc
+        except PrerequisiteNotMetError as exc:
+            problem = exc
+        if self._may_report("guard lock"):
+            logger.warning("Checking WAL protection without its lock: %s", problem)
+        return True
 
     def _publish(self, settings: Settings) -> None:
         """Share diagnostics only; the safety latch is persisted separately."""
@@ -528,12 +790,61 @@ class Monitor:
             # A full disk must not interfere with protection or mask its errors.
             logger.warning("Could not publish the WAL status sample", exc_info=True)
 
-    def tick(self, settings: Settings, client: Any) -> None:
-        with self.lock, ExitStack() as finished:
+    def refresh_pg_status(self, settings: Settings, client: Any) -> None:
+        """Show what a stop or start just did, without waiting for a sample."""
+        if not self.latest:
+            return
+        self.latest = {**self.latest, "pg_status": _pg_status(settings, client)}
+
+    def _record_incident(
+        self, settings: Settings, client: Any, sampled_at: float | None
+    ) -> None:
+        if settings.backup is None or "archive_status" not in self.latest:
+            return
+        try:
+            # A failed sample keeps the previous sampled_at: use the wall clock.
+            now = time.time() if sampled_at is None else sampled_at
+            need_segment = _archive_incident(
+                settings, self.latest, now, self.unsaved_incident
+            )
+        except Exception:
+            # Runs while another error may be propagating; never replace it.
+            if self._may_report("incident"):
+                logger.exception("Could not record WAL archive incident")
+            return
+        if need_segment:
+            from oduflow import walg
+
+            try:
+                walg.generate_segment(client, settings)
+            except Exception:
+                logger.exception("Could not generate a WAL segment; will retry")
+
+    def tick(
+        self, settings: Settings, client: Any, *, local_only: bool = False
+    ) -> None:
+        with self.lock, ExitStack() as finished, ExitStack() as guarded:
+            # While another process decides, keep sampling, but leave the latch
+            # it may be changing alone.
+            if local_only:
+                # This blocks the monitor thread too: wait for one sample at most.
+                may_decide = guarded.enter_context(guard_decision(settings, INTERVAL))
+            else:
+                may_decide = self._enter_guard(settings, guarded)
+            sampled_at: float | None = None
             # Publish errors and not-provisioned results too, not just success.
-            finished.callback(self._publish, settings)
+            # Callbacks run in reverse: the incident first, then publication.
+            if not local_only:
+                finished.callback(self._publish, settings)
+                finished.callback(
+                    lambda: self._record_incident(settings, client, sampled_at)
+                )
             guard = state(settings)
-            if not os.path.exists(_path(settings)):
+            if not guard.get("latched"):
+                # Another process may have released the latch: a later one must
+                # not restore the policies remembered for this one.
+                _policies.pop(settings.base_data_dir, None)
+            if may_decide and not os.path.exists(_path(settings)):
                 try:
                     _save(settings, guard)
                 except OSError:
@@ -545,29 +856,62 @@ class Monitor:
             except docker.errors.NotFound:
                 self.latest = {
                     "status": "off",
+                    "disk_status": "off",
                     "detail": "Production PostgreSQL not provisioned",
                     "sampled_at": time.time(),
                 }
                 return
             except Exception:
-                self.latest = {
+                # Readers copy the published dict without a lock: complete it first.
+                stale = {
                     **self.latest,
                     "status": "error",
                     "detail": "WAL sampling failed; data may be stale",
                 }
-                if guard.get("latched"):
+                # Without a cluster nothing is at risk, and an incident opened
+                # for one would never see the upload that closes it. The same
+                # holds before the first successful sample. But it may have been
+                # created since.
+                if (
+                    self.latest.get("disk_status", "off") != "off"
+                    or _pg_status(settings, client) != "unknown"
+                ):
+                    stale.update(
+                        disk_status="error",
+                        archive_status="error",
+                        archive_detail=stale["detail"],
+                    )
+                stale.pop("pg_status", None)
+                self.latest = stale
+                if may_decide and guard.get("latched"):
                     enforce_stop(client, settings, guard)
                 raise
+            sampled_at = sample["sampled_at"]
             result = assess(
                 settings, sample, self.latest or None, list(self.history), guard
             )
+            if local_only and not result["critical_disk"] and not guard.get("latched"):
+                return
             self.history.append(sample)
-            self.latest = result
-            # Recovery must be allowed to drain an oversized queue with apps
-            # fenced. Disk pressure still stops PostgreSQL during recovery.
-            if result["critical_disk"] or (
-                result["critical_queue"] and not guard.get("recovering")
+            # While storage is down, showing a sample before its probe would
+            # report a healthy archive during every probe.
+            if (
+                result["critical_disk"]
+                or guard.get("latched")
+                or "storage" not in self.latest
             ):
+                self.latest = result
+            # A reached reserve cannot wait for a hung process. With the latch
+            # set, applications are already stopped, so there it can.
+            if (
+                not may_decide
+                and not guard.get("latched")
+                and result["disk_free_bytes"] <= result["reserve_bytes"]
+            ):
+                # The lock's holder may have changed the state while sampling.
+                guard = state(settings)
+                may_decide = not guard.get("latched")
+            if may_decide and result["critical_disk"]:
                 if not guard.get("latched"):
                     guard["protected_at"] = time.time()
                     guard.pop("recovery_started_at", None)
@@ -580,17 +924,23 @@ class Monitor:
                     ),
                 )
                 _emergency.add(settings.base_data_dir)
-            if guard.get("latched"):
-                enforce_stop(client, settings, guard)
+            if may_decide and guard.get("latched"):
+                try:
+                    enforce_stop(client, settings, guard)
+                finally:
+                    self.refresh_pg_status(settings, client)
                 result = {
-                    **result,
+                    **self.latest,
                     "status": "error",
-                    "detail": guard.get(
-                        "reason", "Production disk protection is active"
-                    ),
+                    "detail": guard.get("reason")
+                    or "Production disk protection is active",
                 }
                 self.latest = result
-            # Remote failure cannot delay the local safety decision.
+            if local_only:
+                return
+            # Remote failure cannot delay the local safety decision, here or in
+            # another process.
+            guarded.close()
             if (
                 settings.backup is not None
                 and sample["pg_status"] == "running"
@@ -600,14 +950,21 @@ class Monitor:
 
                 storage = walg.storage_status(client, settings)
                 result = {**result, "storage": storage}
-                if storage["status"] == "error" and result["status"] != "error":
-                    result.update(status="error", detail=storage["detail"])
-                self.latest = result
+                if storage["status"] == "error":
+                    # Explains a backlog, but never hides another known cause.
+                    for prefix in ("", "archive_"):
+                        if result[f"{prefix}status"] != "error" or result[
+                            f"{prefix}detail"
+                        ] in {_STALLED, _QUEUE_CRITICAL, _UPLOAD_FAILED}:
+                            result[f"{prefix}status"] = "error"
+                            if result[f"{prefix}detail"] != _PAUSED:
+                                result[f"{prefix}detail"] = storage["detail"]
                 # Live evidence supersedes the last activation attempt: without
                 # this, one transient preflight failure would keep /healthz and
                 # the dashboard red forever (nothing else clears the record).
                 if result["status"] == "ok" and storage["status"] == "ok":
                     walg.clear_readiness(settings)
+            self.latest = result
 
 
 def _monitor(settings: Settings) -> Monitor:
@@ -657,10 +1014,17 @@ def status(settings: Settings) -> dict[str, Any]:
     result["preflight"] = walg.readiness_status(settings) or result.get("preflight", {})
     if not 0 <= time.time() - result.get("sampled_at", 0) <= STALE_AFTER:
         result.update(
-            status="error", detail="WAL monitor has no fresh sample", stale=True
+            disk_status="error",
+            archive_status="error",
+            archive_detail="WAL monitor has no fresh sample",
+            status="error",
+            detail="WAL monitor has no fresh sample",
+            stale=True,
         )
     else:
         result["stale"] = False
+    # Before a refused start, which may have nothing to do with the disk.
+    result["disk_detail"] = result.get("detail", "")
     preflight = result["preflight"]
     checked_at = preflight.get("checked_at", 0)
     if (
@@ -674,16 +1038,22 @@ def status(settings: Settings) -> dict[str, Any]:
             or time.time() - checked_at <= STALE_AFTER
         )
     ):
-        result.update(status="error", detail=preflight["detail"])
-    if guard.get("latched"):
         result.update(
             status="error",
-            detail=guard.get("reason", "Production disk protection is active"),
+            detail=preflight["detail"],
+            archive_status="error",
+            archive_detail=preflight["detail"],
         )
-    elif guard.get("paused") and result.get("status") in {"ok", "off"}:
+    if guard.get("latched"):
+        reason = guard.get("reason") or "Production disk protection is active"
         result.update(
-            status="warn", detail="Archiving paused; WAL continues to accumulate"
+            disk_status="error", disk_detail=reason, status="error", detail=reason
         )
+    if settings.backup is not None and guard.get("paused"):
+        for prefix in ("", "archive_"):
+            if result.get(f"{prefix}status") in {"ok", "off"}:
+                result[f"{prefix}status"] = "warn"
+                result[f"{prefix}detail"] = _PAUSED
     return result
 
 
@@ -695,7 +1065,12 @@ def control(
             "Confirm ALL-PRODUCTIONS: this action affects the shared cluster"
         )
     monitor = _monitor(settings)
-    with monitor.lock:
+    with (
+        monitor.lock,
+        _guard_lock(settings, _GUARD_WAIT),
+        ExitStack() as finished,
+    ):
+        finished.callback(monitor.refresh_pg_status, settings, client)
         guard = state(settings)
         from oduflow import walg
 
@@ -705,9 +1080,8 @@ def control(
             marker = Path(walg.conf_host_dir(settings)) / "archive-paused"
             if action == "pause":
                 marker.parent.mkdir(parents=True, exist_ok=True)
-                marker.touch(mode=0o644)
-                guard["paused"] = True
-                _save(settings, guard)
+                walg.mark_paused(settings)
+                _set_paused(settings, True)
             elif action == "resume":
                 walg.write_walg_config(settings)
                 walg.apply_walg_config_ownership(settings, client)
@@ -716,12 +1090,9 @@ def control(
                     == "running"
                 )
                 if running:
-                    walg.storage_preflight(client, settings)
+                    walg.ensure_managed_archive(client, settings)
                 marker.unlink(missing_ok=True)
-                guard["paused"] = False
-                _save(settings, guard)
-                if running:
-                    walg.apply_archive_command(client, settings, enabled=True)
+                _set_paused(settings, False)
             elif guard.get("paused"):
                 raise PrerequisiteNotMetError("Resume archiving before retrying")
             if client.containers.get(settings.prod_db_container).status == "running":
@@ -745,7 +1116,8 @@ def control(
                     "Disk space is still being consumed too quickly for safe recovery"
                 )
             if action == "recover":
-                if guard.get("paused"):
+                # Without [backup] there is nothing to resume, and it is refused.
+                if settings.backup is not None and guard.get("paused"):
                     raise PrerequisiteNotMetError(
                         "Resume WAL archiving before recovery"
                     )
@@ -772,61 +1144,16 @@ def control(
                     container_name=settings.prod_db_container,
                 )
                 if settings.backup is not None:
-                    walg.storage_preflight(client, settings)
-                    walg.apply_archive_command(client, settings, enabled=True)
+                    walg.ensure_managed_archive(client, settings)
                 guard.update(recovering=True, recovery_started_at=time.time())
                 _save(settings, guard)
-                if settings.backup is not None:
-                    pg = client.containers.get(settings.prod_db_container)
-                    code, _ = pg.exec_run(
-                        [
-                            "timeout",
-                            "5s",
-                            "psql",
-                            "-U",
-                            settings.db_user,
-                            "-d",
-                            "postgres",
-                            "-Atc",
-                            "SELECT pg_switch_wal()",
-                        ],
-                        user="postgres",
-                    )
-                    if code:
-                        raise PrerequisiteNotMetError(
-                            "Could not request a WAL archive verification segment"
-                        )
             else:
                 if not guard.get("recovering") or sample.get("pg_status") != "running":
                     raise PrerequisiteNotMetError(
                         "Start PostgreSQL recovery before releasing protection"
                     )
-                if sample["ready_bytes"] >= settings.wal_warn_queue_gb * GIB:
-                    raise PrerequisiteNotMetError(
-                        "Wait for the WAL queue to fall below warn_queue_gb before releasing protection"
-                    )
-                archived_at = sample.get("archiver", {}).get("last_archived_time")
-                archived_time = (
-                    datetime.datetime.fromisoformat(archived_at).timestamp()
-                    if archived_at
-                    else 0
-                )
-                archiver = sample.get("archiver", {})
-                if settings.backup is not None and (
-                    guard.get("paused")
-                    or sample.get("archiver_error")
-                    or "wal-archive.sh" not in archiver.get("archive_command", "")
-                    or archiver.get("archive_mode") not in {"on", "always"}
-                    or archived_time <= guard.get("recovery_started_at", 0)
-                ):
-                    raise PrerequisiteNotMetError(
-                        "Wait for confirmed WAL archiving progress before releasing protection"
-                    )
-                if (
-                    settings.backup is not None
-                    and walg.storage_status(client, settings)["status"] != "ok"
-                ):
-                    raise PrerequisiteNotMetError("WAL-G storage is still unavailable")
+                if settings.backup is not None:
+                    walg.ensure_managed_archive(client, settings)
                 restore = {
                     **_policies.get(settings.base_data_dir, {}),
                     **guard.get("restart_policies", {}),
@@ -858,7 +1185,8 @@ def control(
                 # Applications remain stopped; operators start the desired ones.
         else:
             raise PrerequisiteNotMetError("Unknown WAL control action")
-    return status(settings)
+    # A CLI process has no sample of its own, and the shared one predates this.
+    return {**status(settings), "pg_status": _pg_status(settings, client)}
 
 
 def start_monitor(get_settings: Callable[[], Settings]) -> threading.Thread | None:

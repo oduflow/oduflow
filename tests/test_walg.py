@@ -127,6 +127,27 @@ class TestWalgConfig:
         assert walg.write_walg_config(_settings(tmp_path, None)) is None
         assert not os.path.isfile(path)
 
+    def test_marker_of_a_root_pause_is_left_alone(self, tmp_path):
+        from oduflow import wal_monitor
+
+        settings = _settings(tmp_path, BACKUP)
+        wal_monitor._save(settings, {"version": 1, "latched": False, "paused": True})
+        marker = os.path.join(walg.conf_host_dir(settings), "archive-paused")
+        os.makedirs(os.path.dirname(marker))
+        open(marker, "w").close()
+        real_open = open
+
+        def refuse(path, *args, **kwargs):
+            if path == marker:
+                raise PermissionError(marker)
+            return real_open(path, *args, **kwargs)
+
+        with patch("builtins.open", side_effect=refuse):
+            assert walg.write_walg_config(settings)
+        os.unlink(marker)
+        walg.write_walg_config(settings)
+        assert os.path.exists(marker)
+
 
 def _tarball_bytes(inner_name: str, payload: bytes) -> bytes:
     buf = io.BytesIO()
@@ -191,6 +212,25 @@ class TestEnsureWalg:
         dl.assert_not_called()
         assert path == versioned
 
+    def test_link_created_concurrently_is_replaced(self, tmp_path):
+        settings = _settings(tmp_path)
+        bin_dir = walg.bin_host_dir(settings)
+        os.makedirs(bin_dir)
+        versioned = os.path.join(bin_dir, f"wal-g-{walg.WALG_VERSION}")
+        open(versioned, "wb").write(b"existing")
+        link = os.path.join(bin_dir, "wal-g")
+        real_symlink = os.symlink
+
+        def race(target, path):
+            real_symlink(target, link)  # another thread got there first
+            real_symlink(target, path)
+
+        with patch.object(walg.os, "symlink", side_effect=race):
+            walg.ensure_walg(settings)
+
+        assert os.readlink(link) == os.path.basename(versioned)
+        assert sorted(os.listdir(bin_dir)) == ["wal-g", os.path.basename(versioned)]
+
 
 class TestApplyArchiveCommand:
     def test_alter_system_and_reload(self, tmp_path):
@@ -235,6 +275,29 @@ class TestStorageDiagnostics:
             walg.backup_list(client, _settings(tmp_path, BACKUP))
         result = walg.storage_status(client, _settings(tmp_path, BACKUP))
         assert result == {"status": "error", "detail": "WAL-G storage probe timed out"}
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            b"timeout: failed to run command '/opt/oduflow-bin/wal-g': No such file or directory",
+            b"timeout: can't execute '/opt/oduflow-bin/wal-g': No such file or directory",
+            b"timeout: failed to run command '/opt/oduflow-bin/wal-g': Permission denied",
+            b"timeout: can't execute '/opt/oduflow-bin/wal-g': Permission denied",
+        ],
+    )
+    def test_missing_executable_is_not_a_timeout(self, tmp_path, error):
+        client = MagicMock()
+        client.containers.get.return_value.exec_run.return_value = (127, (None, error))
+        result = walg.storage_status(client, _settings(tmp_path, BACKUP))
+        assert "executable" in result["detail"]
+
+    def test_unreachable_docker_is_not_a_missing_executable(self, tmp_path):
+        client = MagicMock()
+        client.containers.get.side_effect = ConnectionError(
+            "Connection aborted: [Errno 2] No such file or directory"
+        )
+        result = walg.storage_status(client, _settings(tmp_path, BACKUP))
+        assert "executable" not in result["detail"]
 
     def test_inventory_uses_json_stdout_without_info_log(self, tmp_path):
         client = MagicMock()
