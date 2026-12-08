@@ -485,11 +485,7 @@ class TestPitrReplay:
         pg, helper = MagicMock(), MagicMock()
         helper.wait.return_value = {"StatusCode": 0}
         helper.logs.return_value = b""
-        pg.attrs = {
-            "NetworkSettings": {
-                "Networks": {f"{settings.prod_db_container}-startup": {}}
-            }
-        }
+        pg.attrs = {"NetworkSettings": {"Networks": {settings.shared_network: {}}}}
         client = MagicMock()
         client.containers.get.side_effect = docker.errors.NotFound("nf")
         client.containers.run.side_effect = [helper, pg]

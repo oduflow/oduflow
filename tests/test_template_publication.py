@@ -187,57 +187,53 @@ def pg(request, tmp_path, monkeypatch):
     """A shared PostgreSQL container, started the way Oduflow starts it."""
     settings = Settings(base_data_dir=str(tmp_path), etc_dir=str(tmp_path / "etc"))
     dev = request.param == "dev"
-    name = settings.shared_db_container if dev else settings.prod_db_container
-    container = MagicMock(status="running")
+    container = MagicMock(status="exited")
     client = MagicMock()
-    networks = {
-        network: MagicMock() for network in (settings.shared_network, f"{name}-startup")
-    }
-    client.networks.get.side_effect = networks.__getitem__
     client.containers.get.return_value = container
     client.containers.run.return_value = container
     monkeypatch.setattr(system_ops, "_wait_pg_ready", MagicMock())
     monkeypatch.setattr(system_ops, "_resolve_conf", MagicMock())
     monkeypatch.setattr(system_ops, "_ensure_prod_pg_conf", MagicMock(return_value=""))
     sql = MagicMock(return_value="[]")
-    recovery = MagicMock(return_value="f\n")
-    monkeypatch.setattr(
-        system_ops,
-        "_exec_sql",
-        lambda c, s, query, **kwargs: (
-            recovery() if "pg_is_in_recovery" in query else sql(query)
-        ),
-    )
-    monkeypatch.setattr(system_ops.time, "sleep", MagicMock())
+    monkeypatch.setattr(system_ops, "_exec_sql", sql)
 
-    def attach(*attached):
-        container.attrs = {"NetworkSettings": {"Networks": dict.fromkeys(attached, {})}}
+    def attach(*networks):
+        container.attrs = {"NetworkSettings": {"Networks": dict.fromkeys(networks, {})}}
 
+    attach(settings.shared_network)
     ensure = (
         system_ops._ensure_pg_container if dev else system_ops._ensure_prod_pg_container
     )
     return SimpleNamespace(
-        name=name,
-        settings=settings,
+        name=settings.shared_db_container if dev else settings.prod_db_container,
+        shared=settings.shared_network,
         client=client,
         container=container,
         sql=sql,
-        recovery=recovery,
         attach=attach,
-        shared=settings.shared_network,
-        startup=f"{name}-startup",
-        shared_net=networks[settings.shared_network],
-        startup_net=networks[f"{name}-startup"],
         start=lambda: ensure(client, settings, {}),
     )
 
 
 MISMATCH = 'WARNING: version mismatch\n["customer", "template1"]'
+TEAM_NETWORK = "oduflow-7-net"
+
+
+def test_new_container_lives_on_a_network_that_stays(pg):
+    """Docker cannot restart a container whose original network is gone."""
+    pg.client.containers.get.side_effect = docker.errors.NotFound("nf")
+
+    pg.start()
+
+    assert pg.client.containers.run.call_args.kwargs["network"] == pg.shared
+    pg.client.networks.create.assert_not_called()
+    pg.client.networks.get.assert_not_called()
+    pg.container.remove.assert_not_called()
 
 
 @pytest.mark.parametrize("created", [True, False], ids=["created", "interrupted"])
-def test_collation_mismatch_blocks_network_admission(pg, created):
-    pg.attach(pg.startup)
+def test_collation_mismatch_refuses_a_container_not_in_use(pg, created):
+    """An interrupted start leaves it off the team networks as well."""
     pg.sql.return_value = MISMATCH
     if created:
         pg.client.containers.get.side_effect = docker.errors.NotFound("nf")
@@ -246,16 +242,11 @@ def test_collation_mismatch_blocks_network_admission(pg, created):
         pg.start()
 
     assert pg.client.containers.run.called is created
-    pg.shared_net.connect.assert_not_called()
     pg.container.remove.assert_called_once_with(force=True)
 
 
-@pytest.mark.parametrize("finishing", [False, True], ids=["running", "interrupted"])
-def test_collation_mismatch_is_reported_for_a_connected_container(
-    pg, finishing, caplog
-):
-    """A start interrupted after joining the shared network was already checked."""
-    pg.attach(pg.shared, *([pg.startup] if finishing else []))
+def test_collation_mismatch_is_reported_for_a_container_in_use(pg, caplog):
+    pg.attach(pg.shared, TEAM_NETWORK)
     pg.sql.return_value = MISMATCH
 
     pg.start()
@@ -265,31 +256,28 @@ def test_collation_mismatch_is_reported_for_a_connected_container(
     assert warning.levelname == "WARNING"
     assert f"{pg.name}: customer, template1." in message
     assert 0 < message.index("REINDEX") < message.index("REFRESH COLLATION VERSION")
+    pg.container.start.assert_called_once_with()
     pg.container.remove.assert_not_called()
     pg.client.containers.run.assert_not_called()
-    pg.shared_net.connect.assert_not_called()
-    assert pg.startup_net.disconnect.called is finishing
-    assert pg.startup_net.remove.called is finishing
 
 
-def test_interrupted_start_is_admitted_when_collations_match(pg, caplog):
-    pg.attach(pg.startup)
+@pytest.mark.parametrize("in_use", [False, True])
+def test_matching_collations_are_not_reported(pg, in_use, caplog):
+    pg.attach(pg.shared, *([TEAM_NETWORK] if in_use else []))
 
     pg.start()
 
-    pg.shared_net.connect.assert_called_once_with(pg.container)
-    pg.startup_net.disconnect.assert_called_once_with(pg.container)
     pg.container.remove.assert_not_called()
     assert "collation" not in caplog.text
 
 
-@pytest.mark.parametrize("network", ["startup", "shared"])
+@pytest.mark.parametrize("in_use", [False, True])
 @pytest.mark.parametrize("failure", ["unready", "query", "unreadable"])
 def test_failed_collation_check_is_an_error_that_keeps_the_container(
-    pg, network, failure, monkeypatch
+    pg, in_use, failure, monkeypatch
 ):
     """PostgreSQL that does not answer yet may be replaying WAL."""
-    pg.attach(getattr(pg, network))
+    pg.attach(pg.shared, *([TEAM_NETWORK] if in_use else []))
     error = PrerequisiteNotMetError("no answer")
     if failure == "unready":
         monkeypatch.setattr(system_ops, "_wait_pg_ready", MagicMock(side_effect=error))
@@ -302,63 +290,6 @@ def test_failed_collation_check_is_an_error_that_keeps_the_container(
         pg.start()
 
     pg.container.remove.assert_not_called()
-    pg.shared_net.connect.assert_not_called()
-
-
-def test_networks_are_switched_only_after_recovery(pg):
-    """A restored cluster is still downloading WAL over the startup network."""
-    pg.attach(pg.startup)
-    answers = iter(["t\n", "t\n", "f\n"])
-
-    def recovery():
-        pg.shared_net.connect.assert_not_called()
-        pg.startup_net.disconnect.assert_not_called()
-        return next(answers)
-
-    pg.recovery.side_effect = recovery
-
-    pg.start()
-
-    assert pg.recovery.call_count == 3
-    pg.shared_net.connect.assert_called_once_with(pg.container)
-
-
-def test_unfinished_recovery_is_an_error_that_keeps_the_container(pg, monkeypatch):
-    pg.attach(pg.startup)
-    pg.recovery.return_value = "t\n"
-    clock = iter(range(0, 1000, 20))
-    monkeypatch.setattr(system_ops.time, "monotonic", lambda: next(clock))
-
-    with pytest.raises(PrerequisiteNotMetError, match="did not finish recovery"):
-        pg.start()
-
-    pg.container.remove.assert_not_called()
-    pg.shared_net.connect.assert_not_called()
-
-
-def test_startup_network_reaches_the_backup_storage(pg):
-    """A restored cluster fetches WAL before it can be checked."""
-    pg.client.networks.get.side_effect = docker.errors.NotFound("nf")
-    system_ops._pg_startup_network(pg.client, pg.name, {})
-    assert not pg.client.networks.create.call_args.kwargs.get("internal")
-
-
-@pytest.mark.parametrize("admitted", [False, True])
-def test_team_network_waits_for_admission(pg, admitted):
-    """Applications reach PostgreSQL over their team network."""
-    pg.attach(pg.startup, *([pg.shared] if admitted else []))
-    team_net = MagicMock()
-    pg.client.networks.get.side_effect = None
-    pg.client.networks.get.return_value = team_net
-
-    def get(name):
-        if name != pg.name:
-            raise docker.errors.NotFound("nf")
-        return pg.container
-
-    pg.client.containers.get.side_effect = get
-    system_ops.ensure_team_network(pg.client, pg.settings, TeamSettings(team_id="7"))
-    assert team_net.connect.called is admitted
 
 
 def test_recovery_remounts_absent_overlays_and_restarts_only_the_running_environment(

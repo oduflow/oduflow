@@ -29,7 +29,7 @@ template unusable.
    the pinned Trixie tag `pgvector/pgvector:0.8.7-pg16-trixie`. The PG major
    stays 16. Recreated containers check recorded and actual database
    collation versions before serving application networks. A mismatch refuses
-   a container that is not yet on the shared network. For one that is, it is
+   a container that has not joined a team network. For one that has, it is
    only logged: applications use it either way, and refusing would take down
    Oduflow alone. A configured `[database].image` still takes precedence.
 2. **The superuser provisions `vector` into empty databases only.** New
