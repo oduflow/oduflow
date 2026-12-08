@@ -814,11 +814,7 @@ def pitr_restore_cluster(
     The displaced data dir is left in the volume for manual cleanup.
     """
     from oduflow.docker_ops.client import get_client
-    from oduflow.docker_ops.system_ops import (
-        _ensure_prod_pg_container,
-        _exec_sql,
-        _wait_pg_ready,
-    )
+    from oduflow.docker_ops.system_ops import _ensure_prod_pg_container
 
     if settings.backup is None:
         raise PrerequisiteNotMetError(
@@ -928,42 +924,17 @@ def pitr_restore_cluster(
     if exit_code != 0:
         raise ExternalCommandError("wal-g backup-fetch (PITR)", exit_code, logs[-3000:])
 
-    # 3. Recreate the container; PostgreSQL replays WAL and promotes.
+    # 3. Recreate the container; PostgreSQL replays WAL and promotes before it
+    # is connected to the applications.
     system_labels = {settings.managed_label: "true", settings.system_label: "true"}
     # The standalone restore CLI does not run init_system on a fresh host.
     try:
         client.networks.get(settings.shared_network)
     except docker.errors.NotFound:
         client.networks.create(settings.shared_network, labels=system_labels)
-    _ensure_prod_pg_container(client, settings, system_labels)
-    _wait_pg_ready(
-        client,
-        settings,
-        timeout=_PITR_TIMEOUT,
-        container_name=settings.prod_db_container,
+    _ensure_prod_pg_container(
+        client, settings, system_labels, ready_timeout=_PITR_TIMEOUT
     )
-    deadline = time.monotonic() + _PITR_TIMEOUT
-    while time.monotonic() < deadline:
-        try:
-            in_recovery = _exec_sql(
-                client,
-                settings,
-                "SELECT pg_is_in_recovery();",
-                container_name=settings.prod_db_container,
-            )
-            if in_recovery.strip() in ("f", "false"):
-                break
-        except Exception:
-            pass
-        time.sleep(5)
-    else:
-        raise ExternalCommandError(
-            "PITR recovery",
-            1,
-            f"Cluster did not finish recovery within {_PITR_TIMEOUT}s — check "
-            f"docker logs {settings.prod_db_container}",
-        )
-
     # Re-apply the archive command (postgresql.auto.conf was rebuilt).
     apply_archive_command(client, settings, enabled=True)
     logger.info("Cluster PITR complete (old data kept in volume as %s)", old_dir)

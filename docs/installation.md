@@ -181,6 +181,13 @@ compatible image in `[database].image`, such as
 requires rebuilding affected objects before refreshing their recorded
 versions. Oduflow keeps the version recorded by PostgreSQL.
 
+A mismatch in a container that already serves applications does not stop
+Oduflow. It logs a warning with the container and the affected databases. Until
+you fix them, text indexes there may return wrong results, and PostgreSQL
+refuses to create databases from them. Back up, then in each listed database
+rebuild the objects that depend on the collation (`REINDEX DATABASE` for
+indexes), and only then run `ALTER DATABASE "<name>" REFRESH COLLATION VERSION`.
+
 Managed restores support pgvector in schema `public`. If an archive declares
 the extension in another schema, move it to `public` on the source
 database and take a new dump. Ordinary dumps, including dumps containing a

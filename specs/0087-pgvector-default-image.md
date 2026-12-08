@@ -28,8 +28,10 @@ template unusable.
 1. **pgvector is part of the default image.** `DEFAULT_POSTGRES_IMAGE` becomes
    the pinned Trixie tag `pgvector/pgvector:0.8.7-pg16-trixie`. The PG major
    stays 16. Recreated containers check recorded and actual database
-   collation versions before serving application networks. A configured
-   `[database].image` still takes precedence.
+   collation versions before serving application networks. A mismatch refuses
+   a container that is not yet on the shared network. For one that is, it is
+   only logged: applications use it either way, and refusing would take down
+   Oduflow alone. A configured `[database].image` still takes precedence.
 2. **The superuser provisions `vector` into empty databases only.** New
    databases without a source get it when the image offers it. Environments
    cloned from a template inherit its extensions. A scoped restore gets it

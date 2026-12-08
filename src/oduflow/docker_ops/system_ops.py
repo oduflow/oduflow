@@ -836,10 +836,13 @@ def _exec_exit_code(
         time.sleep(0.5)
 
 
+_PG_READY_TIMEOUT = 30
+
+
 def _wait_pg_ready(
     client: DockerClient,
     settings: Settings,
-    timeout: int = 30,
+    timeout: int = _PG_READY_TIMEOUT,
     *,
     container_name: str | None = None,
     exec_timeout: float = 10.0,
@@ -4103,18 +4106,43 @@ def sweep_pg_exchange(settings: Settings) -> int:
     return removed
 
 
+def _pg_startup_network_name(container_name: str) -> str:
+    return f"{container_name}-startup"
+
+
 def _pg_startup_network(client: DockerClient, name: str, labels: dict[str, str]) -> Any:
-    network = f"{name}-startup"
+    """The network of a PostgreSQL container that is not yet admitted.
+
+    No application joins it. It is not an ``internal`` network: during a
+    cluster restore PostgreSQL fetches WAL from the backup storage here.
+    """
+    network = _pg_startup_network_name(name)
     try:
         return client.networks.get(network)
     except docker.errors.NotFound:
-        return client.networks.create(network, internal=True, labels=labels)
+        return client.networks.create(network, labels=labels)
 
 
-def _require_matching_collations(
-    client: DockerClient, settings: Settings, container_name: str
-) -> None:
-    _wait_pg_ready(client, settings, container_name=container_name)
+def _awaits_pg_admission(settings: Settings, container: Any, name: str) -> bool:
+    """Whether *container* is still held on its startup network.
+
+    Joining the shared network is what marks it admitted: a start interrupted
+    after that leaves it on both networks with its check already passed.
+    """
+    networks = container.attrs.get("NetworkSettings", {}).get("Networks") or {}
+    return (
+        _pg_startup_network_name(name) in networks
+        and settings.shared_network not in networks
+    )
+
+
+def _collation_mismatches(
+    client: DockerClient, settings: Settings, container_name: str, ready_timeout: int
+) -> list[str]:
+    """Databases whose recorded collation version is not the image's."""
+    _wait_pg_ready(
+        client, settings, timeout=ready_timeout, container_name=container_name
+    )
     output = _exec_sql(
         client,
         settings,
@@ -4128,32 +4156,80 @@ def _require_matching_collations(
         raise PrerequisiteNotMetError(
             f"Could not verify PostgreSQL collations in {container_name}."
         )
-    if mismatches:
-        raise PrerequisiteNotMetError(
-            f"PostgreSQL collation versions differ in {container_name}: {', '.join(mismatches)}. "
-            "Choose a compatible [database].image for the existing volume, or migrate and "
-            "rebuild dependent indexes before refreshing the collation versions."
-        )
+    return [str(name) for name in mismatches]
+
+
+def _wait_pg_recovery(
+    client: DockerClient, settings: Settings, container_name: str, timeout: int
+) -> None:
+    """Wait until PostgreSQL has replayed its WAL and accepts writes."""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            in_recovery = _exec_sql(
+                client,
+                settings,
+                "SELECT pg_is_in_recovery();",
+                container_name=container_name,
+            )
+            if in_recovery.strip() in ("f", "false"):
+                return
+        except Exception as exc:
+            logger.warning("Could not check recovery of %s: %s", container_name, exc)
+        if time.monotonic() >= deadline:
+            raise PrerequisiteNotMetError(
+                f"PostgreSQL ({container_name}) did not finish recovery within "
+                f"{timeout}s. Check its logs: docker logs {container_name}"
+            )
+        time.sleep(5)
 
 
 def _admit_pg_container(
-    client: DockerClient, settings: Settings, container: Any, name: str
+    client: DockerClient,
+    settings: Settings,
+    container: Any,
+    name: str,
+    *,
+    ready_timeout: int = _PG_READY_TIMEOUT,
 ) -> None:
-    """Check a new container on an isolated network before connecting apps."""
+    """Check a PostgreSQL container's collations before connecting apps to it.
+
+    A container off the shared network is refused on a mismatch: its image
+    would search existing text indexes in another order. One that is already
+    connected is only reported. Applications use it either way, so failing
+    here would just take Oduflow down with it.
+    """
     container.reload()
-    startup_network = f"{name}-startup"
+    startup_network = _pg_startup_network_name(name)
     networks = container.attrs["NetworkSettings"]["Networks"]
-    isolated = startup_network in networks
-    try:
-        _require_matching_collations(client, settings, name)
-    except Exception:
-        if isolated and settings.shared_network not in networks:
+    connected = settings.shared_network in networks
+    # An error here leaves the container alone: it may be replaying WAL.
+    mismatches = _collation_mismatches(client, settings, name, ready_timeout)
+    if mismatches and not connected:
+        if _awaits_pg_admission(settings, container, name):
             # Preserve the named volume and let a compatible image recreate
             # the container on the next attempt.
             container.remove(force=True)
-        raise
-    if isolated:
-        if settings.shared_network not in networks:
+        raise PrerequisiteNotMetError(
+            f"PostgreSQL collation versions differ in {name}: {', '.join(mismatches)}. "
+            "Choose a compatible [database].image for the existing volume, or migrate and "
+            "rebuild dependent indexes before refreshing the collation versions."
+        )
+    if mismatches:
+        logger.warning(
+            "PostgreSQL collation versions differ in %s: %s. Text indexes in these "
+            "databases may return wrong results, and PostgreSQL refuses to create "
+            "databases from them. Back up, then in each one first rebuild the objects "
+            "that depend on the collation (REINDEX DATABASE for indexes), and only "
+            "then run ALTER DATABASE ... REFRESH COLLATION VERSION.",
+            name,
+            ", ".join(mismatches),
+        )
+    if startup_network in networks:
+        if not connected:
+            # Switching networks breaks a WAL download in progress, which
+            # PostgreSQL may take for the end of the archive.
+            _wait_pg_recovery(client, settings, name, ready_timeout)
             client.networks.get(settings.shared_network).connect(container)
         client.networks.get(startup_network).disconnect(container)
         client.networks.get(startup_network).remove()
@@ -4306,7 +4382,11 @@ def _warn_stale_prod_pg_conf(settings: Settings, path: str) -> None:
 
 
 def _ensure_prod_pg_container(
-    client: DockerClient, settings: Settings, system_labels: dict[str, str]
+    client: DockerClient,
+    settings: Settings,
+    system_labels: dict[str, str],
+    *,
+    ready_timeout: int = _PG_READY_TIMEOUT,
 ) -> None:
     """Start (or create) the production PostgreSQL container.
 
@@ -4329,7 +4409,13 @@ def _ensure_prod_pg_container(
         conf_path = _prod_pg_conf_path(settings)
         if os.path.isfile(conf_path):
             _warn_stale_prod_pg_conf(settings, conf_path)
-        _admit_pg_container(client, settings, db_container, settings.prod_db_container)
+        _admit_pg_container(
+            client,
+            settings,
+            db_container,
+            settings.prod_db_container,
+            ready_timeout=ready_timeout,
+        )
         return
     except docker.errors.NotFound:
         pass
@@ -4365,7 +4451,13 @@ def _ensure_prod_pg_container(
         labels={**system_labels, "oduflow.prod": "true"},
         restart_policy={"Name": "unless-stopped"},
     )
-    _admit_pg_container(client, settings, db_container, settings.prod_db_container)
+    _admit_pg_container(
+        client,
+        settings,
+        db_container,
+        settings.prod_db_container,
+        ready_timeout=ready_timeout,
+    )
     logger.info("Created container %s", settings.prod_db_container)
 
 
@@ -4625,6 +4717,10 @@ def ensure_team_network(
         try:
             container = client.containers.get(container_name)
         except docker.errors.NotFound:
+            continue
+        if _awaits_pg_admission(settings, container, container_name):
+            # An interrupted start left it unchecked; the team's applications
+            # must not reach it before _admit_pg_container has.
             continue
         try:
             net.connect(container)
