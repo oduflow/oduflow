@@ -4186,10 +4186,13 @@ def reconcile_prod_workloads(client: DockerClient, settings: Settings) -> None:
     if settings.prod_enabled:
         from oduflow import wal_monitor
 
-        with wal_monitor.guard_decision(settings):
+        with wal_monitor.guard_decision(settings) as decided:
             guard = wal_monitor.state(settings)
             if guard.get("latched"):
-                wal_monitor.enforce_stop(client, settings, guard)
+                # Otherwise the monitor enforces it, once the lock is free or
+                # its holder has had time to finish any operator action.
+                if decided:
+                    wal_monitor.enforce_stop(client, settings, guard)
                 return
         # Capture the transition signal before ensure_prod_infra starts PG.
         was_disabled = not _prod_pg_running(client, settings)

@@ -1,10 +1,11 @@
 import datetime
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
 from oduflow import backup_scheduler as sched
-from oduflow import production_registry
+from oduflow import production_registry, wal_monitor, walg
 from oduflow.locking import LockManager
 from oduflow.settings import BackupSettings, Settings, TeamSettings
 
@@ -235,6 +236,7 @@ class TestBusyLockKeepsSlotDue:
         # Real work that fails still consumes an attempt (unchanged behaviour).
         with (
             patch("oduflow.docker_ops.client.get_client"),
+            patch("oduflow.walg.storage_status", return_value={"status": "ok"}),
             patch("oduflow.walg.backup_push", side_effect=Exception("boom")),
         ):
             sched._run_basebackup_job(
@@ -244,8 +246,70 @@ class TestBusyLockKeepsSlotDue:
         assert base["slot_attempts"] == 1
         assert "boom" in base["last_error"]
 
+    def test_denied_listing_does_not_stop_base_backups(self, settings):
+        storage = {"status": "error", "detail": walg.STORAGE_DENIED}
+        with (
+            patch("oduflow.docker_ops.client.get_client"),
+            patch("oduflow.walg.storage_status", return_value=storage),
+            patch("oduflow.walg.backup_push", side_effect=Exception("denied")) as push,
+        ):
+            sched._run_basebackup_job(
+                settings, LockManager(), _dt(10, 8), _dt(10, 3, 30)
+            )
+        push.assert_called_once()
+        assert sched._load_cluster_state(settings)["basebackup"]["slot_attempts"] == 1
+
+    def test_waiting_for_storage_is_logged_but_not_on_every_tick(
+        self, settings, caplog
+    ):
+        clock = 1000.0
+        storage = {"status": "error", "detail": "unreachable"}
+        with (
+            patch.object(sched, "_storage_warn_at", 0.0),
+            patch.object(sched.time, "monotonic", side_effect=lambda: clock),
+            patch("oduflow.docker_ops.client.get_client"),
+            patch("oduflow.walg.storage_status", return_value=storage) as probe,
+        ):
+            for expected in (1, 1, 2):
+                sched._run_basebackup_job(
+                    settings, LockManager(), _dt(10, 8), _dt(10, 3, 30)
+                )
+                assert caplog.text.count("base backup is waiting") == expected
+                clock += sched._STORAGE_WARN_SECONDS / 2
+        assert probe.call_args.kwargs["timeout"] > 5  # slow storage is not down
+
+    def test_basebackup_waits_for_storage_without_spending_attempts(self, settings):
+        storage = {"status": "error", "detail": "unreachable"}
+        with (
+            patch("oduflow.docker_ops.client.get_client"),
+            patch("oduflow.walg.storage_status", return_value=storage),
+            patch("oduflow.walg.delete_retain"),
+            patch("oduflow.walg.backup_push") as push,
+        ):
+            for _ in range(sched._MAX_ATTEMPTS_PER_SLOT + 1):
+                sched._run_basebackup_job(
+                    settings, LockManager(), _dt(10, 8), _dt(10, 3, 30)
+                )
+            push.assert_not_called()
+            base = sched._load_cluster_state(settings)["basebackup"]
+            assert base == {"last_error": "unreachable"}
+            storage["status"] = "ok"
+            sched._run_basebackup_job(
+                settings, LockManager(), _dt(10, 8), _dt(10, 3, 30)
+            )
+        push.assert_called_once()
+        assert sched._load_cluster_state(settings)["basebackup"]["last_success_at"]
+
 
 class TestRequestBaseBackup:
+    @pytest.fixture(autouse=True)
+    def walg_binary(self, settings, monkeypatch):
+        monkeypatch.setattr(sched, "_walg_retry_at", 0.0)
+        path = Path(settings.base_data_dir) / "bin" / "wal-g"
+        path.parent.mkdir()
+        path.touch()
+        return path
+
     def test_next_tick_takes_a_base_backup(self, settings):
         # A recreated production cluster: the last success predates its archive.
         sched._save_cluster_state(
@@ -265,6 +329,62 @@ class TestRequestBaseBackup:
         ):
             sched.tick(settings, LockManager())
         job.assert_called_once()
+
+    def test_missing_walg_is_downloaded_without_a_deploy(self, settings, walg_binary):
+        walg_binary.unlink()
+        sched.request_base_backup(settings)
+        clock = 1000.0
+        with (
+            patch.object(sched, "_run_basebackup_job") as job,
+            patch.object(sched, "_run_prune_job") as prune,
+            patch.object(sched.time, "monotonic", side_effect=lambda: clock),
+            patch("oduflow.docker_ops.system_ops.prod_infra_exists", return_value=True),
+            patch("oduflow.docker_ops.system_ops._prod_pg_running", return_value=True),
+            patch("oduflow.docker_ops.client.get_client"),
+            patch("oduflow.walg.ensure_walg", side_effect=RuntimeError("offline")) as e,
+        ):
+            sched.tick(settings, LockManager())
+            clock += sched.TICK_SECONDS
+            sched.tick(settings, LockManager())
+            assert e.call_count == 1  # an offline server is not retried every tick
+            assert prune.call_count == 2  # other jobs do not need wal-g
+            job.assert_not_called()  # and the slot keeps its attempts
+            e.side_effect = None
+            clock += sched._WALG_RETRY_SECONDS
+            sched.tick(settings, LockManager())
+            assert e.call_count == 2
+            job.assert_called_once()
+
+    def test_missing_walg_is_downloaded_while_protection_is_active(
+        self, settings, walg_binary
+    ):
+        # Recovery must be able to upload the queue that filled the disk.
+        walg_binary.unlink()
+        wal_monitor._save(settings, {"version": 1, "latched": True})
+        with (
+            patch.object(sched, "_run_snapshot_job") as snapshot,
+            patch.object(sched, "_run_basebackup_job") as job,
+            patch.object(sched, "_run_prune_job") as prune,
+            patch("oduflow.docker_ops.system_ops.prod_infra_exists", return_value=True),
+            patch("oduflow.docker_ops.client.get_client"),
+            patch("oduflow.walg.ensure_walg") as ensure,
+        ):
+            sched.tick(settings, LockManager())
+        ensure.assert_called_once()
+        for other in (snapshot, job, prune):
+            other.assert_not_called()
+
+    def test_installed_walg_is_not_downloaded_again(self, settings):
+        with (
+            patch.object(sched, "_run_basebackup_job"),
+            patch.object(sched, "_run_prune_job"),
+            patch("oduflow.docker_ops.system_ops.prod_infra_exists", return_value=True),
+            patch("oduflow.docker_ops.system_ops._prod_pg_running", return_value=True),
+            patch("oduflow.docker_ops.client.get_client"),
+            patch("oduflow.walg.ensure_walg") as ensure,
+        ):
+            sched.tick(settings, LockManager())
+        ensure.assert_not_called()
 
     def test_stopped_cluster_waits_without_spending_attempts(self, settings):
         sched.request_base_backup(settings)

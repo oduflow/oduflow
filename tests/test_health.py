@@ -105,6 +105,31 @@ class TestCollectHealth:
         assert result["status"] == pg_status
         probe.assert_not_called()
 
+    def test_critical_queue_without_backups_degrades(self, settings):
+        client = _client(
+            {"oduflow-db": True, "oduflow-prod-db": True, "oduflow-traefik": True}
+        )
+        status = {
+            "status": "error",
+            "archive_status": "error",
+            "archive_detail": "critical queue",
+            "disk_status": "ok",
+            "detail": "critical queue",
+        }
+        for critical in (False, True):
+            with (
+                patch("oduflow.docker_ops.client.get_client", return_value=client),
+                patch(
+                    "oduflow.wal_monitor.status",
+                    return_value={**status, "critical_queue": critical},
+                ),
+            ):
+                result = health.collect_health(settings, force=True)
+            assert result["checks"]["walg"]["status"] == (
+                "error" if critical else "off"
+            )
+            assert result["ok"] is not critical
+
     def test_all_ok(self, settings):
         client = _client(
             {"oduflow-db": True, "oduflow-prod-db": True, "oduflow-traefik": True}

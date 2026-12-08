@@ -17,7 +17,7 @@ import threading
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
@@ -36,6 +36,8 @@ _GUARD_WAIT = 60  # seconds to wait for another process's decision
 _GUARD_STUCK = 180  # longer than any operator action can take
 _STALLED = "WAL archiving has stopped making progress"
 _QUEUE_CRITICAL = "WAL archive queue reached its critical alert threshold"
+_UPLOAD_FAILED = "Last WAL upload failed; PostgreSQL will retry"
+_PAUSED = "Archiving paused; WAL continues to accumulate"
 _emergency: set[str] = set()
 _monitors: dict[str, Monitor] = {}
 _policies: dict[str, dict[str, Any]] = {}
@@ -82,14 +84,21 @@ def _guard_lock(settings: Settings, timeout: float) -> Iterator[None]:
 
 
 @contextmanager
-def guard_decision(settings: Settings) -> Iterator[None]:
-    """Protective use of the lock: wait for it, but never give up protection."""
+def guard_decision(settings: Settings) -> Iterator[bool]:
+    """Protective use of the lock: wait for it, but never give up protection.
+
+    Yields False while another process still holds the lock: it may be in the
+    middle of a recovery, so a latch read now must not stop PostgreSQL.
+    """
+    decided = True
     with ExitStack() as held:
         try:
             held.enter_context(_guard_lock(settings, _GUARD_WAIT))
         except (BusyError, PrerequisiteNotMetError) as exc:
+            # Nobody can recover with an unusable lock, only with a busy one.
+            decided = not isinstance(exc, BusyError)
             logger.warning("Checking WAL protection without its lock: %s", exc)
-        yield
+        yield decided
 
 
 def _save(settings: Settings, value: dict[str, Any]) -> None:
@@ -105,6 +114,15 @@ def _save(settings: Settings, value: dict[str, Any]) -> None:
         try:
             fd, tmp = tempfile.mkstemp(dir=settings.base_data_dir, prefix="wal-guard.")
             with os.fdopen(fd, "wb") as f:
+                if os.geteuid() == 0:
+                    # A server running as the data directory's owner reads an
+                    # inaccessible file as a latch, and stops production.
+                    # Root may be refused too, such as in a user namespace or
+                    # on root-squashed storage: saving the state matters more.
+                    owner = os.stat(settings.base_data_dir)
+                    if os.fstat(f.fileno()).st_uid != owner.st_uid:
+                        with suppress(OSError):
+                            os.fchown(f.fileno(), owner.st_uid, owner.st_gid)
                 f.write(payload)
                 f.flush()
                 os.fsync(f.fileno())
@@ -126,6 +144,12 @@ def _save(settings: Settings, value: dict[str, Any]) -> None:
     finally:
         if tmp and os.path.exists(tmp):
             os.unlink(tmp)
+
+
+def _set_paused(settings: Settings, paused: bool) -> None:
+    """Change only the pause: a monitor that reaches the disk reserve saves the
+    latch without waiting for the guard lock, which the caller holds."""
+    _save(settings, {**state(settings), "paused": paused})
 
 
 def assert_writable(settings: Settings) -> None:
@@ -200,19 +224,25 @@ def sample_local(client: Any, settings: Settings) -> dict[str, Any]:
     else:
         # Docker's volume may live on another host/filesystem. Inspect it from
         # the daemon side, read-only, using the same postgres identity.
-        helper = client.containers.run(
-            pg.attrs.get("Image") or settings.postgres_image,
-            entrypoint=["timeout", "10s", "sh", "-c", script],
-            detach=True,
-            network_disabled=True,
-            user="postgres",
-            volumes={
-                settings.prod_db_volume: {
-                    "bind": "/var/lib/postgresql/data",
-                    "mode": "ro",
-                }
-            },
-        )
+        try:
+            helper = client.containers.run(
+                pg.attrs.get("Image") or settings.postgres_image,
+                entrypoint=["timeout", "10s", "sh", "-c", script],
+                detach=True,
+                network_disabled=True,
+                user="postgres",
+                volumes={
+                    settings.prod_db_volume: {
+                        "bind": "/var/lib/postgresql/data",
+                        "mode": "ro",
+                    }
+                },
+            )
+        except docker.errors.NotFound as exc:
+            # A missing image. Callers read NotFound as a missing cluster.
+            raise PrerequisiteNotMetError(
+                "Cannot inspect production WAL filesystem: image not found"
+            ) from exc
         try:
             code = helper.wait(timeout=15)["StatusCode"]
             output = helper.logs()
@@ -326,7 +356,7 @@ def assess(
     if settings.backup is None:
         status, detail = "off", "WAL archiving is not configured"
     elif guard.get("paused"):
-        status, detail = "warn", "Archiving paused; WAL continues to accumulate"
+        status, detail = "warn", _PAUSED
     elif sample.get("pg_status") != "running" or sample.get("archiver_error"):
         status, detail = "error", "PostgreSQL archiver unavailable"
     elif archiver.get("archive_mode") not in {
@@ -342,10 +372,10 @@ def assess(
     ):
         status, detail = "warn", "WAL archive backlog needs attention"
     elif sample["ready_count"] and sample.get("last_attempt", {}).get("exit_code"):
-        status, detail = "warn", "Last WAL upload failed; PostgreSQL will retry"
+        status, detail = "warn", _UPLOAD_FAILED
     # A growing queue is a symptom: it raises the severity, but must not hide a
     # cause that is already known.
-    if status in {"ok", "warn"}:
+    if status in {"ok", "warn", "off"}:
         queue_detail = ""
         if critical_queue:
             status = "error"
@@ -353,7 +383,7 @@ def assess(
         elif sample["ready_bytes"] >= settings.wal_warn_queue_gb * GIB:
             status = "warn"
             queue_detail = "WAL archive queue exceeded its warning size"
-        if queue_detail and not guard.get("paused"):
+        if queue_detail and detail not in {_PAUSED, _UPLOAD_FAILED}:
             detail = queue_detail
     archive_status, archive_detail = status, detail
     if free / max(1, sample["disk_total_bytes"]) < 0.15 and status in {"ok", "off"}:
@@ -610,6 +640,13 @@ def _archive_incident(
                 # anyway; saving the incident below reports the same error.
                 pass
             incident = dict(unsaved) or _load_incident(path, now)
+            # After the clock was set back, log at once and wait for uploads
+            # from now on. Servers sample at slightly different times.
+            if incident and incident["logged_at"] > now + STALE_AFTER:
+                incident["logged_at"] = 0
+                incident["opened_at"] = min(incident["opened_at"], now)
+            if incident.get("segment_requested_at", 0) > now + STALE_AFTER:
+                incident["segment_requested_at"] = 0
             if status == "ok":
                 if not incident:
                     return False
@@ -707,7 +744,7 @@ class Monitor:
         return True
 
     def _enter_guard(self, settings: Settings, held: ExitStack) -> bool:
-        """Take the guard lock. False when another process is deciding right now.
+        """Take the guard lock. False while another process may be deciding.
 
         A hung process or an unwritable disk must not switch protection off.
         """
@@ -787,10 +824,12 @@ class Monitor:
         self, settings: Settings, client: Any, *, local_only: bool = False
     ) -> None:
         with self.lock, ExitStack() as finished, ExitStack() as guarded:
+            # While another process decides, keep sampling, but leave the latch
+            # it may be changing alone.
             if local_only:
-                guarded.enter_context(guard_decision(settings))
-            elif not self._enter_guard(settings, guarded):
-                return
+                may_decide = guarded.enter_context(guard_decision(settings))
+            else:
+                may_decide = self._enter_guard(settings, guarded)
             sampled_at: float | None = None
             # Publish errors and not-provisioned results too, not just success.
             # Callbacks run in reverse: the incident first, then publication.
@@ -800,7 +839,7 @@ class Monitor:
                     lambda: self._record_incident(settings, client, sampled_at)
                 )
             guard = state(settings)
-            if not os.path.exists(_path(settings)):
+            if may_decide and not os.path.exists(_path(settings)):
                 try:
                     _save(settings, guard)
                 except OSError:
@@ -823,13 +862,23 @@ class Monitor:
                     **self.latest,
                     "status": "error",
                     "detail": "WAL sampling failed; data may be stale",
-                    "disk_status": "error",
-                    "archive_status": "error",
-                    "archive_detail": "WAL sampling failed; data may be stale",
                 }
+                # Without a cluster nothing is at risk, and an incident opened
+                # for one would never see the upload that closes it. The same
+                # holds before the first successful sample. But it may have been
+                # created since.
+                if (
+                    self.latest.get("disk_status", "off") != "off"
+                    or _pg_status(settings, client) != "unknown"
+                ):
+                    stale.update(
+                        disk_status="error",
+                        archive_status="error",
+                        archive_detail=stale["detail"],
+                    )
                 stale.pop("pg_status", None)
                 self.latest = stale
-                if guard.get("latched"):
+                if may_decide and guard.get("latched"):
                     enforce_stop(client, settings, guard)
                 raise
             sampled_at = sample["sampled_at"]
@@ -839,8 +888,25 @@ class Monitor:
             if local_only and not result["critical_disk"] and not guard.get("latched"):
                 return
             self.history.append(sample)
-            self.latest = result
-            if result["critical_disk"]:
+            # While storage is down, showing a sample before its probe would
+            # report a healthy archive during every probe.
+            if (
+                result["critical_disk"]
+                or guard.get("latched")
+                or "storage" not in self.latest
+            ):
+                self.latest = result
+            # A reached reserve cannot wait for a hung process. With the latch
+            # set, applications are already stopped, so there it can.
+            if (
+                not may_decide
+                and not guard.get("latched")
+                and result["disk_free_bytes"] <= result["reserve_bytes"]
+            ):
+                # The lock's holder may have changed the state while sampling.
+                guard = state(settings)
+                may_decide = not guard.get("latched")
+            if may_decide and result["critical_disk"]:
                 if not guard.get("latched"):
                     guard["protected_at"] = time.time()
                     guard.pop("recovery_started_at", None)
@@ -853,7 +919,7 @@ class Monitor:
                     ),
                 )
                 _emergency.add(settings.base_data_dir)
-            if guard.get("latched"):
+            if may_decide and guard.get("latched"):
                 try:
                     enforce_stop(client, settings, guard)
                 finally:
@@ -881,21 +947,19 @@ class Monitor:
                 storage = walg.storage_status(client, settings)
                 result = {**result, "storage": storage}
                 if storage["status"] == "error":
-                    result.update(
-                        archive_status="error", archive_detail=storage["detail"]
-                    )
                     # Explains a backlog, but never hides another known cause.
-                    if result["status"] != "error" or result["detail"] in {
-                        _STALLED,
-                        _QUEUE_CRITICAL,
-                    }:
-                        result.update(status="error", detail=storage["detail"])
-                self.latest = result
+                    for prefix in ("", "archive_"):
+                        if result[f"{prefix}status"] != "error" or result[
+                            f"{prefix}detail"
+                        ] in {_STALLED, _QUEUE_CRITICAL, _UPLOAD_FAILED}:
+                            result[f"{prefix}status"] = "error"
+                            result[f"{prefix}detail"] = storage["detail"]
                 # Live evidence supersedes the last activation attempt: without
                 # this, one transient preflight failure would keep /healthz and
                 # the dashboard red forever (nothing else clears the record).
                 if result["status"] == "ok" and storage["status"] == "ok":
                     walg.clear_readiness(settings)
+            self.latest = result
 
 
 def _monitor(settings: Settings) -> Monitor:
@@ -954,6 +1018,8 @@ def status(settings: Settings) -> dict[str, Any]:
         )
     else:
         result["stale"] = False
+    # Before a refused start, which may have nothing to do with the disk.
+    result["disk_detail"] = result.get("detail", "")
     preflight = result["preflight"]
     checked_at = preflight.get("checked_at", 0)
     if (
@@ -974,15 +1040,15 @@ def status(settings: Settings) -> dict[str, Any]:
             archive_detail=preflight["detail"],
         )
     if guard.get("latched"):
+        reason = guard.get("reason", "Production disk protection is active")
         result.update(
-            disk_status="error",
-            status="error",
-            detail=guard.get("reason", "Production disk protection is active"),
+            disk_status="error", disk_detail=reason, status="error", detail=reason
         )
-    elif guard.get("paused") and result.get("status") in {"ok", "off"}:
-        result.update(
-            status="warn", detail="Archiving paused; WAL continues to accumulate"
-        )
+    if settings.backup is not None and guard.get("paused"):
+        for prefix in ("", "archive_"):
+            if result.get(f"{prefix}status") in {"ok", "off"}:
+                result[f"{prefix}status"] = "warn"
+                result[f"{prefix}detail"] = _PAUSED
     return result
 
 
@@ -1009,9 +1075,8 @@ def control(
             marker = Path(walg.conf_host_dir(settings)) / "archive-paused"
             if action == "pause":
                 marker.parent.mkdir(parents=True, exist_ok=True)
-                marker.touch(mode=0o644)
-                guard["paused"] = True
-                _save(settings, guard)
+                walg.mark_paused(settings)
+                _set_paused(settings, True)
             elif action == "resume":
                 walg.write_walg_config(settings)
                 walg.apply_walg_config_ownership(settings, client)
@@ -1022,8 +1087,7 @@ def control(
                 if running:
                     walg.ensure_managed_archive(client, settings)
                 marker.unlink(missing_ok=True)
-                guard["paused"] = False
-                _save(settings, guard)
+                _set_paused(settings, False)
             elif guard.get("paused"):
                 raise PrerequisiteNotMetError("Resume archiving before retrying")
             if client.containers.get(settings.prod_db_container).status == "running":
@@ -1047,7 +1111,8 @@ def control(
                     "Disk space is still being consumed too quickly for safe recovery"
                 )
             if action == "recover":
-                if guard.get("paused"):
+                # Without [backup] there is nothing to resume, and it is refused.
+                if settings.backup is not None and guard.get("paused"):
                     raise PrerequisiteNotMetError(
                         "Resume WAL archiving before recovery"
                     )

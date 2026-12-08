@@ -74,6 +74,8 @@ WALG_CONF = f"{CONF_MOUNT}/walg.json"
 WALG_CA_BUNDLE = f"{CONF_MOUNT}/ca-certificates.crt"
 ARCHIVE_WRAPPER = f"{BIN_MOUNT}/wal-archive.sh"
 
+STORAGE_DENIED = "WAL-G storage access denied; check credentials and permissions"
+
 _PGDATA = "/var/lib/postgresql/data"
 _readiness: dict[str, dict[str, Any]] = {}
 _activation_locks: dict[str, threading.Lock] = {}
@@ -199,15 +201,13 @@ def ensure_walg(settings: Settings) -> str:
 
     # (Re)point the stable symlink at the pinned version.
     relative_target = os.path.basename(versioned)
-    if os.path.islink(link):
-        if os.readlink(link) != relative_target:
-            os.remove(link)
-            os.symlink(relative_target, link)
-    elif os.path.exists(link):
-        os.remove(link)
-        os.symlink(relative_target, link)
-    else:
-        os.symlink(relative_target, link)
+    if not os.path.islink(link) or os.readlink(link) != relative_target:
+        # Deploys and the backup scheduler can get here at the same time, and
+        # the archiver must never find the link missing: replace it atomically.
+        with tempfile.TemporaryDirectory(dir=bin_dir) as tmpdir:
+            staged = os.path.join(tmpdir, "wal-g")
+            os.symlink(relative_target, staged)
+            os.replace(staged, link)
     return versioned
 
 
@@ -246,6 +246,18 @@ def _write_ca_bundle(conf_dir: str) -> None:
         raise
 
 
+def mark_paused(settings: Settings) -> None:
+    """Make the archive wrapper refuse uploads.
+
+    A marker left by a root `oduflow wal pause` is not writable for the server,
+    and need not be: only its existence matters.
+    """
+    path = os.path.join(conf_host_dir(settings), "archive-paused")
+    if not os.path.exists(path):
+        with open(path, "a"):
+            pass
+
+
 def write_walg_config(settings: Settings) -> str | None:
     """Write (or refresh) walg.json from [backup] settings; return its path.
 
@@ -267,8 +279,7 @@ def write_walg_config(settings: Settings) -> str | None:
     from oduflow.wal_monitor import state
 
     if state(settings).get("paused"):
-        with open(os.path.join(conf_dir, "archive-paused"), "a"):
-            pass
+        mark_paused(settings)
     bin_dir = bin_host_dir(settings)
     os.makedirs(bin_dir, exist_ok=True)
     with open(
@@ -471,10 +482,17 @@ def _storage_error_detail(error: str) -> str:
     error = error.lower()
     if "x509:" in error or "certificate" in error:
         return "WAL-G TLS certificate verification failed; check CA bundle"
+    # Before the timeout: timeout(1) puts its own name in front of this error.
+    # A missing Docker socket is "no such file" too, but never names wal-g.
+    if "wal-g" in error and any(
+        text in error
+        for text in ("no such file", "failed to run command", "can't execute")
+    ):
+        return "WAL-G executable or configuration missing in production PostgreSQL"
     if "timed out" in error or "timeout" in error:
         return "WAL-G storage probe timed out"
     if "accessdenied" in error or "invalidaccesskeyid" in error:
-        return "WAL-G storage access denied; check credentials and permissions"
+        return STORAGE_DENIED
     return "WAL-G storage probe failed; check production backup status"
 
 
@@ -635,7 +653,9 @@ def backup_list(
     return data
 
 
-def storage_status(client: Any, settings: Settings) -> dict[str, str]:
+def storage_status(
+    client: Any, settings: Settings, *, timeout: int = 5
+) -> dict[str, str]:
     """Read-only storage probe using postgres's actual WAL-G TLS/config context.
 
     Success proves list access, not upload permissions or WAL/PITR continuity.
@@ -644,7 +664,7 @@ def storage_status(client: Any, settings: Settings) -> dict[str, str]:
     try:
         # Unlike backup-list --detail in v3.0.3, st ls propagates listing
         # errors and does not fetch metadata for every base backup.
-        _exec_walg(client, settings, ["st", "ls"], timeout=5)
+        _exec_walg(client, settings, ["st", "ls"], timeout=timeout)
     except Exception as exc:
         return {"status": "error", "detail": _storage_error_detail(str(exc))}
     return {"status": "ok", "detail": "WAL-G storage list access from production PG"}

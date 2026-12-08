@@ -937,9 +937,10 @@ Times are server-local. A job whose slot passed while the server was down runs
 once on the first check after startup. A restart right after a successful run
 does not run it again. A failing job is retried on later checks, up to
 three attempts per slot. A job skipped because a deploy, restore or prune held
-the lock is not counted as a failed attempt. Results appear in
+the lock is not counted as a failed attempt. A base backup also waits, without
+spending attempts, until WAL-G is installed and its storage is reachable. Results appear in
 `production_backup_status()`. While the WAL disk guard is latched, the
-scheduler does nothing.
+scheduler runs no jobs; it only retries a missing WAL-G download.
 
 A per-production snapshot is self-contained for its database and filestore. It
 does not advance the cluster WAL retention boundary. Set `walg_keep_full = 1`
@@ -1096,6 +1097,7 @@ warning or error.
 
 | Field | Meaning |
 | --- | --- |
+| **PostgreSQL container** | Docker state of the shared production PostgreSQL container, or `unknown` when the sample is stale. |
 | **Queue** | Segments waiting for upload (`.ready` files in `pg_wal/archive_status`) and their total size. |
 | **Critical queue threshold** | `critical_queue_gb` raises an archive error. The lower `warn_queue_gb` raises a warning. |
 | **Oldest waiting** | Age of the oldest segment still waiting for upload. |

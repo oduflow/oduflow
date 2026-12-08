@@ -411,6 +411,76 @@ def test_failed_sampling_opens_an_incident(settings, caplog):
     assert "sampled_at" not in latest  # never pretend the sample is fresh
 
 
+@pytest.mark.parametrize("created_since", [False, True])
+def test_failed_sampling_without_a_cluster_opens_no_incident(
+    settings, caplog, created_since
+):
+    monitor = wal.Monitor()
+    client = MagicMock()
+    if created_since:
+        client.containers.get.return_value.status = "running"
+    else:
+        client.containers.get.side_effect = RuntimeError("Docker is unreachable")
+    for error in (docker.errors.NotFound("pg"), RuntimeError("a"), RuntimeError("b")):
+        with patch.object(wal, "sample_local", side_effect=error), ExitStack() as stack:
+            if isinstance(error, RuntimeError):
+                stack.enter_context(pytest.raises(RuntimeError))
+            monitor.tick(settings, client)
+    assert monitor.latest["status"] == "error"
+    assert ("wal_archive_degraded" in caplog.text) is created_since
+
+
+def test_failed_sampling_right_after_startup_opens_no_incident(settings, caplog):
+    monitor = wal.Monitor()
+    client = MagicMock()
+    client.containers.get.side_effect = RuntimeError("Docker is still starting")
+    for _ in range(2):
+        with pytest.raises(RuntimeError):
+            monitor.tick(settings, client)
+    assert monitor.latest["status"] == "error"
+    assert "wal_archive_degraded" not in caplog.text
+    assert not (Path(settings.base_data_dir) / "wal_incident.json").exists()
+
+
+def test_storage_outage_is_not_hidden_during_the_next_probe(settings):
+    monitor = wal._monitor(settings)
+    seen = []
+
+    def probe(client, current):
+        seen.append(wal.status(settings)["archive_status"])
+        return {"status": "error", "detail": "unreachable"}
+
+    for _ in range(2):
+        current = sample(now=time.time(), queued=0, free=50 * wal.GIB)
+        with (
+            patch.object(wal, "sample_local", return_value=current),
+            patch("oduflow.walg.storage_status", side_effect=probe),
+        ):
+            monitor.tick(settings, MagicMock())
+    assert seen == ["ok", "error"]  # nothing is known before the first probe
+
+
+def test_refused_start_is_not_reported_as_a_disk_problem(settings):
+    from oduflow import walg
+
+    wal._monitor(settings).latest = {
+        **sample(now=time.time()),
+        "status": "error",
+        "disk_status": "error",
+        "detail": "WAL sampling failed; data may be stale",
+    }
+    walg._readiness[settings.base_data_dir] = {
+        "status": "error",
+        "detail": "archive_mode is off",
+        "checked_at": time.time(),
+    }
+    result = wal.status(settings)
+    assert result["detail"] == "archive_mode is off"
+    assert "sampling failed" in result["disk_detail"]
+    wal._save(settings, {"version": 1, "latched": True, "reason": "disk reserve"})
+    assert wal.status(settings)["disk_detail"] == "disk reserve"
+
+
 def test_failed_protective_stop_still_records_the_incident(settings, caplog):
     client, pg, app, events = containers(settings)
     app.stop.side_effect = RuntimeError("stuck app")
@@ -441,6 +511,30 @@ def test_corrupt_incident_is_rewritten_and_still_closes(
     _incident_tick(settings, current)
     assert "event=wal_archive_recovered" in caplog.text
     assert not path.exists()
+
+
+def test_incident_survives_a_clock_set_back(settings, caplog):
+    caplog.set_level("INFO", logger="oduflow")
+
+    def idle(now, **extra):
+        return {**sample(now=now, queued=0, free=50 * wal.GIB), **extra}
+
+    _incident_tick(settings, idle(4600), storage="error")
+    _, segments = _incident_tick(settings, idle(4615))
+    assert segments == 1
+    # Another server's slightly older sample is no reason to repeat the alert.
+    _incident_tick(settings, idle(4590), storage="error")
+    assert caplog.text.count("event=wal_archive_degraded") == 1
+
+    _, segments = _incident_tick(settings, idle(1000))
+    assert segments == 1
+    assert caplog.text.count("event=wal_archive_degraded") == 2
+    _incident_tick(settings, idle(1015))
+    assert caplog.text.count("event=wal_archive_degraded") == 2
+    uploaded = {"finished_at": 1020, "exit_code": 0}
+    latest, _ = _incident_tick(settings, idle(1030, last_attempt=uploaded))
+    assert latest["archive_status"] == "ok"
+    assert "event=wal_archive_recovered" in caplog.text
 
 
 def test_unprovisioned_cluster_has_no_disk_error(settings):
@@ -502,11 +596,24 @@ def test_queue_size_does_not_hide_stalled_or_unreachable_archiving(settings):
     assert latest["critical_queue"] and latest["detail"] == "storage probe"
 
 
+@pytest.mark.parametrize("queued", [130, 600])  # warning and critical size
+def test_queue_size_does_not_hide_a_failed_upload(settings, queued):
+    current = sample(free=50 * wal.GIB, queued=queued)
+    current.update(oldest_ready_seconds=30, last_attempt={"exit_code": 1})
+    result = wal.assess(settings, current, None, [], {})
+    assert result["status"] == ("error" if result["critical_queue"] else "warn")
+    assert result["detail"] == result["archive_detail"] == wal._UPLOAD_FAILED
+    # Unreachable storage explains the failed upload itself.
+    latest, _ = _incident_tick(settings, current, storage="error")
+    assert latest["detail"] == latest["archive_detail"] == "storage probe"
+
+
 def test_storage_error_does_not_hide_a_local_cause(settings):
     current = sample(free=50 * wal.GIB, queued=600)
     current["archiver"]["archive_command"] = "/bin/true"
     latest, _ = _incident_tick(settings, current, storage="error")
     assert "command is not active" in latest["detail"]
+    assert "command is not active" in latest["archive_detail"]
 
     wal._save(settings, {"version": 1, "latched": False, "paused": True})
     latest, _ = _incident_tick(
@@ -534,6 +641,34 @@ def test_queue_warning_is_visible_before_stop(settings):
     assert result["status"] == "warn"
     assert "warning size" in result["detail"]
     assert result["critical_queue"] is False
+
+
+@pytest.mark.parametrize("queued, status", [(5, "off"), (130, "warn"), (600, "error")])
+def test_queue_size_is_reported_without_backup_configuration(settings, queued, status):
+    current = sample(free=50 * wal.GIB, queued=queued)
+    result = wal.assess(replace(settings, backup=None), current, None, [], {})
+    assert result["status"] == status
+
+
+def test_leftover_pause_does_not_hide_the_queue_without_backups(settings):
+    settings = replace(settings, backup=None)
+    current = sample(now=time.time(), free=50 * wal.GIB, queued=600)
+    guard = {"version": 1, "latched": False, "paused": True}
+    result = wal.assess(settings, current, None, [], guard)
+    assert result["detail"] == result["archive_detail"] == wal._QUEUE_CRITICAL
+    wal._save(settings, guard)
+    wal._monitor(settings).latest = {**result, "status": "off", "detail": "off"}
+    assert wal.status(settings)["status"] == "off"
+
+
+def test_pause_is_reported_before_the_next_sample(settings):
+    current = sample(now=time.time(), free=50 * wal.GIB, queued=0)
+    wal._monitor(settings).latest = wal.assess(settings, current, None, [], {})
+    assert wal.status(settings)["archive_status"] == "ok"
+    wal._save(settings, {"version": 1, "latched": False, "paused": True})
+    result = wal.status(settings)
+    assert result["status"] == result["archive_status"] == "warn"
+    assert "paused" in result["detail"] and "paused" in result["archive_detail"]
 
 
 def test_parse_sample_counts_real_segment_sizes_and_non_root_free_space():
@@ -795,7 +930,9 @@ def test_recovery_is_not_undone_by_another_process(settings):
     def start():
         pg.status = "running"
         # Started, but recovering=True is only saved once PostgreSQL is ready.
-        assert _tick_elsewhere(settings, client) == {}
+        assert _tick_elsewhere(settings, client)["pg_status"] == "running"
+        with patch.object(wal, "_GUARD_WAIT", 0):  # a server starting right now
+            system_ops.reconcile_prod_workloads(client, settings)
 
     pg.start.side_effect = start
     with (
@@ -858,6 +995,7 @@ def test_startup_waits_for_a_release_in_another_process(settings):
 
 def test_hung_process_does_not_switch_protection_off(settings, caplog):
     client, pg, app, events = containers(settings)
+    wal._save(settings, {"version": 1, "latched": True})
     monitor = wal.Monitor()
     with patch.object(wal, "sample_local", return_value=sample(free=wal.GIB)):
         with wal._guard_lock(settings, 0):
@@ -870,6 +1008,57 @@ def test_hung_process_does_not_switch_protection_off(settings, caplog):
         assert caplog.text.count("without its lock") == 1
         monitor.tick(settings, client)
     assert monitor.guard_busy_since is None
+
+
+@pytest.mark.parametrize("free, stopped", [(1, True), (50, False)])
+def test_busy_lock_never_delays_samples_or_a_reached_reserve(settings, free, stopped):
+    client, pg, app, events = containers(settings)
+    monitor = wal._monitor(settings)
+    current = sample(now=time.time(), free=free * wal.GIB)
+    with (
+        wal._guard_lock(settings, 0),
+        patch.object(wal, "sample_local", return_value=current),
+        patch("oduflow.walg.storage_status", return_value={"status": "ok"}),
+    ):
+        monitor.tick(settings, client)
+        assert events == ([app.name, pg.name] if stopped else [])
+        assert not wal.status(settings)["stale"]
+        assert wal.state(settings)["latched"] is stopped
+    if not stopped:
+        # Nothing is written to a guard that its holder may be changing.
+        assert not Path(wal._path(settings)).exists()
+
+
+def test_busy_lock_never_stops_on_a_projection_or_failed_sampling(settings):
+    client, pg, app, events = containers(settings)
+    monitor = wal.Monitor()
+    monitor.latest = {**sample(now=985), "projected_breach": True}
+    monitor.history.append(sample(now=985))
+    falling = sample(free=3 * wal.GIB)
+    assert wal.assess(settings, falling, monitor.latest, list(monitor.history), {})[
+        "critical_disk"
+    ]
+    with (
+        wal._guard_lock(settings, 0),
+        patch("oduflow.walg.storage_status", return_value={"status": "ok"}),
+    ):
+        with patch.object(wal, "sample_local", return_value=falling):
+            monitor.tick(settings, client)
+        wal._save(settings, {"version": 1, "latched": True})
+        with (
+            patch.object(wal, "sample_local", side_effect=RuntimeError("failed")),
+            pytest.raises(RuntimeError),
+        ):
+            monitor.tick(settings, client)
+    assert not events
+
+
+def test_startup_enforces_the_latch_with_an_unusable_lock(settings, tmp_path):
+    client, pg, app, events = containers(settings)
+    wal._save(settings, {"version": 1, "latched": True})
+    (tmp_path / ".locks").touch()  # not a directory
+    system_ops.reconcile_prod_workloads(client, settings)
+    assert events == [app.name, pg.name]
 
 
 @pytest.mark.parametrize("busy", [True, False])
@@ -886,6 +1075,19 @@ def test_production_start_is_checked_even_without_the_lock(settings, tmp_path, b
         ):
             wal.Monitor().tick(settings, client, local_only=True)
     assert events == [app.name, pg.name]
+
+
+def test_production_start_never_stops_a_recovery_in_another_process(settings):
+    client, pg, app, events = containers(settings)
+    # Latched and started, but recovering=True is not saved yet.
+    wal._save(settings, {"version": 1, "latched": True})
+    with (
+        wal._guard_lock(settings, 0),
+        patch.object(wal, "_GUARD_WAIT", 0),
+        patch.object(wal, "sample_local", return_value=sample(free=50 * wal.GIB)),
+    ):
+        wal.Monitor().tick(settings, client, local_only=True)
+    assert not events
 
 
 def test_unusable_lock_never_stops_the_monitor_but_refuses_control(
@@ -965,6 +1167,80 @@ def test_pause_retains_archive_command_and_persists(settings):
     assert (Path(settings.base_data_dir) / "walg/archive-paused").exists()
 
 
+@pytest.mark.parametrize("action", ["pause", "resume"])
+def test_pause_and_resume_keep_a_latch_saved_meanwhile(settings, action):
+    client, pg, app, events = containers(settings)
+    paused = action == "resume"
+    wal._save(settings, {"version": 1, "latched": False, "paused": paused})
+
+    def reserve_reached(*args, **kwargs):
+        # The server's monitor does not wait for this process's guard lock.
+        with patch.object(wal, "sample_local", return_value=sample(free=wal.GIB)):
+            wal.Monitor().tick(settings, client)
+        assert events == [app.name, pg.name]
+
+    step = "mark_paused" if action == "pause" else "ensure_managed_archive"
+    with (
+        patch("oduflow.walg.write_walg_config"),
+        patch("oduflow.walg.apply_walg_config_ownership"),
+        patch(f"oduflow.walg.{step}", side_effect=reserve_reached),
+        patch.object(wal, "cancel_attempt"),
+    ):
+        wal.control(settings, client, action, "ALL-PRODUCTIONS")
+    guard = wal.state(settings)
+    assert guard["latched"] is True
+    assert guard["paused"] is not paused
+    assert guard["restart_policies"][app.id] == {"Name": "unless-stopped"}
+
+
+def test_latching_without_the_lock_keeps_its_holders_change(settings):
+    client, pg, app, events = containers(settings)
+
+    def pause_elsewhere(*args):
+        wal._save(settings, {"version": 1, "latched": False, "paused": True})
+        return sample(free=wal.GIB)
+
+    with (
+        wal._guard_lock(settings, 0),
+        patch.object(wal, "sample_local", side_effect=pause_elsewhere),
+    ):
+        wal.Monitor().tick(settings, client)
+    assert events == [app.name, pg.name]
+    guard = wal.state(settings)
+    assert guard["latched"] is True and guard["paused"] is True
+
+
+def test_pause_does_not_block_recovery_after_backups_were_removed(settings):
+    settings = replace(settings, backup=None)
+    client, pg, app, events = containers(settings)
+    wal._save(settings, {"version": 1, "paused": True, "latched": True})
+    with (
+        patch.object(wal, "sample_local", return_value=sample(free=50 * wal.GIB)),
+        patch.object(system_ops, "_wait_pg_ready"),
+        patch.object(wal, "recovery_fence"),
+    ):
+        wal.control(settings, client, "recover", "ALL-PRODUCTIONS")
+    pg.start.assert_called_once()
+    assert wal.state(settings)["recovering"] is True
+
+
+def test_root_cli_keeps_the_guard_readable_for_the_server(settings, tmp_path):
+    owner = tmp_path.stat()
+    root = MagicMock(st_uid=owner.st_uid + 1)  # what a root process creates
+    with (
+        patch.object(wal.os, "geteuid", return_value=0),
+        patch.object(wal.os, "fstat", return_value=root),
+        patch.object(wal.os, "fchown") as fchown,
+    ):
+        wal._save(settings, {"version": 1, "latched": False})
+        assert fchown.call_args.args[1:] == (owner.st_uid, owner.st_gid)
+        # A refused change of owner must not lose the state, even on a first run.
+        Path(wal._path(settings)).unlink()
+        fchown.side_effect = PermissionError(errno.EPERM, "user namespace")
+        wal._save(settings, {"version": 1, "latched": True})
+    assert wal.state(settings)["latched"] is True
+
+
 def test_pause_does_not_disable_disk_protection(settings):
     client, pg, app, events = containers(settings)
     wal._save(settings, {"version": 1, "paused": True, "latched": False})
@@ -985,6 +1261,18 @@ def test_stopped_sampling_uses_read_only_daemon_volume(settings):
     assert args["volumes"][settings.prod_db_volume]["mode"] == "ro"
     assert args["user"] == "postgres"
     helper.remove.assert_called_once_with(force=True, v=True)
+
+
+def test_missing_image_is_not_a_missing_cluster(settings):
+    client, pg, app, events = containers(settings)
+    pg.status = "exited"
+    client.containers.run.side_effect = docker.errors.ImageNotFound("postgres")
+    wal._save(settings, {"version": 1, "latched": True})
+    monitor = wal.Monitor()
+    with pytest.raises(PrerequisiteNotMetError, match="image not found"):
+        monitor.tick(settings, client)
+    assert monitor.latest["disk_status"] == "error"
+    assert events == [app.name]  # the latch is still enforced
 
 
 @pytest.mark.parametrize(
