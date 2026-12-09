@@ -30,7 +30,9 @@
 # dashboard. It expires after 15 minutes without a request, so start the import
 # within 15 minutes; it then stays valid while the upload keeps sending data, up
 # to 24 hours after it was generated. If it expires, generate a new command for
-# the same template: the import resumes from the parts already uploaded.
+# the same template with the same options (Enterprise, Themes, Extra addons,
+# Database only and "Continue if some addons are unavailable"): the import
+# resumes from the parts already uploaded.
 set -euo pipefail
 
 SERVER=""
@@ -138,15 +140,29 @@ print(json.dumps({"name": sys.argv[1], "origin_url": sys.argv[2], "branch": sys.
         "$1" "$2" "$3"
 }
 
-api() {  # curl args... -> prints the HTTP status, body lands in $RESP_FILE
+api() {  # curl args... -> prints "<http status> <curl exit>", body in $RESP_FILE
     # Every request to the ingest API goes through here. curl runs without -f
     # so the status and the server's JSON error both survive on any curl
-    # version; "000" means no response arrived. Never fails: the caller reads
-    # the status (a failing tar in front of it still fails the pipeline).
-    local code
+    # version; "000" means no response arrived. curl's exit code is reported
+    # too: a 2xx with a non-zero exit (e.g. 18, the reply was cut off) is not a
+    # confirmed success. Never fails itself, so a data source piped into it
+    # (dd, tar) decides the pipeline's status under pipefail.
+    local code rc=0
     : > "$RESP_FILE"
-    code="$(curl -sS -o "$RESP_FILE" -w '%{http_code}' -H "$AUTH" "$@")" || true
-    printf '%s' "${code:-000}"
+    code="$(curl -sS -o "$RESP_FILE" -w '%{http_code}' -H "$AUTH" "$@")" || rc=$?
+    printf '%s %s' "${code:-000}" "$rc"
+}
+
+reply_kind() {  # the last reply: "ok", "error" (Oduflow JSON, ok=false) or "foreign"
+    python3 -c 'import json, sys
+try:
+    d = json.loads(open(sys.argv[1], "rb").read().decode("utf-8", "replace"))
+except ValueError:
+    d = None
+if not isinstance(d, dict) or not isinstance(d.get("ok"), bool):
+    print("foreign")
+else:
+    print("ok" if d["ok"] else "error")' "$RESP_FILE" 2>/dev/null || echo foreign
 }
 
 server_error() {  # the "error" of the last reply, else the start of its body
@@ -159,10 +175,35 @@ except (ValueError, AttributeError):
 print(" ".join(str(msg).split())[:300] or "(empty body)")' "$RESP_FILE" 2>/dev/null || true
 }
 
-token_rejected() {
-    # 401 from the ingest API: the token expired or is unknown. Retrying with
-    # it cannot work, but everything already uploaded stays staged on the
-    # server, so a new token for the same template continues from there.
+same_options() {  # indent -> which import options a new command must repeat
+    # A new command from the dashboard starts with every option cleared, and the
+    # token decides the filestore mode and the addon error policy. Resuming with
+    # other options can skip an addon that was not uploaded yet, or change what
+    # finalize publishes.
+    local pad="$1" on="" off="" opt flag
+    for opt in "Enterprise addons:$WITH_ENTERPRISE" "Themes:$WITH_THEMES" \
+               "Extra addons:$WITH_EXTRA" "Database only:$WITHOUT_FILESTORE"; do
+        flag="${opt##*:}"; opt="${opt%:*}"
+        if [ "$flag" = 1 ]; then on="${on:+$on, }$opt"; else off="${off:+$off, }$opt"; fi
+    done
+    echo "${pad}with the same options as this run:" >&2
+    [ -z "$on" ] || echo "${pad}  ticked:   $on" >&2
+    [ -z "$off" ] || echo "${pad}  unticked: $off" >&2
+    echo "${pad}and the same \"Continue if some addons are unavailable\" choice." >&2
+}
+
+template_ref() {  # "template 'name'", or a description before the name is known
+    if [ -n "$TEMPLATE_NAME" ]; then
+        printf "template '%s'" "$TEMPLATE_NAME"
+    else
+        printf 'template you were importing into'
+    fi
+}
+
+token_expired() {
+    # The token timed out. Retrying with it cannot work, but everything already
+    # uploaded stays staged on the server, so a new token for the same template
+    # continues from there.
     echo >&2
     echo "ERROR: the server no longer accepts this import token:" >&2
     echo "       $(server_error)" >&2
@@ -170,24 +211,88 @@ token_rejected() {
     echo "       case 24 hours after it was generated." >&2
     echo "       What was uploaded so far is kept. To continue the import:" >&2
     echo "         1. In the Oduflow dashboard, click \"Import from Odoo.sh\" and" >&2
-    echo "            generate a new command for the same template${TEMPLATE_NAME:+ ('$TEMPLATE_NAME')}." >&2
+    echo "            generate a new command for the same template${TEMPLATE_NAME:+ ('$TEMPLATE_NAME')}" >&2
+    same_options "            "
     echo "         2. Run that new command here. It skips what is already uploaded." >&2
     exit 4
 }
 
-reply_ok() {  # http_status what -> 0 on success; stops on a rejected token
-    case "$1" in
-        2??) return 0 ;;
-        401) token_rejected ;;
-        000) echo "   $2: no response from the server" >&2 ;;
-        *) echo "   $2: HTTP $1: $(server_error)" >&2 ;;
-    esac
+token_unknown() {
+    # The server has no such token. A successful finalize uses its token up,
+    # so this is also what re-running a command whose finalize reply was lost
+    # looks like — the template may already be published, with nothing staged.
+    echo >&2
+    echo "ERROR: the server does not know this import token:" >&2
+    echo "       $(server_error)" >&2
+    echo "       A completed import uses its token up, so the import may already" >&2
+    echo "       be finished (for example, if the reply to an earlier run was lost)." >&2
+    echo "         1. First open the Templates tab in the Oduflow dashboard and look" >&2
+    echo "            for the $(template_ref)." >&2
+    echo "            If it is there, the import is done: do not import into it again." >&2
+    echo "         2. Only if it is not there, click \"Import from Odoo.sh\" and" >&2
+    echo "            generate a new command for the same template" >&2
+    same_options "            "
+    echo "            Run that new command here." >&2
+    exit 4
+}
+
+auth_rejected() {  # a 401: from Oduflow (the token), or from something in front of it
+    if [ "$(reply_kind)" = error ]; then
+        case "$(server_error)" in
+            *[Ee]xpired*) token_expired ;;
+            *) token_unknown ;;
+        esac
+    fi
+    echo >&2
+    echo "ERROR: HTTP 401 that did not come from Oduflow:" >&2
+    echo "       $(server_error)" >&2
+    echo "       A proxy or gateway between this shell and Oduflow refused the" >&2
+    echo "       request. The import token is not the cause, so a new one will not" >&2
+    echo "       help. Make sure ${API}/ is reachable" >&2
+    echo "       without extra authentication, then re-run the same command." >&2
+    exit 4
+}
+
+reply_ok() {  # "<status> <curl exit>" source_exit what -> 0 only on a confirmed 2xx
+    # A rejected token (or a 401 from a proxy) stops the import. Anything else
+    # that is not a confirmed success is explained and left to the caller to
+    # retry: the uploads are idempotent (the server skips parts it already
+    # has), so resending after an unconfirmed 2xx is safe.
+    local code="${1% *}" rc="${1#* }" src="${2:-0}" what="$3"
+    [ "$code" != 401 ] || auth_rejected
+    if [[ "$code" == 2?? ]] && [ "$rc" = 0 ] && [ "$src" = 0 ]; then
+        return 0
+    fi
+    if [ "$src" != 0 ]; then
+        echo "   $what: reading the local data failed (exit $src)" >&2
+    elif [[ "$code" == 2?? ]]; then
+        echo "   $what: HTTP $code, but the reply did not arrive intact (curl exit $rc)" >&2
+    elif [ "$code" = 000 ]; then
+        echo "   $what: no response from the server (curl exit $rc)" >&2
+    else
+        echo "   $what: HTTP $code: $(server_error)" >&2
+    fi
     return 1
 }
 
-RETRY_HINT="Re-run the same command to resume. If the token has expired by then
-       (15 minutes without a request), generate a new command for the same
-       template in the dashboard instead; it resumes from the same point."
+retry_hint() {
+    echo "       Re-run the same command to resume. If the token has expired by then" >&2
+    echo "       (15 minutes without a request), generate a new command for the same" >&2
+    echo "       template in the dashboard instead; it resumes from the same point." >&2
+    same_options "       "
+}
+
+send() {  # what curl-args... -> 0 once a small idempotent request is confirmed
+    local what="$1" tries=0 res
+    shift
+    while :; do
+        res="$(api "$@")"
+        reply_ok "$res" 0 "$what" && return 0
+        tries=$((tries + 1))
+        [ "$tries" -ge 3 ] && return 1
+        sleep 2
+    done
+}
 
 upload_ranges() {  # file url extra_query start_offset [label]
     # POST a local file to `url` in <=PART_BYTES parts, one request each, so no
@@ -205,17 +310,18 @@ upload_ranges() {  # file url extra_query start_offset [label]
         [ $((off + len)) -gt "$total" ] && len=$((total - off))
         q="offset=${off}&total=${total}"
         [ -n "$extra" ] && q="${extra}&${q}"
-        local tries=0 code
+        local tries=0 res src
         while :; do
-            if code="$(dd if="$file" bs=1048576 iflag=skip_bytes,count_bytes \
-                           skip="$off" count="$len" 2>/dev/null \
-                       | api -H "Content-Type: application/octet-stream" \
-                             -T - -X POST "${url}?${q}")" &&
-               [[ "$code" == 2?? ]]; then
-                break
-            fi
+            # A part the server already has is answered 2xx and discarded, so
+            # an unconfirmed part is simply sent again.
+            src=0
+            res="$(dd if="$file" bs=1048576 iflag=skip_bytes,count_bytes \
+                       skip="$off" count="$len" 2>/dev/null \
+                   | api -H "Content-Type: application/octet-stream" \
+                         -T - -X POST "${url}?${q}")" || src=$?
+            [[ "$res" == "2"??" 0" && "$src" = 0 ]] && break
             echo >&2  # end the progress line before the failure
-            reply_ok "$code" "$label part at byte $off" || true
+            reply_ok "$res" "$src" "$label part at byte $off" || true
             tries=$((tries + 1))
             [ "$tries" -ge 3 ] && return 1
             sleep 2
@@ -234,15 +340,37 @@ upload_ranges() {  # file url extra_query start_offset [label]
 
 echo ">> Importing '$DB' into Oduflow at $SERVER"
 
-code="$(api "${API}/status")"
+status_tries=0
+while :; do
+    res="$(api "${API}/status")"
+    code="${res% *}"; rc="${res#* }"
+    [ "$code" != 401 ] || auth_rejected
+    # A 2xx whose body was cut off is asked again, never trusted.
+    [[ "$code" == 2?? && "$rc" != 0 ]] || break
+    status_tries=$((status_tries + 1))
+    if [ "$status_tries" -ge 3 ]; then
+        echo "ERROR: the status reply from $SERVER did not arrive intact" >&2
+        echo "       (HTTP $code, curl exit $rc). Check the network, then re-run" >&2
+        echo "       the same command." >&2
+        exit 4
+    fi
+    echo "   status: HTTP $code, but the reply did not arrive intact (curl exit $rc); retrying" >&2
+    sleep 2
+done
 cp "$RESP_FILE" "$STATUS_FILE"
-case "$code" in
-    401) token_rejected ;;
-    000)
-        echo "ERROR: could not reach $SERVER." >&2
-        echo "       Check the --server URL and the network, then retry." >&2
-        exit 4 ;;
-esac
+if [ "$code" = 000 ]; then
+    echo "ERROR: could not reach $SERVER." >&2
+    echo "       Check the --server URL and the network, then retry." >&2
+    exit 4
+fi
+# Oduflow answered but refused, e.g. 409 while it recovers an interrupted
+# publication of this template: show its reason, not the URL advice below.
+if [[ "$code" != 2?? ]] && [ "$(reply_kind)" = error ]; then
+    echo "ERROR: the server refused the status request (HTTP $code):" >&2
+    echo "       $(server_error)" >&2
+    echo "       Re-run the same command once that is resolved." >&2
+    exit 4
+fi
 
 # Hard gate: the status body must be Oduflow's JSON with ok=true. Anything
 # else (a proxy page, a redirect body, an HTML error) means the uploads
@@ -284,11 +412,10 @@ done
 
 if [ -z "$have_manifest" ]; then
     echo ">> uploading manifest"
-    code="$(api -H "Content-Type: application/json" \
-                --data-binary @"$MANIFEST" -X POST "${API}/manifest")"
-    if ! reply_ok "$code" "manifest"; then
+    if ! send "manifest" -H "Content-Type: application/json" \
+              --data-binary @"$MANIFEST" -X POST "${API}/manifest"; then
         echo "ERROR: failed to upload the manifest." >&2
-        echo "       $RETRY_HINT" >&2
+        retry_hint
         exit 5
     fi
 else
@@ -304,7 +431,7 @@ if [ -z "$have_dump" ]; then
     # 100 MB); resumes from what the server already has.
     if ! upload_ranges "$SQL_GZ" "${API}/dump" "" "$have_dump_bytes" "dump"; then
         echo "ERROR: failed to upload SQL dump after retries." >&2
-        echo "       $RETRY_HINT" >&2
+        retry_hint
         exit 5
     fi
 else
@@ -331,19 +458,23 @@ progress() {  # done total label
 }
 
 upload_chunk() {  # name
-    local c="$1" tries=0 code
+    local c="$1" tries=0 res src
     while :; do
         # -T - streams the tar as it is produced (chunked transfer encoding);
-        # --data-binary @- would buffer the whole chunk in RAM first. A tar
-        # failure fails the pipeline: a truncated chunk is never accepted.
-        if code="$(tar -C "$FS" -cf - "$c" \
-                   | api -H "Content-Type: application/x-tar" \
-                         -T - -X POST "${API}/filestore?chunk=${c}")" &&
-           [[ "$code" == 2?? ]]; then
-            return 0
-        fi
+        # --data-binary @- would buffer the whole chunk in RAM first.
+        # A local tar failure fails the pipeline, so this attempt counts as
+        # failed and the chunk is sent again. That does not mean the server
+        # rejected it: it refuses a truncated tar, but a tar that finished with
+        # an error (e.g. it skipped an unreadable file) is still a valid
+        # archive, which the server may already have accepted and staged —
+        # later attempts and runs then find this chunk uploaded.
+        src=0
+        res="$(tar -C "$FS" -cf - "$c" \
+               | api -H "Content-Type: application/x-tar" \
+                     -T - -X POST "${API}/filestore?chunk=${c}")" || src=$?
+        [[ "$res" == "2"??" 0" && "$src" = 0 ]] && return 0
         echo >&2  # end the progress line before the failure
-        reply_ok "$code" "filestore chunk '$c'" || true
+        reply_ok "$res" "$src" "filestore chunk '$c'" || true
         tries=$((tries + 1))
         [ "$tries" -ge 3 ] && return 1
         sleep 2
@@ -377,7 +508,7 @@ upload_filestore() {
         if ! upload_chunk "$c"; then
             echo >&2
             echo "ERROR: failed to upload filestore chunk '$c' after retries." >&2
-            echo "       $RETRY_HINT" >&2
+            retry_hint
             exit 5
         fi
         done_bytes=$((done_bytes + $(dir_bytes "$FS/$c")))
@@ -460,11 +591,9 @@ upload_addon_files() {  # path name branch category
 }
 
 announce_addon_remote() {  # name origin branch
-    local code
-    code="$(api -H "Content-Type: application/json" \
-                --data-binary "$(addon_remote_json "$1" "$2" "$3")" \
-                -X POST "${API}/addon-remote")"
-    reply_ok "$code" "extra '$1'"
+    send "extra '$1'" -H "Content-Type: application/json" \
+        --data-binary "$(addon_remote_json "$1" "$2" "$3")" \
+        -X POST "${API}/addon-remote"
 }
 
 MISSING_ADDONS=()    # requested addons that could not be found
@@ -667,19 +796,39 @@ fi
 echo ">> finalizing (restoring database — this can take a few minutes)…"
 FINALIZE_URL="${API}/finalize"
 [ "$WITHOUT_FILESTORE" = 1 ] && FINALIZE_URL="${FINALIZE_URL}?without_filestore=1"
+finalize_unknown() {  # why the outcome is unknown
+    # Finalize is never retried automatically: once it succeeds, the server
+    # has used the token up and cleared the staged parts, so a blind retry
+    # would answer "unknown token" and invite a full re-import.
+    echo >&2
+    echo "ERROR: the result of finalize is unknown: $1." >&2
+    echo "       The server may have finished, or may still be finishing, the" >&2
+    echo "       import. Open the Templates tab in the Oduflow dashboard and look" >&2
+    echo "       for the $(template_ref) before running anything else." >&2
+    echo "       If it is there, the import is done. Only if it is not, re-run" >&2
+    echo "       the same command." >&2
+    exit 6
+}
+
 # The server's error body is kept on HTTP >= 400: it explains why the riskiest
 # step failed.
-code="$(api -X POST "$FINALIZE_URL")"
+res="$(api -X POST "$FINALIZE_URL")"
+code="${res% *}"; rc="${res#* }"
 cp "$RESP_FILE" "$RESULT_FILE"
-case "$code" in
-    2??) ;;
-    401) token_rejected ;;
-    *)
-        echo "ERROR: finalize request failed (HTTP $code):" >&2
-        cat "$RESULT_FILE" >&2 || true
-        echo >&2
-        exit 6 ;;
-esac
+[ "$code" != 401 ] || auth_rejected
+if [[ "$code" == 2?? ]]; then
+    [ "$rc" = 0 ] || finalize_unknown "HTTP $code, but the reply did not arrive intact (curl exit $rc)"
+elif [ "$code" = 000 ]; then
+    finalize_unknown "no reply from the server (curl exit $rc)"
+elif [ "$(reply_kind)" = error ]; then
+    # Oduflow's own refusal: the reason is definite.
+    echo "ERROR: finalize failed (HTTP $code): $(server_error)" >&2
+    exit 6
+else
+    # A gateway timeout (504, 524) or a proxy page says nothing about the
+    # restore still running behind it.
+    finalize_unknown "HTTP $code from something in front of Oduflow: $(server_error)"
+fi
 
 python3 -c 'import sys,json
 raw = open(sys.argv[1], "rb").read().decode("utf-8", "replace")

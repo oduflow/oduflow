@@ -119,8 +119,10 @@ single-purpose token** minted by a dashboard button, not the UI password.
   timeout to arrive. An expired token is no longer deleted on first sight:
   that turned the client's retries into "unknown token" 404s that looked like a
   routing problem. Token rejections answer 401, so the client stops retrying
-  and tells the user to generate a new command for the same template, which
-  resumes from what is staged.
+  and tells the user to generate a new command for the same template with the
+  same options, which resumes from what is staged. A completed finalize uses
+  its token up, so an "unknown" token, or a finalize whose reply was lost, is
+  sent to the Templates tab first rather than into a full re-import.
 
 ## History
 

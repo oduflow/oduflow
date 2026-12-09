@@ -65,6 +65,23 @@ def test_malformed_and_unknown_tokens_raise_not_found(tmp_path):
         import_tokens.load_token(settings, "a" * 24)
 
 
+def test_only_an_expired_token_is_reported_as_expired(tmp_path):
+    # import-odoo.sh tells the two 401s apart by the word "expired": an expired
+    # token resumes with a new one, while an unknown one may have been used up
+    # by a finalize that already published the template.
+    team = _team(tmp_path)
+    settings = _settings(team)
+    with pytest.raises(import_tokens.InvalidImportTokenError) as unknown:
+        import_tokens.load_token(settings, "a" * 24)
+    assert "expired" not in str(unknown.value).lower()
+    rec = import_tokens.create_token(team, "tpl")
+    import_tokens.invalidate(team, rec["token"])
+    with pytest.raises(import_tokens.InvalidImportTokenError) as used_up:
+        import_tokens.load_token(settings, rec["token"])
+    assert "expired" not in str(used_up.value).lower()
+    assert "expired" in import_tokens.EXPIRED_MESSAGE
+
+
 def test_expired_token_keeps_answering_expired(tmp_path):
     # Regression (#412): the first expired request deleted the token, so the
     # client's retries got "unknown token" (404), which reads like a routing

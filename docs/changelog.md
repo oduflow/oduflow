@@ -4,7 +4,7 @@
 
 ### Bug Fixes
 
-- **Finish large Odoo.sh imports in one run** — the import token used to expire 15 minutes after it was generated, even while the upload was running, so a large filestore failed mid-transfer with 400 and then 404. The 15 minutes now count only time without requests, up to 24 hours in total. If a token does expire, the importer says so, does not retry with it, and explains how to continue with a new command for the same template. The import resumes from the parts already uploaded. (#412)
+- **Finish large Odoo.sh imports in one run** — the import token used to expire 15 minutes after it was generated, even while the upload was running, so a large filestore failed mid-transfer with 400 and then 404. The 15 minutes now count only time without requests, up to 24 hours in total. If a token does expire, the importer says so, does not retry with it, and explains how to continue with a new command for the same template and the same options. The import resumes from the parts already uploaded. When the outcome is uncertain — an unknown token, or a finalize reply lost on the way — the importer asks you to check the Templates tab first, so a finished import is not run again. A reply cut off after HTTP 2xx is no longer taken as success, and a 401 from a proxy in front of Oduflow is no longer blamed on the token. (#412)
 
 ## v1.96.0
 

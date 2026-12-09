@@ -6824,7 +6824,11 @@ moves that deadline 15 minutes forward, so an import that keeps sending data
 can take longer; no token stays valid more than 24 hours after it was minted.
 An expired or unknown token gets `401` with the reason in `error`, and an
 expired one keeps answering "expired" rather than "unknown". Upload progress is
-kept on the server, so a new token for the same template resumes the import.
+kept on the server, so a new token for the same template, minted with the same
+options (`with_*`, `without_filestore`, `addon_error_policy`), resumes the
+import. A successful finalize uses its token up and clears the staged upload,
+so "unknown" after a lost finalize reply usually means the template is already
+published: the client then points to the Templates tab before a new token.
 See [Template Management](templates.md) for the supported import workflow.
 
 ## Services, PostgreSQL databases, presets, and volumes
