@@ -3,7 +3,7 @@
 **Status:** Adopted (still in force)
 **Type:** Architecture / Capability
 **First introduced:** `import-from-odoosh` branch (2026-07-02)
-**Key code today:** `import_tokens.py` (short-lived upload tokens), `web_ui.py` (`/import-odoo.sh` + `/api/templates/import/*` ingest endpoints, `import-token` mint), `docker_ops/system_ops.py` (`finalize_imported_template`, `extract_filestore_tar`, reusing `reload_template`), `templates/import-odoo.sh` (the client), dashboard "Import from Odoo.sh" button
+**Key code today:** `import_tokens.py` (upload tokens with an idle timeout), `web_ui.py` (`/import-odoo.sh` + `/api/templates/import/*` ingest endpoints, `import-token` mint), `docker_ops/system_ops.py` (`finalize_imported_template`, `extract_filestore_tar`, reusing `reload_template`), `templates/import-odoo.sh` (the client), dashboard "Import from Odoo.sh" button
 
 ## Context
 
@@ -41,10 +41,13 @@ single-purpose token** minted by a dashboard button, not the UI password.
 ## How it works (macro)
 
 - **Token.** The dashboard "Import from Odoo.sh" button calls a UI-authed
-  endpoint that mints a random token (15 min TTL) bound to the target template
-  name and returns a ready-to-paste command. The token is one JSON file per
-  team carrying only auth + the target template; it is deleted on finalize or
-  expiry. A stale token left in terminal scrollback is inert.
+  endpoint that mints a random token bound to the target template name and
+  returns a ready-to-paste command. The token is one JSON file per team
+  carrying only auth + the target template. It expires after 15 minutes
+  without use; every accepted ingest request (and the end of each upload body)
+  moves that deadline forward, up to 24 hours after minting. It is deleted on
+  finalize, or once past its 24-hour limit. A stale token left in terminal
+  scrollback is inert.
 - **Staging directory + atomic swap.** Uploads land in
   `<team>/import_staging/<template>/`, never in the live template. Each
   filestore chunk is extracted into a temp sibling and renamed into staging
@@ -103,6 +106,22 @@ single-purpose token** minted by a dashboard button, not the UI password.
   password (`/import-odoo.sh`, `/api/templates/import/`); they are gated instead
   by the expiring token, and the mint endpoint stays authed.
 
+## Evolution
+
+- **Idle timeout instead of a fixed lifetime (#412).** The token first expired
+  15 minutes after minting, however actively it was used. A 10.9 GB filestore
+  takes over an hour on a typical Odoo.sh uplink, so every run died mid-upload
+  and needed a freshly minted token four or five times. The 15 minutes now
+  bound *idle* time only — the property that matters for a token left in
+  scrollback — and a 24-hour absolute limit caps a leaked token that is being
+  used. Requests are extended at their end too, because the token is checked
+  when a request starts and a single large chunk can take longer than the idle
+  timeout to arrive. An expired token is no longer deleted on first sight:
+  that turned the client's retries into "unknown token" 404s that looked like a
+  routing problem. Token rejections answer 401, so the client stops retrying
+  and tells the user to generate a new command for the same template, which
+  resumes from what is staged.
+
 ## History
 
 - `import-from-odoosh` (2026-07-02) — push-based Odoo.sh import: `import_tokens`
@@ -115,3 +134,6 @@ single-purpose token** minted by a dashboard button, not the UI password.
   unpromoted and keep the live filestore. Resume counts the live filestore only
   when finalize actually promoted one (a separate marker beside `.promoted`), so
   a retry with the full upload never mistakes a kept filestore for its own.
+- `sliding-import-token-expiry` (2026-12-09, #412) — sliding token expiry: 15 minutes idle, 24 hours
+  absolute; expired tokens keep answering "expired"; token rejections are 401
+  and the client explains how to resume with a new token.

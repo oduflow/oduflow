@@ -26,6 +26,9 @@ pytestmark = pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash
 # Answers the importer's requests: /status reports the manifest and dump as
 # already uploaded (so no dd-based dump upload runs), /finalize succeeds, and
 # streamed bodies (-T -) are captured. Every call is logged as a JSON argv line.
+# $CURL_STATUS maps URL substrings to an HTTP status for matching requests: 401
+# answers like the server for an expired token. The status goes to stdout for
+# -w '%{http_code}'.
 _CURL_STUB = """\
 import json, os, sys
 from pathlib import Path
@@ -38,19 +41,36 @@ url = next((a for a in args if a.startswith("http")), "")
 out = args[args.index("-o") + 1] if "-o" in args else None
 if "-T" in args:
     log_path.with_suffix(f".{request_id}.body").write_bytes(sys.stdin.buffer.read())
-if url.endswith("/api/templates/import/status"):
-    body = {"ok": True, "progress": json.loads(os.environ["IMPORT_PROGRESS"])}
+code = next(
+    (c for part, c in json.loads(os.environ.get("CURL_STATUS") or "{}").items()
+     if part in url),
+    200,
+)
+if code == 401:
+    body = {"ok": False, "error": "Import token has expired: it was not used for 15 minutes."}
+elif code != 200:
+    body = {"ok": False, "error": "Bad gateway"}
+elif url.endswith("/api/templates/import/status"):
+    body = {
+        "ok": True,
+        "template_name": "acme",
+        "progress": json.loads(os.environ["IMPORT_PROGRESS"]),
+    }
 elif "/api/templates/import/finalize" in url:
     filestore = "kept" if "without_filestore=1" in url else "imported"
     body = {
         "ok": True,
         "result": {"template_name": "acme", "template_db": "db", "filestore": filestore},
     }
+elif "/api/templates/import/" in url:
+    body = {"ok": True}
 else:
     body = None
 if body is not None and out:
     with open(out, "w") as f:
         json.dump(body, f)
+if "-w" in args:
+    sys.stdout.write(str(code))
 """
 
 # The importer runs on Linux and reads byte ranges with GNU dd. Elsewhere, stand
@@ -116,11 +136,13 @@ def _run(
     script=SCRIPT,
     portable_dd=False,
     find_stub=None,
+    http_status=None,
 ):
     stub_dir = tmp_path / "bin"
     stub_dir.mkdir(parents=True)
     _stub(stub_dir / "curl", f"#!{sys.executable}\n{_CURL_STUB}")
     _stub(stub_dir / "ps", "#!/bin/sh\necho 'Odoo.sh production build'\n")
+    _stub(stub_dir / "sleep", "#!/bin/sh\nexit 0\n")
     if portable_dd or not _HAS_GNU_DD:
         _stub(stub_dir / "dd", f"#!{sys.executable}\n{_DD_STUB}")
     if find_stub:
@@ -135,6 +157,7 @@ def _run(
         "IMPORT_PROGRESS": json.dumps(
             {"manifest": True, "dump": True} if progress is None else progress
         ),
+        "CURL_STATUS": json.dumps(http_status or {}),
     }
     proc = subprocess.run(
         ["bash", str(script), "--server", "https://srv", "--token", "tok", *flags],
@@ -244,9 +267,102 @@ def test_help_prints_the_whole_header_and_nothing_else(tmp_path):
     assert proc.returncode == 0, proc.stderr
     lines = proc.stdout.splitlines()
     assert "--without-filestore" in proc.stdout
-    assert lines[-1] == "dashboard and is valid for 15 minutes."
+    assert (
+        lines[-1]
+        == "the same template: the import resumes from the parts already uploaded."
+    )
     assert not any(line.startswith("!") for line in lines)  # no shebang
     assert urls == []
+
+
+def _assert_new_token_instructions(proc):
+    assert proc.returncode == 4, proc.stderr
+    assert "no longer accepts this import token" in proc.stderr
+    assert "Import token has expired" in proc.stderr  # the server's own reason
+    assert "generate a new command for the same template ('acme')" in proc.stderr
+    assert "It skips what is already uploaded." in proc.stderr
+    assert "Re-run the same command" not in proc.stderr
+
+
+def test_expired_token_mid_filestore_asks_for_a_new_token(tmp_path):
+    # #412: a 401 is not retried with the same token, and the user is told how
+    # to continue instead of "re-run the same command".
+    home = _home(tmp_path, with_filestore=True)
+
+    proc, urls = _run(tmp_path, home, http_status={"/filestore?chunk=": 401})
+
+    _assert_new_token_instructions(proc)
+    assert [u for u in urls if "/filestore?chunk=" in u] == [
+        "https://srv/api/templates/import/filestore?chunk=ab"
+    ]
+    assert not any("/finalize" in u for u in urls)
+
+
+def test_expired_token_at_start_asks_for_a_new_token(tmp_path):
+    home = _home(tmp_path, with_filestore=True)
+
+    proc, urls = _run(tmp_path, home, http_status={"/status": 401})
+
+    assert proc.returncode == 4, proc.stderr
+    assert "no longer accepts this import token" in proc.stderr
+    assert "generate a new command for the same template." in proc.stderr
+    assert [u for u in urls if "/api/" in u] == [
+        "https://srv/api/templates/import/status"
+    ]
+
+
+def test_expired_token_mid_dump_asks_for_a_new_token(tmp_path):
+    home = _home(tmp_path, with_filestore=False)
+
+    proc, urls = _run(
+        tmp_path,
+        home,
+        "--without-filestore",
+        progress={"manifest": True},
+        http_status={"/dump?": 401},
+    )
+
+    _assert_new_token_instructions(proc)
+    assert len([u for u in urls if "/dump?" in u]) == 1
+
+
+def test_expired_token_mid_addon_removes_the_temporary_tar(tmp_path):
+    home = _home(tmp_path, with_filestore=False)
+    enterprise = home / "src" / "enterprise" / "web_studio"
+    enterprise.mkdir(parents=True)
+    (enterprise / "__manifest__.py").write_text("{}")
+
+    proc, urls = _run(
+        tmp_path,
+        home,
+        "--without-filestore",
+        "--with-enterprise",
+        http_status={"/addon?": 401},
+    )
+
+    _assert_new_token_instructions(proc)
+    assert any("/addon?" in u for u in urls)
+    assert not list(home.glob(".oduflow-addon-*"))
+
+
+def test_expired_token_at_finalize_asks_for_a_new_token(tmp_path):
+    home = _home(tmp_path, with_filestore=True)
+
+    proc, _ = _run(tmp_path, home, http_status={"/finalize": 401})
+
+    _assert_new_token_instructions(proc)
+
+
+def test_transient_upload_failure_is_retried_then_explained(tmp_path):
+    home = _home(tmp_path, with_filestore=True)
+
+    proc, urls = _run(tmp_path, home, http_status={"/filestore?chunk=": 502})
+
+    assert proc.returncode == 5, proc.stderr
+    assert len([u for u in urls if "/filestore?chunk=" in u]) == 3
+    assert "filestore chunk 'ab': HTTP 502: Bad gateway" in proc.stderr
+    assert "Re-run the same command to resume." in proc.stderr
+    assert "generate a new command for the same" in proc.stderr
 
 
 def _uploaded(urls):

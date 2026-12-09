@@ -27,7 +27,10 @@
 #   --without-filestore  upload the manifest and SQL dump but no filestore
 #
 # The --token is minted by the "Import from Odoo.sh" button in the Oduflow
-# dashboard and is valid for 15 minutes.
+# dashboard. It expires after 15 minutes without a request, so start the import
+# within 15 minutes; it then stays valid while the upload keeps sending data, up
+# to 24 hours after it was generated. If it expires, generate a new command for
+# the same template: the import resumes from the parts already uploaded.
 set -euo pipefail
 
 SERVER=""
@@ -101,13 +104,12 @@ API="${SERVER}/api/templates/import"
 # bodies over 100 MB with a 413. 90 MiB per part stays safely under that.
 PART_BYTES=$((90 * 1024 * 1024))
 
-# curl 7.76 added --fail-with-body; Odoo.sh images with older curl still need
-# to run the importer, even though their -f fallback cannot preserve error
-# bodies. Keep the richer diagnostic whenever the installed curl supports it.
-CURL_FAIL=(-f)
-if curl --help all 2>/dev/null | grep -q -- '--fail-with-body'; then
-    CURL_FAIL=(--fail-with-body)
-fi
+STATUS_FILE="$(mktemp)"
+RESULT_FILE="$(mktemp)"
+RESP_FILE="$(mktemp)"
+ADDON_TAR=""  # an addon tar being uploaded; a rejected token exits mid-upload
+trap 'rm -f "$STATUS_FILE" "$RESULT_FILE" "$RESP_FILE" ${ADDON_TAR:+"$ADDON_TAR"}' EXIT
+TEMPLATE_NAME=""  # from the status reply, for the "token expired" hint
 
 # ---- helpers ---------------------------------------------------------------
 
@@ -136,6 +138,57 @@ print(json.dumps({"name": sys.argv[1], "origin_url": sys.argv[2], "branch": sys.
         "$1" "$2" "$3"
 }
 
+api() {  # curl args... -> prints the HTTP status, body lands in $RESP_FILE
+    # Every request to the ingest API goes through here. curl runs without -f
+    # so the status and the server's JSON error both survive on any curl
+    # version; "000" means no response arrived. Never fails: the caller reads
+    # the status (a failing tar in front of it still fails the pipeline).
+    local code
+    : > "$RESP_FILE"
+    code="$(curl -sS -o "$RESP_FILE" -w '%{http_code}' -H "$AUTH" "$@")" || true
+    printf '%s' "${code:-000}"
+}
+
+server_error() {  # the "error" of the last reply, else the start of its body
+    python3 -c 'import json, sys
+raw = open(sys.argv[1], "rb").read().decode("utf-8", "replace")
+try:
+    msg = json.loads(raw).get("error") or raw
+except (ValueError, AttributeError):
+    msg = raw
+print(" ".join(str(msg).split())[:300] or "(empty body)")' "$RESP_FILE" 2>/dev/null || true
+}
+
+token_rejected() {
+    # 401 from the ingest API: the token expired or is unknown. Retrying with
+    # it cannot work, but everything already uploaded stays staged on the
+    # server, so a new token for the same template continues from there.
+    echo >&2
+    echo "ERROR: the server no longer accepts this import token:" >&2
+    echo "       $(server_error)" >&2
+    echo "       A token expires after 15 minutes without a request, and in any" >&2
+    echo "       case 24 hours after it was generated." >&2
+    echo "       What was uploaded so far is kept. To continue the import:" >&2
+    echo "         1. In the Oduflow dashboard, click \"Import from Odoo.sh\" and" >&2
+    echo "            generate a new command for the same template${TEMPLATE_NAME:+ ('$TEMPLATE_NAME')}." >&2
+    echo "         2. Run that new command here. It skips what is already uploaded." >&2
+    exit 4
+}
+
+reply_ok() {  # http_status what -> 0 on success; stops on a rejected token
+    case "$1" in
+        2??) return 0 ;;
+        401) token_rejected ;;
+        000) echo "   $2: no response from the server" >&2 ;;
+        *) echo "   $2: HTTP $1: $(server_error)" >&2 ;;
+    esac
+    return 1
+}
+
+RETRY_HINT="Re-run the same command to resume. If the token has expired by then
+       (15 minutes without a request), generate a new command for the same
+       template in the dashboard instead; it resumes from the same point."
+
 upload_ranges() {  # file url extra_query start_offset [label]
     # POST a local file to `url` in <=PART_BYTES parts, one request each, so no
     # single request exceeds a proxy's body limit. Each part carries
@@ -152,14 +205,17 @@ upload_ranges() {  # file url extra_query start_offset [label]
         [ $((off + len)) -gt "$total" ] && len=$((total - off))
         q="offset=${off}&total=${total}"
         [ -n "$extra" ] && q="${extra}&${q}"
-        local tries=0
+        local tries=0 code
         while :; do
-            if dd if="$file" bs=1048576 iflag=skip_bytes,count_bytes \
-                   skip="$off" count="$len" 2>/dev/null \
-               | curl -fsS -H "$AUTH" -H "Content-Type: application/octet-stream" \
-                      -T - -X POST "${url}?${q}" >/dev/null; then
+            if code="$(dd if="$file" bs=1048576 iflag=skip_bytes,count_bytes \
+                           skip="$off" count="$len" 2>/dev/null \
+                       | api -H "Content-Type: application/octet-stream" \
+                             -T - -X POST "${url}?${q}")" &&
+               [[ "$code" == 2?? ]]; then
                 break
             fi
+            echo >&2  # end the progress line before the failure
+            reply_ok "$code" "$label part at byte $off" || true
             tries=$((tries + 1))
             [ "$tries" -ge 3 ] && return 1
             sleep 2
@@ -178,14 +234,15 @@ upload_ranges() {  # file url extra_query start_offset [label]
 
 echo ">> Importing '$DB' into Oduflow at $SERVER"
 
-STATUS_FILE="$(mktemp)"
-trap 'rm -f "$STATUS_FILE"' EXIT
-if ! curl -sS "${CURL_FAIL[@]}" -H "$AUTH" "${API}/status" -o "$STATUS_FILE" 2>/dev/null; then
-    echo "ERROR: could not reach $SERVER or token is invalid/expired." >&2
-    [ -s "$STATUS_FILE" ] && { echo "       Server said:" >&2; head -c 300 "$STATUS_FILE" >&2; echo >&2; }
-    echo "       Generate a fresh token from the dashboard and retry." >&2
-    exit 4
-fi
+code="$(api "${API}/status")"
+cp "$RESP_FILE" "$STATUS_FILE"
+case "$code" in
+    401) token_rejected ;;
+    000)
+        echo "ERROR: could not reach $SERVER." >&2
+        echo "       Check the --server URL and the network, then retry." >&2
+        exit 4 ;;
+esac
 
 # Hard gate: the status body must be Oduflow's JSON with ok=true. Anything
 # else (a proxy page, a redirect body, an HTML error) means the uploads
@@ -198,6 +255,7 @@ if [ -z "$(json_field "$STATUS_FILE" 'd.get("ok") and 1 or ""')" ]; then
     exit 4
 fi
 
+TEMPLATE_NAME="$(json_field "$STATUS_FILE" 'd.get("template_name") or ""')"
 have_manifest="$(json_field "$STATUS_FILE" 'd.get("progress",{}).get("manifest") and 1 or ""')"
 have_dump="$(json_field "$STATUS_FILE" 'd.get("progress",{}).get("dump") and 1 or ""')"
 have_dump_bytes="$(json_field "$STATUS_FILE" 'str(d.get("progress",{}).get("dump_bytes",0))')"
@@ -226,8 +284,13 @@ done
 
 if [ -z "$have_manifest" ]; then
     echo ">> uploading manifest"
-    curl -fsS -H "$AUTH" -H "Content-Type: application/json" \
-        --data-binary @"$MANIFEST" -X POST "${API}/manifest" >/dev/null
+    code="$(api -H "Content-Type: application/json" \
+                --data-binary @"$MANIFEST" -X POST "${API}/manifest")"
+    if ! reply_ok "$code" "manifest"; then
+        echo "ERROR: failed to upload the manifest." >&2
+        echo "       $RETRY_HINT" >&2
+        exit 5
+    fi
 else
     echo ">> manifest already uploaded, skipping"
 fi
@@ -241,7 +304,7 @@ if [ -z "$have_dump" ]; then
     # 100 MB); resumes from what the server already has.
     if ! upload_ranges "$SQL_GZ" "${API}/dump" "" "$have_dump_bytes" "dump"; then
         echo "ERROR: failed to upload SQL dump after retries." >&2
-        echo "       Re-run the same command to resume." >&2
+        echo "       $RETRY_HINT" >&2
         exit 5
     fi
 else
@@ -268,15 +331,19 @@ progress() {  # done total label
 }
 
 upload_chunk() {  # name
-    local c="$1" tries=0
+    local c="$1" tries=0 code
     while :; do
         # -T - streams the tar as it is produced (chunked transfer encoding);
-        # --data-binary @- would buffer the whole chunk in RAM first.
-        if tar -C "$FS" -cf - "$c" \
-            | curl -fsS -H "$AUTH" -H "Content-Type: application/x-tar" \
-                   -T - -X POST "${API}/filestore?chunk=${c}" >/dev/null; then
+        # --data-binary @- would buffer the whole chunk in RAM first. A tar
+        # failure fails the pipeline: a truncated chunk is never accepted.
+        if code="$(tar -C "$FS" -cf - "$c" \
+                   | api -H "Content-Type: application/x-tar" \
+                         -T - -X POST "${API}/filestore?chunk=${c}")" &&
+           [[ "$code" == 2?? ]]; then
             return 0
         fi
+        echo >&2  # end the progress line before the failure
+        reply_ok "$code" "filestore chunk '$c'" || true
         tries=$((tries + 1))
         [ "$tries" -ge 3 ] && return 1
         sleep 2
@@ -310,7 +377,7 @@ upload_filestore() {
         if ! upload_chunk "$c"; then
             echo >&2
             echo "ERROR: failed to upload filestore chunk '$c' after retries." >&2
-            echo "       Re-run the same command to resume from here." >&2
+            echo "       $RETRY_HINT" >&2
             exit 5
         fi
         done_bytes=$((done_bytes + $(dir_bytes "$FS/$c")))
@@ -380,21 +447,24 @@ upload_addon_files() {  # path name branch category
     local base parent tmptar rc
     base="$(basename "$path")"; parent="$(dirname "$path")"
     tmptar="$(mktemp "$HOME/.oduflow-addon-XXXXXX.tar")"
+    ADDON_TAR="$tmptar"
     if ! tar --exclude='.git' -C "$parent" -cf "$tmptar" "$base"; then
-        rm -f "$tmptar"; return 1
+        rm -f "$tmptar"; ADDON_TAR=""; return 1
     fi
     upload_ranges "$tmptar" "${API}/addon" \
         "name=$(urlencode "$name")&branch=$(urlencode "$branch")&category=$(urlencode "$cat")" \
         0 "addon ${name}"
     rc=$?
-    rm -f "$tmptar"
+    rm -f "$tmptar"; ADDON_TAR=""
     return "$rc"
 }
 
 announce_addon_remote() {  # name origin branch
-    curl -fsS -H "$AUTH" -H "Content-Type: application/json" \
-        --data-binary "$(addon_remote_json "$1" "$2" "$3")" \
-        -X POST "${API}/addon-remote" >/dev/null
+    local code
+    code="$(api -H "Content-Type: application/json" \
+                --data-binary "$(addon_remote_json "$1" "$2" "$3")" \
+                -X POST "${API}/addon-remote")"
+    reply_ok "$code" "extra '$1'"
 }
 
 MISSING_ADDONS=()    # requested addons that could not be found
@@ -595,18 +665,21 @@ fi
 # ---- finalize --------------------------------------------------------------
 
 echo ">> finalizing (restoring database — this can take a few minutes)…"
-RESULT_FILE="$(mktemp)"
-trap 'rm -f "$STATUS_FILE" "$RESULT_FILE"' EXIT
 FINALIZE_URL="${API}/finalize"
 [ "$WITHOUT_FILESTORE" = 1 ] && FINALIZE_URL="${FINALIZE_URL}?without_filestore=1"
-# --fail-with-body keeps the server's error body on HTTP >= 400 (plain -f
-# would discard it, hiding the reason the riskiest step failed).
-if ! curl -sS "${CURL_FAIL[@]}" -H "$AUTH" -X POST "$FINALIZE_URL" -o "$RESULT_FILE"; then
-    echo "ERROR: finalize request failed:" >&2
-    cat "$RESULT_FILE" >&2 || true
-    echo >&2
-    exit 6
-fi
+# The server's error body is kept on HTTP >= 400: it explains why the riskiest
+# step failed.
+code="$(api -X POST "$FINALIZE_URL")"
+cp "$RESP_FILE" "$RESULT_FILE"
+case "$code" in
+    2??) ;;
+    401) token_rejected ;;
+    *)
+        echo "ERROR: finalize request failed (HTTP $code):" >&2
+        cat "$RESULT_FILE" >&2 || true
+        echo >&2
+        exit 6 ;;
+esac
 
 python3 -c 'import sys,json
 raw = open(sys.argv[1], "rb").read().decode("utf-8", "replace")

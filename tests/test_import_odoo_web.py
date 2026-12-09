@@ -25,6 +25,7 @@ from test_import_odoo_script import (
     _uploaded,
 )
 
+from oduflow import import_tokens
 from oduflow.docker_ops import system_ops
 from oduflow.extra_addons import resolve_extra_addons_path
 from oduflow.locking import LockManager
@@ -258,7 +259,7 @@ def test_import_script_served(tmp_path):
     assert "PGDATABASE" in r.text
     assert "backup.daily" in r.text
     assert "finalize" in r.text
-    assert "curl --help all" in r.text
+    assert "%{http_code}" in r.text
     assert "urllib.parse.quote" in r.text
     assert "Addon warnings" in r.text
 
@@ -383,6 +384,127 @@ def test_resume_survives_a_fresh_token(tmp_path):
     assert st["progress"]["manifest"] is True
     assert st["progress"]["dump"] is True
     assert st["progress"]["filestore_chunks"] == ["00"]
+
+
+class _Clock:
+    """Stands in for the ``time`` module inside ``import_tokens``."""
+
+    def __init__(self, now=1_000_000.0):
+        self.now = now
+
+    def time(self):
+        return self.now
+
+
+_STATUS = "/api/templates/import/status"
+
+
+def _chunk(client, hdr, name):
+    return client.post(
+        f"/api/templates/import/filestore?chunk={name}",
+        headers=hdr,
+        content=_tar_bytes({f"{name}/x": b"y"}),
+    )
+
+
+def test_active_import_outlives_the_idle_timeout(tmp_path):
+    """#412: an upload that keeps sending data is not cut off at 15 minutes."""
+    clock = _Clock()
+    with patch.object(import_tokens, "time", clock):
+        client, _s, _t = _client(tmp_path)
+        token, minted = _mint(client)
+        hdr = {"Authorization": f"Bearer {token}"}
+        assert minted["expires_at"] == clock.now + 15 * 60
+        assert minted["max_expires_at"] == clock.now + 24 * 60 * 60
+
+        for i in range(8):  # a chunk every 10 minutes, 80 minutes in all
+            clock.now += 10 * 60
+            r = _chunk(client, hdr, f"{i:02x}")
+            assert r.status_code == 200, r.text
+
+        st = client.get(_STATUS, headers=hdr)
+    assert st.status_code == 200, st.text
+    assert st.json()["expires_at"] == clock.now + 15 * 60
+    assert len(st.json()["progress"]["filestore_chunks"]) == 8
+
+
+def test_a_chunk_slower_than_the_idle_timeout_keeps_the_token(tmp_path):
+    # The token is checked when a request starts. A chunk whose body takes
+    # 20 minutes to arrive must not leave the next request with a dead token.
+    clock = _Clock()
+    extract = system_ops.extract_filestore_chunk
+
+    def slow_extract(*args, **kwargs):
+        clock.now += 20 * 60
+        return extract(*args, **kwargs)
+
+    with (
+        patch.object(import_tokens, "time", clock),
+        patch.object(system_ops, "extract_filestore_chunk", slow_extract),
+    ):
+        client, _s, _t = _client(tmp_path)
+        token, _ = _mint(client)
+        hdr = {"Authorization": f"Bearer {token}"}
+        assert _chunk(client, hdr, "00").status_code == 200
+        clock.now += 60
+        r = _chunk(client, hdr, "01")
+    assert r.status_code == 200, r.text
+
+
+def test_an_idle_token_expires_and_a_new_one_resumes(tmp_path):
+    clock = _Clock()
+    with patch.object(import_tokens, "time", clock):
+        client, _s, _t = _client(tmp_path)
+        token, _ = _mint(client)
+        hdr = {"Authorization": f"Bearer {token}"}
+        assert _chunk(client, hdr, "00").status_code == 200
+
+        clock.now += 15 * 60 + 1
+        # The client's retries keep hearing "expired" (401), never the
+        # "unknown token" 404 that looked like a routing problem.
+        for _ in range(3):
+            r = _chunk(client, hdr, "01")
+            assert r.status_code == 401
+            assert "expired" in r.json()["error"]
+            assert "Generate a new one from the dashboard" in r.json()["error"]
+
+        token_b, _ = _mint(client)  # the same template
+        hdr_b = {"Authorization": f"Bearer {token_b}"}
+        st = client.get(_STATUS, headers=hdr_b)
+        assert st.status_code == 200, st.text
+        assert st.json()["progress"]["filestore_chunks"] == ["00"]
+        assert _chunk(client, hdr_b, "01").status_code == 200
+        # The old token still answers "expired" after the new mint.
+        assert client.get(_STATUS, headers=hdr).status_code == 401
+
+
+def test_an_unused_token_still_expires_after_15_minutes(tmp_path):
+    clock = _Clock()
+    with patch.object(import_tokens, "time", clock):
+        client, _s, _t = _client(tmp_path)
+        token, _ = _mint(client)
+        clock.now += 15 * 60 + 1
+        r = client.get(_STATUS, headers={"Authorization": f"Bearer {token}"})
+    assert r.status_code == 401
+    assert "expired" in r.json()["error"]
+
+
+def test_activity_cannot_keep_a_token_past_24_hours(tmp_path):
+    clock = _Clock()
+    with patch.object(import_tokens, "time", clock):
+        client, _s, _t = _client(tmp_path)
+        token, _ = _mint(client)
+        hdr = {"Authorization": f"Bearer {token}"}
+        start = clock.now
+        while True:
+            clock.now += 14 * 60
+            r = client.get(_STATUS, headers=hdr)
+            if clock.now - start <= 24 * 60 * 60:
+                assert r.status_code == 200, (clock.now - start, r.text)
+            else:
+                assert r.status_code == 401
+                assert "expired" in r.json()["error"]
+                break
 
 
 def test_finalize_requires_manifest_and_dump(tmp_path):
@@ -859,13 +981,14 @@ def test_import_paths_do_not_bypass_auth_for_sibling_routes(tmp_path):
     r = client.post("/api/templates/import/delete")
     assert r.status_code == 401
 
-    # The token-authed ingest endpoint stays reachable without Basic auth
-    # (404 = unknown token, i.e. it got past the auth middleware).
+    # The token-authed ingest endpoint stays reachable without Basic auth: the
+    # unknown-token answer comes from the endpoint, not the auth middleware.
     r = client.get(
         "/api/templates/import/status",
         headers={"Authorization": "Bearer " + "a" * 24},
     )
-    assert r.status_code == 404
+    assert r.status_code == 401
+    assert r.json()["error"] == "Invalid or unknown import token."
 
     # Minting a token still requires the UI login.
     r = client.post("/api/templates/import-token", json={"template_name": "x"})
