@@ -364,17 +364,19 @@ def assess(
         "always",
     } or "wal-archive.sh" not in archiver.get("archive_command", ""):
         status, detail = "error", "Managed WAL archive command is not active"
-    elif sample["ready_count"] and stalled_for >= settings.wal_stall_after:
-        status, detail = "error", _STALLED
-    elif sample["ready_count"] and (
-        stalled_for >= settings.wal_warn_after
-        or sample["oldest_ready_seconds"] >= settings.wal_stall_after
-    ):
-        status, detail = "warn", "WAL archive backlog needs attention"
-    elif sample["ready_count"] and sample.get("last_attempt", {}).get("exit_code"):
-        status, detail = "warn", _UPLOAD_FAILED
-    # A growing queue is a symptom: it raises the severity, but must not hide a
-    # cause that is already known.
+    elif sample["ready_count"]:
+        # The age and size of the queue are symptoms: they raise the severity,
+        # but must not hide a cause that is already known.
+        if stalled_for >= settings.wal_stall_after:
+            status, detail = "error", _STALLED
+        elif (
+            stalled_for >= settings.wal_warn_after
+            or sample["oldest_ready_seconds"] >= settings.wal_stall_after
+        ):
+            status, detail = "warn", "WAL archive backlog needs attention"
+        if sample.get("last_attempt", {}).get("exit_code"):
+            status = "error" if status == "error" else "warn"
+            detail = _UPLOAD_FAILED
     if status in {"ok", "warn", "off"}:
         queue_detail = ""
         if critical_queue:
