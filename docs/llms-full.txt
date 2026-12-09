@@ -1126,6 +1126,9 @@ port_range = [50000, 50100]          # port range for Odoo containers [start, en
 | `[server].allow_insecure_http` | `false` | Serve the `/mcp` endpoint over plain HTTP with **no** authentication. Only enable behind your own authenticating proxy |
 | `[server].trace` | `false` | Enable detailed trace logging for git analysis and environment operations |
 | `[server].disable_telemetry` | `false` | Disable anonymous usage telemetry (see [Telemetry](#telemetry)) |
+| `[server].share_upgrade_experience` | `true` | Let team agents send a saved upgrade experience report with `submit_upgrade_experience`. It is published as a **public** GitHub issue in `oduflow/oduflow` (label `upgrade-experience`) and the tool returns its link. Each revision is sent only by an explicit call. Set to `false` to turn the tool off. Hidden under white label |
+| `[server].agent_feedback` | `true` | Expose `submit_agent_feedback`, which lets coding agents report friction with the Oduflow MCP tools. Each note is published as a **public** GitHub issue in `oduflow/oduflow` (label `agent-feedback`) and the tool returns its link. Set to `false` to turn the tool off. Hidden under white label |
+| `[server].beads_auto_install` | `true` | When no Beads (`bd`) is installed, download the latest stable release from GitHub into `<data_dir>/tools` the first time an upgrade project needs it. Set to `false` on servers without internet access and install `bd` by hand |
 
 ### Server settings console
 
@@ -6965,6 +6968,15 @@ semantics.
 | `GET`, `POST` | `/oduflow-connect?token=` | Environment-host login handoff; sets Odoo `session_id` and redirects to `/web`. A `connect_link` token is redeemed by the `POST` (token in the form body) that the `GET` page makes |
 | `GET` | `/favicon.ico`, `/logo.png`, `/static/{filename}` | Packaged dashboard assets |
 
+## Upgrades
+
+| Method | Endpoint | Result |
+|---|---|---|
+| GET | `/api/upgrades` | Projects visible to the authenticated team |
+| POST | `/api/upgrades` | Create a project from JSON fields `template` and integer `target` |
+| GET | `/api/upgrades/{upgrade_id}` | Tasks, linked attempts, project status, artifacts and journal |
+| GET | `/api/upgrades/{upgrade_id}/runs/{attempt_id}` | Attempt state and latest execution output |
+
 ---
 
 # MCP Tools Reference
@@ -7204,7 +7216,8 @@ end to end.
 
     [`get_agent_instructions`](#get_agent_instructions)&nbsp;·
     [`get_odoo_development_guide`](#get_odoo_development_guide)&nbsp;·
-    [`report_issue`](#report_issue)
+    [`report_issue`](#report_issue)&nbsp;·
+    [`submit_agent_feedback`](#submit_agent_feedback)
 
 </div>
 
@@ -10578,6 +10591,36 @@ routing mode are attached automatically.
     No hostnames, repository URLs, branch or database names, credentials, or
     customer data in the text.
 
+### `submit_agent_feedback`
+
+Report friction with the Oduflow MCP tools themselves once a task is finished.
+Unlike `report_issue`, the agent sends it directly: oduflow.dev publishes the
+note as a **public** GitHub issue in `oduflow/oduflow` (label
+`agent-feedback`) and the tool returns the issue link, which the agent passes
+to the user for review. If GitHub is unavailable the note is queued; calling
+again with the same arguments returns the link without creating a second
+issue. The text is scrubbed of hosts, paths, e-mails, tokens and environment
+names before it leaves the server.
+
+On by default; set `[server] agent_feedback = false` to remove the tool.
+Hidden under white label.
+
+**Parameters**
+
+`category`
+:   *str · required* — One of `friction`, `missing_tool`, `unclear_error`, `docs`.
+
+`tools`
+:   *str · required* — Oduflow tool names involved, comma-separated.
+
+`suggestion`
+:   *str · required* — One short paragraph in English (at most 2000 characters), whatever language the agent uses with the user: what happened and what would have helped.
+
+!!! warning "Published publicly"
+    The note is readable by anyone. Never include names of people, companies,
+    branches, environments, databases or modules, hostnames, paths,
+    repositories, credentials, code or business data.
+
 ---
 
 The exact current signature and defaults for every tool are also available from
@@ -10585,6 +10628,74 @@ The exact current signature and defaults for every tool are also available from
 workflow and disaster-recovery consequences are covered in
 [Production Hosting](production.md); the CLI equivalents are in the
 [CLI Reference](cli.md).
+
+## Major-version upgrades
+
+The **Upgrades** dashboard and MCP share a team-owned directory under
+`<team data>/upgrades/<id>`. Tasks live in Beads (`bd`) 1.3.0 or newer with
+its embedded Dolt store. The official Docker image ships the latest stable
+`bd` release. Elsewhere Oduflow looks for `ODUFLOW_BEADS_BIN`, then `bd` on
+PATH, then a copy under `<data_dir>/tools/beads/<version>/`. If none is found,
+the first upgrade operation downloads the latest stable release for the
+server's OS and CPU from GitHub, checks it against the release's
+`checksums.txt` and caches it there. Later calls do not contact GitHub; delete
+the cached directory to pick up a newer release. On servers without internet
+access, set `[server] beads_auto_install = false` and install `bd` by hand.
+
+Before handing out an upgrade copy, Oduflow deactivates every outgoing and
+incoming mail server and every payment provider in it (`active = false`;
+payment providers before Odoo 20 have no `active` field and are set to
+`state = 'disabled'`) and unpublishes the providers. `run_db_query` on a
+prepared copy shows this neutralized data. The detached runner repeats this before the migration
+and again after it, before `checks/verify.py` runs. A copy kept after a
+verified upgrade therefore has mail and payments switched off.
+
+| Tool | Purpose |
+|---|---|
+| `create_upgrade` | Select a named template and target major. The target must be the next major after the template's (one major per project; chain projects through a template saved from the verified copy). Scan the source and target checkouts and create Beads tasks before allocating an environment. The default target branch is <major>.0. |
+| `list_upgrades` | Find project IDs for the current team. |
+| `get_upgrade` | Read project status, tasks, environment IDs, saved artifacts and events. |
+| `get_upgrade_guide` | Look up historical model and module mappings by source/target pair. Optionally supply a module or model name to filter mappings. |
+| `upgrade_task` | Create tasks, record dependencies, claim, heartbeat, reclaim expired claims, comment, block and close tasks in Beads. Reclaim releases the expired assignment. Claim it with your own actor name. |
+| `upgrade_artifact` | Save or read the project's AGENTS.md, decisions, SQL notes, Odoo migration hooks and ORM checks. |
+| `upgrade_mappings` | Read team knowledge for this version pair, or share a decision with its module, source project, attempt and observed outcome. |
+| `assess_upgrade` | Repeat source/target checks on a branch and optional extra addons. Read the versioned summary `checks/preflight.json` through upgrade_artifact; each module's findings are in the file its `detail` field names (`checks/preflight/<source|target>/<module>.json`). The report has no size cap; agent-saved artifacts are limited to 1 MB. Set create_tasks=false for report-only mode. |
+| `submit_upgrade_experience` | Send a saved experience report revision to the Oduflow review queue. Requires the server opt-in. Returns delivery status and the receipt on acceptance. |
+| `finalize_upgrade` | After accepting the restored result, clean up archived project attempts. Retains the latest two live copies. Set preview=true to inspect candidates. |
+| `prepare_upgrade` | Supply the target repository branch and any required extra addon branches. Returns a disposable environment for SQL inspection before Odoo loads. |
+| `run_upgrade` | Snapshot scripts and start one detached Odoo update on the prepared attempt. Defaults to all installed modules. |
+| `get_upgrade_run` | Read the attempt status, log tail, image, commit and input hashes. Reconnect using the original attempt ID. |
+
+Use `run_db_query` with the prepared environment name to inspect source records.
+Save global preparation in `pre.py`, phased scripts under
+`migrations/<module>/<target-module-version>/`, and business assertions in
+`checks/verify.py`. The latter runs through the target Odoo shell after a
+successful update. Review its coverage when interpreting the verified status.
+Each attempt keeps its inputs and completed execution log in `runs/<attempt>/`.
+A fresh attempt permits replay after a partial database commit. Use the normal
+environment deletion tool to release a copy once its investigation is complete.
+
+For a completed attempt, pass a byte position in `log_offset` to
+`get_upgrade_run`. Start at zero and pass the returned `next_offset` until it
+reaches `log_size`. Earlier artifact content is available through
+`upgrade_artifact` with its name and the `revision` SHA-256 from the journal.
+
+After a finished attempt, follow `get_upgrade_guide` to save
+`decisions/upgrade-experience.json` through `upgrade_artifact`. Saving validates
+the archived evidence and returns the revision. Empty reports stay local.
+Delivery is on by default; an agent still submits each saved revision
+explicitly. To turn it off, set `[server] share_upgrade_experience = false`
+in the server configuration and restart Oduflow. Under white label the tool
+is hidden. The report's text fields are written in English, whatever
+language the agent uses with the user. A call to
+`submit_upgrade_experience(upgrade_id, revision)` sends only the public
+fields to the website, which publishes them as a **public**
+GitHub issue in `oduflow/oduflow` (label `upgrade-experience`). The result
+carries `issue_url`; the agent passes that link to the user. When GitHub is
+unavailable the result is `queued`: call again with the same revision later to
+get the link. Retry the same revision after a lost response. Inspect
+`experience_delivery` events in `get_upgrade` for the receipt or delivery
+error. Finalization and environment cleanup work offline.
 
 ---
 

@@ -149,6 +149,8 @@ def sweep(settings: Settings, locks: LockManager) -> None:
         records = activity.get_all(team)
 
         for env in envs:
+            if env.get("upgrade_attempt"):
+                continue  # Detached migrations can run for hours without client activity.
             env_name = env["env_name"]
             rec = records.get(env_name, {})
 

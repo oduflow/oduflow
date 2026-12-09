@@ -1562,6 +1562,7 @@
   <button class="tab-btn" data-tab="extra-addons" onclick="switchTab('extra-addons')">Extra Addons</button>
   <button class="tab-btn" data-tab="credentials" onclick="switchTab('credentials')">Credentials</button>
   <button class="tab-btn" data-tab="templates" onclick="switchTab('templates')">Templates</button>
+  <button class="tab-btn" data-tab="upgrades" onclick="switchTab('upgrades')">Upgrades</button>
   <button class="tab-btn" data-tab="agent-guides" onclick="switchTab('agent-guides')">Agent Guides</button>
 </div>
 
@@ -1593,6 +1594,17 @@
   </div>
   <div id="prod-wal" class="env-card" aria-live="polite">Loading PostgreSQL WAL status…</div>
   <div id="prod-list"></div>
+</div>
+
+<div id="tab-upgrades" class="tab-content">
+  <form id="upgrade-form" class="tab-toolbar">
+    <label>Source template <select name="template" required></select></label>
+    <label>Target Odoo <input name="target" type="number" min="15" max="20" value="20" required></label>
+    <button class="btn-create" type="submit">Create upgrade</button>
+    <button class="btn" type="button" onclick="loadUpgrades()">Refresh</button>
+  </form>
+  <div id="upgrade-projects" class="tab-toolbar" aria-label="Upgrade projects"></div>
+  <section id="upgrade-detail" class="env-card" aria-live="polite"></section>
 </div>
 
 <div id="tab-templates" class="tab-content">
@@ -5625,6 +5637,7 @@ function switchTab(name) {
   });
   if (name === 'production') loadProductions();
   if (name === 'templates') loadTemplates();
+  if (name === 'upgrades') loadUpgrades();
   if (name === 'services') loadServices();
   if (name === 'databases') loadServiceDatabases();
   if (name === 'volumes') loadVolumes();
@@ -5632,6 +5645,100 @@ function switchTab(name) {
   if (name === 'extra-addons') loadExtraRepos();
   if (name === 'credentials') { loadCredentials(); loadSshKey(); loadSecrets(); }
 }
+
+let selectedUpgrade = '';
+async function upgradeRequest(url, options) {
+  const result = await readResult(await fetch(url, options));
+  if (!result.ok) throw new Error(result.error || 'Upgrade request failed');
+  return result;
+}
+async function loadUpgrades() {
+  const list = document.getElementById('upgrade-projects');
+  const detail = document.getElementById('upgrade-detail');
+  try {
+    const [data, templates] = await Promise.all([upgradeRequest('/api/upgrades'), upgradeRequest('/api/templates')]);
+    const select = document.querySelector('#upgrade-form select');
+    const previous = select.value;
+    select.replaceChildren(...templates.templates.map(t => new Option(t.template_name, t.template_name)));
+    if (Array.from(select.options).some(o => o.value === previous)) select.value = previous;
+    list.replaceChildren();
+    for (const project of data.projects) {
+      const button = document.createElement('button');
+      button.className = 'btn';
+      button.textContent = project.template + ' → ' + project.target + '.0 · ' + project.id;
+      button.onclick = () => showUpgrade(project.id);
+      list.append(button);
+    }
+    if (data.projects.length) await showUpgrade(selectedUpgrade || data.projects[0].id);
+    else detail.textContent = 'No upgrades yet.';
+  } catch (error) { detail.textContent = error.message; }
+}
+async function showUpgrade(id) {
+  selectedUpgrade = id;
+  const detail = document.getElementById('upgrade-detail');
+  detail.textContent = 'Loading upgrade…';
+  try {
+    const {project} = await upgradeRequest('/api/upgrades/' + id);
+    if (selectedUpgrade !== id) return;
+    detail.replaceChildren();
+    function line(tag, text) {
+      const el = document.createElement(tag);
+      el.textContent = text; detail.append(el); return el;
+    }
+    line('h3', project.template + ' → Odoo ' + project.target + '.0');
+    line('p', 'Project status · ' + project.state);
+    line('h4', 'Tasks');
+    if (!project.tasks.length) line('p', 'No tasks yet.');
+    for (const task of project.tasks) line('p', [task.id, task.status, task.assignee, task.title].filter(Boolean).join(' · '));
+    line('h4', 'Attempts');
+    if (!project.runs.length) line('p', 'No attempts yet.');
+    for (const run of project.runs) {
+      const button = line('button', run.env_name + ' · ' + run.state);
+      button.className = 'btn';
+      const output = line('pre', '');
+      output.style.whiteSpace = 'pre-wrap';
+      const page = line('button', 'Read log from start');
+      page.className = 'btn';
+      page.hidden = true;
+      const runUrl = '/api/upgrades/' + id + '/runs/' + run.id;
+      let offset = 0;
+      page.onclick = async () => {
+        try {
+          const {attempt} = await upgradeRequest(runUrl + '?offset=' + offset);
+          output.textContent = attempt.log || 'No output.';
+          offset = attempt.next_offset;
+          page.hidden = offset >= attempt.log_size;
+          page.textContent = 'Read next log page';
+        } catch (error) { output.textContent = error.message; }
+      };
+      button.onclick = async () => {
+        try {
+          const {attempt} = await upgradeRequest(runUrl);
+          offset = 0;
+          page.textContent = 'Read log from start';
+          page.hidden = !attempt.log_size;
+          button.textContent = run.env_name + ' · ' + attempt.state;
+          output.textContent = attempt.log || attempt.reason || 'No output yet.';
+        } catch (error) { output.textContent = error.message; }
+      };
+    }
+    line('h4', 'Journal');
+    for (const event of project.events) line('p', [event.time, event.event, event.attempt, event.name, event.task, event.actor, event.text, event.reason].filter(Boolean).join(' · '));
+  } catch (error) { if (selectedUpgrade === id) detail.textContent = error.message; }
+}
+document.getElementById('upgrade-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  const form = event.target;
+  const button = form.querySelector('[type=submit]');
+  button.disabled = true;
+  try {
+    const {project} = await upgradeRequest('/api/upgrades', {method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({template: form.elements.template.value, target: Number(form.elements.target.value)})});
+    selectedUpgrade = project.id;
+    await loadUpgrades();
+  } catch (error) { showToast(error.message, true); }
+  finally { button.disabled = false; }
+});
 
 async function loadTemplates() {
   try {

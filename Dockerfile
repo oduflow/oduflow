@@ -18,6 +18,18 @@ RUN apt-get update \
 # $BUILDPLATFORM, RUN --mount or COPY --link.
 COPY --from=docker/buildx-bin:0.38.2 /buildx /usr/local/lib/docker/cli-plugins/docker-buildx
 
+# Beads (bd) for upgrade projects. "latest" resolves the newest stable GitHub
+# release at build time; the release workflow passes the resolved version so a
+# new Beads release invalidates this layer in the build cache. The script
+# verifies the archive against the release's checksums.txt and detects the CPU
+# itself, so it also works with the legacy builder (no TARGETARCH).
+ARG BEADS_VERSION=latest
+COPY docker/oduflow/install-beads.py /tmp/install-beads.py
+RUN python3 /tmp/install-beads.py "$BEADS_VERSION" \
+    && rm /tmp/install-beads.py \
+    && chmod 0755 /usr/local/bin/bd \
+    && bd --version
+
 WORKDIR /app
 
 COPY requirements.txt .

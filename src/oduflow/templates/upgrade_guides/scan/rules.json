@@ -1,0 +1,307 @@
+{
+  "upstream": "https://github.com/abdishakurali/odoo-upgrade-check",
+  "revision": "dae1e2e68463cf3cffe764a5f1c4eeec116cc4ea",
+  "rules": [
+    {
+      "id": "V17-ATTRS",
+      "since": 17,
+      "severity": "breaks",
+      "extensions": [
+        ".xml"
+      ],
+      "pattern": "\\sattrs\\s*=\\s*[\"']",
+      "title": "attrs=\"...\" in view XML",
+      "hint": "Rewrite as invisible=\"...\" / readonly=\"...\" / required=\"...\" Python expressions.",
+      "evidence": "https://github.com/odoo/odoo/blob/17.0/odoo/addons/base/models/ir_ui_view.py#L394"
+    },
+    {
+      "id": "V17-STATES-XML",
+      "since": 17,
+      "severity": "breaks",
+      "extensions": [
+        ".xml"
+      ],
+      "pattern": "\\sstates\\s*=\\s*[\"']",
+      "title": "states=\"...\" attribute in view XML",
+      "hint": "Replace with invisible=\"state not in (...)\" on the element.",
+      "evidence": "https://github.com/odoo/odoo/blob/17.0/odoo/addons/base/models/ir_ui_view.py#L394"
+    },
+    {
+      "id": "V17-FIELD-STATES",
+      "since": 17,
+      "severity": "likely breaks",
+      "extensions": [
+        ".py"
+      ],
+      "pattern": "\\bstates\\s*=\\s*\\{",
+      "title": "states={...} on a Python field definition",
+      "hint": "No longer supported; move readonly/required logic into the view (readonly=\"state != 'draft'\").",
+      "evidence": "https://github.com/odoo/odoo/blob/17.0/odoo/fields.py#L540"
+    },
+    {
+      "id": "V17-NAME-GET",
+      "since": 17,
+      "severity": {
+        "17": "likely breaks",
+        "18": "breaks"
+      },
+      "extensions": [
+        ".py"
+      ],
+      "pattern": "\\bdef\\s+name_get\\s*\\(|\\.name_get\\s*\\(",
+      "title": "name_get override or call",
+      "hint": "Override _compute_display_name instead; read display_name instead of calling name_get().",
+      "evidence": "https://github.com/odoo/odoo/blob/17.0/odoo/models.py#L1678-L1712"
+    },
+    {
+      "id": "V17-NAME-SEARCH",
+      "since": 17,
+      "severity": {
+        "17": "likely breaks",
+        "18": "breaks"
+      },
+      "extensions": [
+        ".py"
+      ],
+      "pattern": "\\bdef\\s+_name_search\\s*\\(|\\bname_get_uid\\b",
+      "title": "_name_search override (signature changed in 17, removed in 18)",
+      "hint": "17: new signature (name, domain, operator, limit, order). 18+: implement _search_display_name or set _rec_names_search.",
+      "evidence": "https://github.com/odoo/odoo/blob/16.0/odoo/models.py#L1651"
+    },
+    {
+      "id": "V17-FIELDS-VIEW-GET",
+      "since": 17,
+      "severity": "breaks",
+      "extensions": [
+        ".py"
+      ],
+      "pattern": "\\b_?fields_view_get\\b",
+      "title": "fields_view_get / _fields_view_get",
+      "hint": "Removed in 17. Override get_view / _get_view (or get_views) instead.",
+      "evidence": "https://github.com/odoo/odoo/blob/16.0/odoo/addons/base/models/ir_ui_view.py#L2785-L2792"
+    },
+    {
+      "id": "V17-LEGACY-JS-REQUIRE",
+      "since": 17,
+      "severity": "breaks",
+      "extensions": [
+        ".js"
+      ],
+      "pattern": "require\\(\\s*[\"']web\\.(AbstractField|field_registry|basic_fields|FormController|Session|rpc|ajax)[\"']\\s*\\)",
+      "title": "require() of a legacy web module removed in 17",
+      "hint": "Rewrite as an OWL component / ES module using @web/... imports (field registry, orm/rpc services).",
+      "evidence": "https://github.com/odoo/odoo/blob/16.0/addons/web/static/src/legacy/js/fields/abstract_field.js#L1"
+    },
+    {
+      "id": "V17-ODOO-DEFINE",
+      "since": 17,
+      "severity": "cleanup",
+      "extensions": [
+        ".js"
+      ],
+      "pattern": "\\bodoo\\.define\\s*\\(",
+      "title": "legacy odoo.define() module",
+      "hint": "Still loaded by module_loader.js, but convert to an ES module (/** @odoo-module **/ + import).",
+      "evidence": "https://github.com/odoo/odoo/blob/17.0/addons/web/static/src/module_loader.js"
+    },
+    {
+      "id": "V17-POS-REGISTRIES",
+      "since": 17,
+      "severity": "breaks",
+      "extensions": [
+        ".js"
+      ],
+      "pattern": "\\bRegistries\\b|point_of_sale\\.Registries|PosComponent\\b",
+      "title": "legacy POS frontend (Registries / PosComponent), removed in 17",
+      "hint": "The POS frontend was rewritten in 17: rewrite as OWL components with patch() on the 17+ POS models; budget it as a rebuild, not a port.",
+      "evidence": "https://github.com/odoo/odoo/blob/16.0/addons/point_of_sale/static/src/js/Registries.js"
+    },
+    {
+      "id": "QWEB-T-ESC",
+      "since": 17,
+      "severity": "cleanup",
+      "extensions": [
+        ".xml",
+        ".js"
+      ],
+      "pattern": "\\bt-esc\\s*=",
+      "title": "t-esc directive (deprecated)",
+      "hint": "Replace t-esc with t-out (escapes by default).",
+      "evidence": "https://github.com/odoo/odoo/blob/17.0/odoo/addons/base/models/ir_qweb.py#L2098"
+    },
+    {
+      "id": "V18-TREE",
+      "since": 18,
+      "severity": "breaks",
+      "extensions": [
+        ".xml",
+        ".py",
+        ".js"
+      ],
+      "pattern": "<tree[\\s>/]|</tree\\s*>|expr\\s*=\\s*[\"'][^\"']*\\btree\\b|\\btree_view_ref\\b|view_mode[^\\n]*\\btree\\b|\\bmode\\s*=\\s*[\"'][^\"']*\\btree\\b",
+      "title": "tree view type (renamed to list in 18)",
+      "hint": "Rename <tree> to <list>, 'tree' to 'list' in view_mode / mode / xpath, tree_view_ref to list_view_ref.",
+      "evidence": "https://github.com/odoo/odoo/blob/18.0/odoo/addons/base/models/ir_ui_view.py#L153"
+    },
+    {
+      "id": "V18-GROUP-OPERATOR",
+      "since": 18,
+      "severity": "cleanup",
+      "extensions": [
+        ".py"
+      ],
+      "pattern": "\\bgroup_operator\\s*=",
+      "title": "group_operator= field parameter",
+      "hint": "Rename to aggregator= (still auto-mapped with a DeprecationWarning).",
+      "evidence": "https://github.com/odoo/odoo/blob/18.0/odoo/fields.py#L480-L482"
+    },
+    {
+      "id": "V18-USER-HAS-GROUPS",
+      "since": 18,
+      "severity": "breaks",
+      "extensions": [
+        ".py"
+      ],
+      "pattern": "\\buser_has_groups\\s*\\(",
+      "title": "self.user_has_groups() (removed in 18)",
+      "hint": "Use self.env.user.has_group('mod.xmlid') or self.env.user.has_groups('a,!b').",
+      "evidence": "https://github.com/odoo/odoo/blob/17.0/odoo/models.py#L1559"
+    },
+    {
+      "id": "V19-SQL-CONSTRAINTS",
+      "since": 19,
+      "severity": "breaks",
+      "extensions": [
+        ".py"
+      ],
+      "pattern": "^\\s*_sql_constraints\\s*=",
+      "title": "_sql_constraints (ignored from 19: constraint not created)",
+      "hint": "Define _name_x = models.Constraint('UNIQUE(...)', 'message') or models.Index / models.UniqueIndex.",
+      "evidence": "https://github.com/odoo/odoo/blob/19.0/odoo/orm/model_classes.py#L162-L164"
+    },
+    {
+      "id": "V19-READ-GROUP-OVERRIDE",
+      "since": 19,
+      "severity": "likely breaks",
+      "extensions": [
+        ".py"
+      ],
+      "pattern": "\\bdef\\s+read_group\\s*\\(",
+      "title": "read_group override (web client no longer calls read_group in 19)",
+      "hint": "Move the logic to _read_group or formatted_read_group; check list/pivot views still show it.",
+      "evidence": "https://github.com/odoo/odoo/blob/18.0/addons/web/models/models.py#L311"
+    },
+    {
+      "id": "V19-READ-GROUP-CALL",
+      "since": 19,
+      "severity": "cleanup",
+      "extensions": [
+        ".py"
+      ],
+      "pattern": "\\.read_group\\s*\\(",
+      "title": "read_group() call (deprecated in 19)",
+      "hint": "Use _read_group in backend code or formatted_read_group for formatted results.",
+      "evidence": "https://github.com/odoo/odoo/blob/19.0/odoo/orm/models.py#L2753"
+    },
+    {
+      "id": "V19-CR-UID-CONTEXT",
+      "since": 19,
+      "severity": "cleanup",
+      "extensions": [
+        ".py"
+      ],
+      "pattern": "\\._(cr|uid|context)\\b",
+      "title": "self._cr / self._uid / self._context (deprecated in 19)",
+      "hint": "Use self.env.cr / self.env.uid / self.env.context.",
+      "evidence": "https://github.com/odoo/odoo/blob/19.0/odoo/orm/models.py#L5931-L5943"
+    },
+    {
+      "id": "V19-JSON-ROUTE",
+      "since": 19,
+      "severity": "cleanup",
+      "extensions": [
+        ".py"
+      ],
+      "pattern": "\\btype\\s*=\\s*[\"']json[\"']",
+      "title": "@route(type='json') (deprecated alias in 19)",
+      "hint": "Use type='jsonrpc'.",
+      "evidence": "https://github.com/odoo/odoo/blob/19.0/odoo/http.py#L814"
+    },
+    {
+      "id": "V19-OSV-EXPRESSION",
+      "since": 19,
+      "severity": {
+        "19": "cleanup",
+        "20": "breaks"
+      },
+      "extensions": [
+        ".py"
+      ],
+      "pattern": "\\bodoo\\.osv\\b|\\bfrom\\s+odoo\\.osv\\s+import\\b",
+      "title": "odoo.osv.expression (deprecated in 19, package removed in 20)",
+      "hint": "Use odoo.fields.Domain (Domain.AND / Domain.OR / Domain(...)) instead of expression.",
+      "evidence": "https://github.com/odoo/odoo/blob/19.0/odoo/osv/expression.py#L448"
+    },
+    {
+      "id": "V20-IR-ACCESS",
+      "since": 20,
+      "severity": "breaks",
+      "extensions": [
+        ".xml",
+        ".py"
+      ],
+      "pattern": "model\\s*=\\s*[\"']ir\\.(rule|model\\.access)[\"']|[\"']ir\\.(rule|model\\.access)[\"']",
+      "title": "ir.rule / ir.model.access (replaced by ir.access in 20)",
+      "hint": "Rewrite as ir.access records (security/ir.access.csv: id,name,model_id,group_id/id,operation,domain).",
+      "evidence": "https://github.com/odoo/odoo/blob/20.0/odoo/addons/base/models/ir_access.py#L66"
+    },
+    {
+      "id": "V20-DATE-FILTER-ATTRS",
+      "since": 20,
+      "severity": "breaks",
+      "extensions": [
+        ".xml"
+      ],
+      "pattern": "\\b(start_month|end_month|start_year|end_year)\\s*=\\s*[\"']",
+      "title": "start_month/end_month/start_year/end_year on a date filter (rejected by 20 RNG)",
+      "hint": "Remove the attributes: <filter name=\"date\" date=\"date\"/>.",
+      "evidence": "https://github.com/odoo/odoo/blob/20.0/odoo/upgrade_code/20.0-00-search-date-filters.py"
+    },
+    {
+      "id": "V20-REGISTRY-CLEAR-CACHE",
+      "since": 20,
+      "severity": "breaks",
+      "extensions": [
+        ".py"
+      ],
+      "pattern": "\\bregistry\\.clear_cache\\s*\\(",
+      "title": "registry.clear_cache() (removed in 20)",
+      "hint": "Use self.env.transaction.invalidate_ormcache(...).",
+      "evidence": "https://github.com/odoo/odoo/blob/19.0/odoo/orm/registry.py#L1021"
+    },
+    {
+      "id": "V20-OWL3",
+      "since": 20,
+      "severity": "likely breaks",
+      "extensions": [
+        ".js"
+      ],
+      "pattern": "from\\s+[\"']@odoo/owl[\"']",
+      "title": "OWL component code (20 ships OWL 3, 16-19 ship OWL 2)",
+      "hint": "Review against the OWL 3 migration (odoo/upgrade_code/owl3-migration.py) and retest every component.",
+      "evidence": "https://github.com/odoo/odoo/blob/19.0/addons/web/static/lib/owl/owl.js#L5869"
+    },
+    {
+      "id": "V20-IR-ACCESS-CSV",
+      "since": 20,
+      "severity": "breaks",
+      "extensions": [
+        ".csv"
+      ],
+      "pattern": "",
+      "title": "ir.model.access.csv file (model replaced by ir.access in 20)",
+      "hint": "Convert to security/ir.access.csv (operation column e.g. 'crud', 'r'; optional domain).",
+      "evidence": "https://github.com/odoo/odoo/tree/19.0/addons/sale/security"
+    }
+  ]
+}

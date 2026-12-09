@@ -462,6 +462,9 @@ port_range = [50000, 50100]          # port range for Odoo containers [start, en
 | `[server].allow_insecure_http` | `false` | Serve the `/mcp` endpoint over plain HTTP with **no** authentication. Only enable behind your own authenticating proxy |
 | `[server].trace` | `false` | Enable detailed trace logging for git analysis and environment operations |
 | `[server].disable_telemetry` | `false` | Disable anonymous usage telemetry (see [Telemetry](#telemetry)) |
+| `[server].share_upgrade_experience` | `true` | Let team agents send a saved upgrade experience report with `submit_upgrade_experience`. It is published as a **public** GitHub issue in `oduflow/oduflow` (label `upgrade-experience`) and the tool returns its link. Each revision is sent only by an explicit call. Set to `false` to turn the tool off. Hidden under white label |
+| `[server].agent_feedback` | `true` | Expose `submit_agent_feedback`, which lets coding agents report friction with the Oduflow MCP tools. Each note is published as a **public** GitHub issue in `oduflow/oduflow` (label `agent-feedback`) and the tool returns its link. Set to `false` to turn the tool off. Hidden under white label |
+| `[server].beads_auto_install` | `true` | When no Beads (`bd`) is installed, download the latest stable release from GitHub into `<data_dir>/tools` the first time an upgrade project needs it. Set to `false` on servers without internet access and install `bd` by hand |
 
 ### Server settings console
 

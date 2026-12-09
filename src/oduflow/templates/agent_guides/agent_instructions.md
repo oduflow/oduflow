@@ -12,6 +12,8 @@ Before writing or refactoring Odoo module code, call
 `get_odoo_development_guide(version="<major>")` once for the target Odoo
 version (15–20).
 
+For a major upgrade, start with list_upgrades and get_upgrade_guide. Read the preflight report and repeat assess_upgrade after porting code. Use prepare_upgrade to inspect a template copy before starting the target runtime. After checking the restored result, call finalize_upgrade to release older archived attempts. Follow get_upgrade_guide to record evidence-backed findings in decisions/upgrade-experience.json.
+
 ## Choose the code-delivery mode
 
 - **`repo_url` mode:** Oduflow owns a managed clone. Edit in your local

@@ -2977,6 +2977,56 @@ def _build_routes(
                 {"ok": False, "error": "Internal server error."}, status_code=500
             )
 
+    async def api_upgrades(request: Request) -> JSONResponse:
+        from oduflow import upgrade_assessment, upgrade_runs, upgrades
+
+        team = _get_ui_team(request)
+        try:
+            if request.method == "POST":
+                body = await request.json()
+                if (
+                    not isinstance(body, dict)
+                    or not isinstance(body.get("template"), str)
+                    or type(body.get("target")) is not int
+                ):
+                    raise ValueError(
+                        "Provide a template name and a target major version."
+                    )
+                project = await _offload(
+                    upgrade_assessment.create_project,
+                    get_settings(),
+                    team,
+                    locks,
+                    body["template"],
+                    body["target"],
+                )
+                return JSONResponse({"ok": True, "project": project}, status_code=201)
+            if "upgrade_id" in request.path_params:
+                path = upgrades.directory(team, request.path_params["upgrade_id"])
+                if "attempt_id" in request.path_params:
+                    offset = request.query_params.get("offset")
+                    attempt = await _offload(
+                        upgrade_runs.inspect,
+                        path,
+                        request.path_params["attempt_id"],
+                        int(offset) if offset is not None else None,
+                    )
+                    return JSONResponse({"ok": True, "attempt": attempt})
+                project = await _offload(upgrades.detail, path)
+                return JSONResponse({"ok": True, "project": project})
+            return JSONResponse(
+                {"ok": True, "projects": await _offload(upgrades.projects, team)}
+            )
+        except ValueError as exc:
+            return _error_text_response(exc)
+        except FlowError as exc:
+            return _error_response(exc)
+        except Exception:
+            logger.exception("Unexpected error in api_upgrades")
+            return JSONResponse(
+                {"ok": False, "error": "Internal server error."}, status_code=500
+            )
+
     def api_templates(request: Request) -> JSONResponse:
         # Read-only: no lock, so listing templates never bounces off (or delays)
         # a publish. Mirrors the list_templates MCP tool.
@@ -7772,6 +7822,13 @@ def _build_routes(
         Route("/api/license/refresh", api_license_refresh, methods=["POST"]),
         Route("/api/license/checkout", api_license_checkout, methods=["POST"]),
         Route("/api/feedback/link", api_feedback_link, methods=["POST"]),
+        Route("/api/upgrades", api_upgrades, methods=["GET", "POST"]),
+        Route("/api/upgrades/{upgrade_id}", api_upgrades, methods=["GET"]),
+        Route(
+            "/api/upgrades/{upgrade_id}/runs/{attempt_id}",
+            api_upgrades,
+            methods=["GET"],
+        ),
         Route("/api/templates", api_templates, methods=["GET"]),
         Route(
             "/api/templates/{name}/sync",

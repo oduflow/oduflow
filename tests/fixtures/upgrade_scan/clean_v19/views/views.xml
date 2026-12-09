@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <!-- legacy: <tree> with attrs="{...}" and states="draft" and t-esc="x" (comment, must not match) -->
+    <record id="clean_order_list" model="ir.ui.view">
+        <field name="name">clean.order.list</field>
+        <field name="model">clean.order</field>
+        <field name="arch" type="xml">
+            <list>
+                <field name="name"/>
+                <field name="state" widget="statusbar" statusbar_visible="draft,done"/>
+            </list>
+        </field>
+    </record>
+    <record id="clean_order_form" model="ir.ui.view">
+        <field name="name">clean.order.form</field>
+        <field name="model">clean.order</field>
+        <field name="arch" type="xml">
+            <form>
+                <button name="action_check" type="object" invisible="state != 'draft'"/>
+                <field name="amount" invisible="state == 'done'" readonly="state != 'draft'"/>
+            </form>
+        </field>
+    </record>
+    <record id="clean_order_search" model="ir.ui.view">
+        <field name="name">clean.order.search</field>
+        <field name="model">clean.order</field>
+        <field name="arch" type="xml">
+            <search>
+                <filter name="date" date="create_date"/>
+            </search>
+        </field>
+    </record>
+    <record id="clean_order_action" model="ir.actions.act_window">
+        <field name="name">Orders</field>
+        <field name="res_model">clean.order</field>
+        <field name="view_mode">list,form</field>
+        <field name="context">{'list_view_ref': 'clean_v19.clean_order_list'}</field>
+    </record>
+    <template id="clean_report">
+        <span t-out="doc.name"/>
+    </template>
+</odoo>

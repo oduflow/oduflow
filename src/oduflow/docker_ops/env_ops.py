@@ -1776,6 +1776,70 @@ def _environment_dependency_paths(
     return paths
 
 
+_UPGRADE_ROOT = "/tmp/oduflow-upgrade"
+
+
+def _neutralize_upgrade_copy(container: Any, env_db: str) -> None:
+    """Deactivate mail servers and payment providers in a fresh upgrade copy.
+
+    The script stays in the container: the detached runner applies it again
+    before the migration and after it (see upgrade_runs.SUPERVISOR).
+    """
+    from oduflow import upgrade_neutralize
+
+    created = container.exec_run(["mkdir", "-p", _UPGRADE_ROOT], user="odoo")
+    if created.exit_code:
+        raise ExternalCommandError(
+            "prepare upgrade copy",
+            created.exit_code,
+            (created.output or b"").decode(errors="replace"),
+        )
+    _copy_file_to_container(
+        container,
+        upgrade_neutralize.__file__,
+        _UPGRADE_ROOT,
+        archive_name="oduflow_neutralize.py",
+        mode=0o644,
+    )
+    result = container.exec_run(
+        ["python3", f"{_UPGRADE_ROOT}/oduflow_neutralize.py", env_db], user="odoo"
+    )
+    if result.exit_code:
+        raise ExternalCommandError(
+            "neutralize upgrade copy",
+            result.exit_code,
+            (result.output or b"").decode(errors="replace")[-2000:],
+        )
+
+
+def _prepare_upgrade_container(
+    container: Any,
+    odoo_conf: str,
+    repo_path: str,
+    extra_mount_paths: list[tuple[str, str]],
+    env_db: str,
+) -> None:
+    """Finish an upgrade copy: config, Python dependencies, neutralization.
+
+    The serving path does the same through _configure_serving_environment, but
+    an upgrade copy must not start Odoo before the migration runner does.
+    """
+    _copy_file_to_container(
+        container,
+        odoo_conf,
+        "/etc/odoo",
+        archive_name="odoo.conf",
+        mode=_CONTAINER_CONF_MODE,
+    )
+    paths = [(repo_path, "/mnt/extra-addons")] + list(extra_mount_paths)
+    code, _, logs = _install_repo_dependencies(container, paths)
+    if code:
+        raise ExternalCommandError(
+            "install upgrade dependencies", code, "\n".join(logs)
+        )
+    _neutralize_upgrade_copy(container, env_db)
+
+
 def _install_repo_dependencies(
     container: Any, dep_paths: list[tuple[str, str]]
 ) -> tuple[int, bool, list[str]]:
@@ -3087,6 +3151,7 @@ def create_environment(
     hostname_source: str = "",
     base_branch: str = "",
     branch_provenance: dict[str, str] | None = None,
+    upgrade_attempt: str = "",
     *,
     _preflight_port: PortReservation | None = None,
 ) -> dict[str, Any]:
@@ -3230,6 +3295,7 @@ def create_environment(
                 base_branch=base_branch,
                 branch_provenance=branch_provenance,
                 preflight_port=_preflight_port,
+                **({"upgrade_attempt": upgrade_attempt} if upgrade_attempt else {}),
             )
     except Exception:
         if reservation_active:
@@ -3268,6 +3334,7 @@ def _create_environment_impl(
     base_branch: str = "",
     branch_provenance: dict[str, str] | None = None,
     preflight_port: PortReservation | None = None,
+    upgrade_attempt: str = "",
 ) -> dict[str, Any]:
     env_name = env_name or branch
     if is_prod_env_name(env_name):
@@ -3586,15 +3653,16 @@ def _create_environment_impl(
     template_upgrades: dict[str, tuple[str, str]] = {}
     template_check_error: str | None = None
     if template_name is not None:
-        template_upgrades, template_check_error = _template_module_upgrades(
-            client,
-            settings,
-            env_db,
-            odoo_volumes,
-            odoo_conf_to_copy,
-            env_name,
-            db_user=env_creds["pg_user"],
-        )
+        if not upgrade_attempt:
+            template_upgrades, template_check_error = _template_module_upgrades(
+                client,
+                settings,
+                env_db,
+                odoo_volumes,
+                odoo_conf_to_copy,
+                env_name,
+                db_user=env_creds["pg_user"],
+            )
         if template_upgrades:
             logger.info(
                 "Checkout is newer than the template database for modules: %s",
@@ -3648,6 +3716,18 @@ def _create_environment_impl(
         command=f"odoo -d {env_db} --dev=xml",
     )
 
+    if upgrade_attempt:
+        from oduflow.upgrade_runs import SUPERVISOR
+
+        labels["oduflow.upgrade_attempt"] = upgrade_attempt
+        labels["traefik.enable"] = "false"
+        run_kwargs.update(
+            entrypoint=["python3", "-u", "-c", SUPERVISOR],
+            command=[env_db],
+            restart_policy={"Name": "no"},
+        )
+        run_kwargs.pop("ports", None)
+
     image_cleanup.note_image_requested(odoo_image)
     try:
         logger.info("Pulling image %s", odoo_image)
@@ -3700,40 +3780,50 @@ def _create_environment_impl(
 
     reservation = preflight_port
     try:
-        if reservation is None:
-            reservation = _reserve_env_port(
-                client, settings, team, env_name, odoo_image
+        if upgrade_attempt:
+            # An upgrade copy publishes no port and has no Traefik route: the
+            # migration runner owns it and agents reach it through MCP only.
+            container, host_port = _run_env_container(
+                client, settings, None, run_kwargs, setup_logs
             )
-        if settings.routing_mode == "traefik":
-            url = f"{settings.public_scheme_for(team)}://{env_hostname(team, env_name, hostname)}"
-            if reservation.port is not None:
-                _set_canonical_web_url(
-                    client, settings, env_db, env_creds["pg_user"], url
-                )
+            _prepare_upgrade_container(
+                container, odoo_conf_to_copy, repo_path, extra_mount_paths, env_db
+            )
         else:
-            url = f"{settings.public_scheme_for(team)}://{team.hostname}:{reservation.port}"
-        container, host_port = _run_env_container(
-            client, settings, reservation.port, run_kwargs, setup_logs
-        )
-        if host_port is None:
-            _rollback_env_port(team, env_name, reservation)
-        setup_logs.extend(
-            _configure_serving_environment(
-                client,
-                settings,
-                team,
-                container,
-                repo_path,
-                env_db,
-                env_name,
-                template_name,
-                sanitize,
-                auto_install_modules,
-                odoo_conf_to_copy,
-                extra_mount_paths,
-                template_upgrades,
+            if reservation is None:
+                reservation = _reserve_env_port(
+                    client, settings, team, env_name, odoo_image
+                )
+            if settings.routing_mode == "traefik":
+                url = f"{settings.public_scheme_for(team)}://{env_hostname(team, env_name, hostname)}"
+                if reservation.port is not None:
+                    _set_canonical_web_url(
+                        client, settings, env_db, env_creds["pg_user"], url
+                    )
+            else:
+                url = f"{settings.public_scheme_for(team)}://{team.hostname}:{reservation.port}"
+            container, host_port = _run_env_container(
+                client, settings, reservation.port, run_kwargs, setup_logs
             )
-        )
+            if host_port is None:
+                _rollback_env_port(team, env_name, reservation)
+            setup_logs.extend(
+                _configure_serving_environment(
+                    client,
+                    settings,
+                    team,
+                    container,
+                    repo_path,
+                    env_db,
+                    env_name,
+                    template_name,
+                    sanitize,
+                    auto_install_modules,
+                    odoo_conf_to_copy,
+                    extra_mount_paths,
+                    template_upgrades,
+                )
+            )
     except BaseException:
         logger.error(
             "Environment startup or setup failed for '%s'; rolling back partial environment",
@@ -3743,6 +3833,19 @@ def _create_environment_impl(
         if reservation is not None:
             _rollback_env_port(team, env_name, reservation)
         raise
+
+    if upgrade_attempt:
+        container.reload()
+        return {
+            "odoo_container": container.name,
+            "container_id": container.id,
+            "image_id": container.attrs["Image"],
+            "extra_addon_revisions": json.loads(
+                labels.get("oduflow.extra_addons_revisions", "{}")
+            ),
+            "database": env_db,
+            "workspace": workspace_path,
+        }
 
     logger.info(
         "Environment created",
@@ -5166,7 +5269,11 @@ def list_environments(settings: Settings, team: TeamSettings) -> list[dict[str, 
             "image": image_name,
         }
 
-        if "-odoo" in container.name:
+        if container.labels.get("oduflow.upgrade_attempt"):
+            envs[env_name]["upgrade_attempt"] = container.labels[
+                "oduflow.upgrade_attempt"
+            ]
+        elif "-odoo" in container.name:
             envs[env_name].update(
                 _local_address(_configured_odoo_port(container, loopback_only=True))
             )

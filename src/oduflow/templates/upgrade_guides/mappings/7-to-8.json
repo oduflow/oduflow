@@ -1,0 +1,26 @@
+{
+  "source_major": 7,
+  "target_major": 8,
+  "upstream": "https://github.com/OCA/OpenUpgrade/blob/7b78addaa126f141dac007212f506610ed6bba4f/openerp/addons/openupgrade_records/lib/apriori.py",
+  "scripts": "https://github.com/OCA/OpenUpgrade/tree/7b78addaa126f141dac007212f506610ed6bba4f/addons",
+  "renamed_modules": {
+    "account_banking": "account_bank_statement_import",
+    "account_banking_camt": "account_bank_statement_import_camt",
+    "account_banking_mt940": "account_bank_statement_import_mt940_base",
+    "account_banking_nl_ing_mt940": "account_bank_statement_import_mt940_nl_ing",
+    "account_banking_nl_rabo_mt940": "account_bank_statement_import_mt940_nl_rabo",
+    "account_invoice_zero": "account_invoice_zero_autopay",
+    "audittrail": "auditlog",
+    "base_calendar": "calendar",
+    "base_condition_template": "base_comment_template",
+    "hr_timesheet_holidays": "hr_timesheet_holiday",
+    "invoice_validation_wkfl": "account_invoice_validation_workflow",
+    "mrp_jit": "procurement_jit",
+    "paydays": "account_payment_term_multi_day",
+    "product_images": "product_multi_image",
+    "project_mrp": "sale_service",
+    "sale_condition_template": "sale_comment_template",
+    "web_popup_large": "web_dialog_size"
+  },
+  "renamed_models": {}
+}
