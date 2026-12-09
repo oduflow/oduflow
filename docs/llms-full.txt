@@ -6802,8 +6802,8 @@ Scheduled sync uses system cron; these routes save configuration or queue reques
 | `POST` | `/api/templates/{name}/rename` | Rename it; body: `new_name` |
 | `POST` | `/api/templates/import-from-odoo` | UI-authenticated: import a template. Body: `source` (http(s) Odoo URL — then `master_pwd` required — or `s3://bucket/prefix` or a local path; `odoo_url` accepted as a legacy alias), `template_name`, optional `db_name`, booleans `without_filestore` / `overwrite` / `refresh`, optional `s3_endpoint` / `s3_access_key` / `s3_secret_key` / `s3_region` |
 | `POST` | `/api/s3/browse` | UI-authenticated: list one level of an S3 bucket for the import dialog's object browser, or the buckets when `bucket` is empty. Body: `bucket`, `prefix`, `continuation_token`, `endpoint`, `region`, `access_key`, `secret_key`, and `template` to sign with that template's stored secret. Returns `buckets`, `folders`, `files` (newest first), `truncated`, `next_token`. Read-only, so not team-locked |
-| `POST` | `/api/templates/import-token` | UI-authenticated: mint a 15-minute Odoo.sh import token. Body: `template_name`, optional booleans `with_enterprise` / `with_themes` / `with_extra_addons` (add the matching `--with-*` flags to the returned `command`) and `without_filestore` (adds `--without-filestore`; stored with the token, so finalize is database-only), optional `addon_error_policy` (`strict`, the default, or `best_effort`) |
-| `GET` | `/api/templates/import/status` | Import-token authenticated: report resumable upload progress |
+| `POST` | `/api/templates/import-token` | UI-authenticated: mint an Odoo.sh import token (see below for when it expires). Returns `token`, `command`, `expires_at` and `max_expires_at`. Body: `template_name`, optional booleans `with_enterprise` / `with_themes` / `with_extra_addons` (add the matching `--with-*` flags to the returned `command`) and `without_filestore` (adds `--without-filestore`; stored with the token, so finalize is database-only), optional `addon_error_policy` (`strict`, the default, or `best_effort`) |
+| `GET` | `/api/templates/import/status` | Import-token authenticated: report resumable upload progress and the token's current `expires_at` / `max_expires_at` |
 | `POST` | `/api/templates/import/manifest` | Upload template metadata |
 | `POST` | `/api/templates/import/dump` | Stream/chunk the compressed SQL dump |
 | `POST` | `/api/templates/import/filestore` | Upload one atomic filestore hash-directory archive |
@@ -6818,8 +6818,18 @@ Loopback, link-local, metadata, and private-network targets remain blocked by
 the outbound URL safety check.
 
 Odoo.sh ingest endpoints accept the import token only in
-`Authorization: Bearer ...`, not in the URL. See
-[Template Management](templates.md) for the supported import workflow.
+`Authorization: Bearer ...`, not in the URL. A token expires after 15 minutes
+without an ingest request. Each accepted request, and the end of each upload,
+moves that deadline 15 minutes forward, so an import that keeps sending data
+can take longer; no token stays valid more than 24 hours after it was minted.
+An expired or unknown token gets `401` with the reason in `error`, and an
+expired one keeps answering "expired" rather than "unknown". Upload progress is
+kept on the server, so a new token for the same template, minted with the same
+options (`with_*`, `without_filestore`, `addon_error_policy`), resumes the
+import. A successful finalize uses its token up and clears the staged upload,
+so "unknown" after a lost finalize reply usually means the template is already
+published: the client then points to the Templates tab before a new token.
+See [Template Management](templates.md) for the supported import workflow.
 
 ## Services, PostgreSQL databases, presets, and volumes
 

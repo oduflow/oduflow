@@ -2408,7 +2408,7 @@
         </div>
       </div>
       <div id="import-odoo-result" style="display:none;">
-        <div class="hint" style="margin-top:0;">Run this inside your Odoo.sh <strong>production</strong> shell. The token is valid for 15 minutes.</div>
+        <div class="hint" style="margin-top:0;">Run this inside your Odoo.sh <strong>production</strong> shell within 15 minutes. The token stays valid while the upload is running, for up to 24 hours. If it expires, generate a new command for the same template with the same options: the import resumes from the parts already uploaded. A finished import uses its token up, so if the server no longer knows the token, check the Templates tab first.</div>
         <pre id="import-odoo-command"></pre>
         <div class="form-actions">
           <button class="btn" onclick="closeImportOdooModal()">Close</button>

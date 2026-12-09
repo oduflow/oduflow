@@ -6,9 +6,11 @@ import codecs
 import concurrent.futures
 import contextlib
 import dataclasses
+import functools
 import hashlib
 import hmac
 import html
+import inspect
 import json
 import logging
 import os
@@ -589,6 +591,13 @@ _CLEANUP_ORPHAN_KEYS = frozenset(
 
 
 def _flow_error_status(e: FlowError) -> int:
+    if isinstance(
+        e,
+        (import_tokens.InvalidImportTokenError, import_tokens.ExpiredImportTokenError),
+    ):
+        # 401, not 404/400: the Odoo.sh client must tell a rejected token
+        # (generate a new one) from a routing or transfer problem (retry).
+        return 401
     if isinstance(e, NotFoundError):
         return 404
     if isinstance(e, BusyError):
@@ -3363,7 +3372,55 @@ def _build_routes(
     def _resolve_import_token(
         request: Request,
     ) -> tuple[TeamSettings, dict[str, object]]:
-        return import_tokens.load_token(get_settings(), _import_token_value(request))
+        """Authenticate an ingest request; accepting it extends the token."""
+        team, record = import_tokens.load_token(
+            get_settings(), _import_token_value(request)
+        )
+        request.state.import_token = (team, str(record["token"]))
+        return team, record
+
+    def _import_token_activity(handler: Any) -> Any:
+        """Also count an ingest request as use of its token when it finishes.
+
+        The token was checked when the request started. A large body (a
+        filestore chunk, a dump part) or a long restore can take longer than
+        the idle timeout, and the client's next request must still be
+        accepted. Requests whose token was rejected extend nothing."""
+
+        def _done(request: Request) -> None:
+            accepted = getattr(request.state, "import_token", None)
+            if accepted is None:
+                return
+            try:
+                import_tokens.touch(*accepted)
+            except OSError:
+                # The request's own answer stands; at worst the token expires
+                # 15 minutes after this request started.
+                logger.warning(
+                    "Could not extend an Odoo.sh import token", exc_info=True
+                )
+
+        if inspect.iscoroutinefunction(handler):
+
+            @functools.wraps(handler)
+            async def _async_wrapper(request: Request) -> Any:
+                try:
+                    return await handler(request)
+                finally:
+                    _done(request)
+
+            return _async_wrapper
+
+        # Sync handlers stay sync, so Starlette keeps running them (finalize's
+        # restore in particular) in its thread pool, off the event loop.
+        @functools.wraps(handler)
+        def _sync_wrapper(request: Request) -> Any:
+            try:
+                return handler(request)
+            finally:
+                _done(request)
+
+        return _sync_wrapper
 
     def _import_progress(
         team: TeamSettings, template_name: str, token: str
@@ -3553,6 +3610,7 @@ def _build_routes(
                 "token": record["token"],
                 "template_name": template_name,
                 "expires_at": record["expires_at"],
+                "max_expires_at": record["max_expires_at"],
                 "command": command,
             }
         )
@@ -3577,6 +3635,7 @@ def _build_routes(
                 "template_name": record["template_name"],
                 "progress": progress,
                 "expires_at": record["expires_at"],
+                "max_expires_at": record["max_expires_at"],
             }
         )
 
@@ -3646,6 +3705,7 @@ def _build_routes(
                 f.write(data)
         return "written", os.path.getsize(part_path)
 
+    @_import_token_activity
     async def api_import_dump(request: Request) -> JSONResponse:
         try:
             team, record = _resolve_import_token(request)
@@ -3711,6 +3771,7 @@ def _build_routes(
             os.replace(part, dest)
         return JSONResponse({"ok": True, "received": size, "complete": complete})
 
+    @_import_token_activity
     async def api_import_filestore(request: Request) -> JSONResponse:
         try:
             team, record = _resolve_import_token(request)
@@ -3796,6 +3857,7 @@ def _build_routes(
             if os.path.exists(staged_path):
                 os.remove(staged_path)
 
+    @_import_token_activity
     async def api_import_addon(request: Request) -> JSONResponse:
         """Receive one addon directory (tar stream) that becomes a local
         (remote-less) extra-addons repo — Enterprise, Themes or a private extra
@@ -3969,6 +4031,7 @@ def _build_routes(
             return _error_text_response(e)
         return JSONResponse({"ok": True})
 
+    @_import_token_activity
     def api_import_finalize(request: Request) -> JSONResponse:
         try:
             team, record = _resolve_import_token(request)
