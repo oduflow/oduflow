@@ -1,16 +1,29 @@
 # Changelog
 
-## Unreleased
+## v1.96.0
+
+### Security
+
+Upgrading is recommended for every installation, especially those shared by several teams.
+
+- **Keep a tenant's checkout from reaching the host** — files read from a repository can no longer lead outside it, and Git hooks or configuration planted from inside a container no longer run on the host. **Upgrade note:** run `update_environment` on existing environments to mount their `.git` read-only. A production gets the mount when its container is next recreated; an ordinary deploy does not recreate it. Local Git commands that write, such as `git commit`, no longer work inside these containers. (#411)
+- **Protect productions from development operations** — an environment name such as `prod/erp` could resolve to a production's files and container. Create, recreate, delete, rename and Stack operations now refuse such names. (#402, #405)
+- **Validate repository names and URLs** — extra-repository names can no longer point outside the team's directory, and creating an environment from the dashboard now applies the same repository URL checks as MCP. (#403, #404)
 
 ### Features
 
-- **Per-team auto-stop** — `[team.X] auto_stop_hours` overrides `[lifecycle].auto_stop_hours` for one team (unset = global value, `0` = never auto-stop that team's environments). It is also editable per team in the Server settings console, and the auto-stop log now names the team and the hours actually applied.
-- New Odoo databases and imported templates support pgvector with the default PostgreSQL 16 image. New environments cloned from an older template inherit its extensions. S3 import and Odoo.sh finalization report a missing pgvector package. After a failed Odoo.sh restore, retry finalization with the existing upload.
-- **Existing databases.** Connect to the target database as its PostgreSQL administrator and run `CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public;`. To enable it in future clones of an existing template, run the command in that template database. If the running image lacks pgvector, use a pgvector image matching the cluster’s PostgreSQL major and distribution, then recreate the database container with its original data volume and tablespace mounts. Restarting Oduflow alone keeps the existing container.
+- **Keep production running during backup storage outages** — PostgreSQL retains WAL locally and retries, and production can still be started, deployed and recovered. Only low disk space stops the cluster; queue size and age raise alerts, which keep naming a failing upload as the cause however long the outage lasts. Losing the local WAL volume during an outage can lose changes not yet archived. **Upgrade note:** `[production.wal] stop_queue_gb` is now `critical_queue_gb` and no longer stops production. The old name is still accepted. (#413, #414)
+- **Use pgvector by default** — the default image is now `pgvector/pgvector:0.8.7-pg16-trixie`, so Odoo 20 databases and Odoo.sh dumps that use pgvector can be imported. **Upgrade note:** existing containers and a configured `[database].image` are unchanged. To enable pgvector in an existing database or template, first make sure its image includes pgvector, then run `CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public;` as the PostgreSQL administrator. If you recreate a PostgreSQL container, choose an image with the same PostgreSQL major and collation versions, and keep its data volume and mounts: a recreated container whose collation versions differ from the volume's is refused. A running container with such a mismatch keeps serving and Oduflow logs the affected databases; rebuild their indexes with `REINDEX DATABASE`, then run `ALTER DATABASE … REFRESH COLLATION VERSION`. (#399, #406, #415)
+- **Open Traefik environments on localhost** — development environments also get a stable `127.0.0.1` port on the Docker host, shown in the dashboard and returned over MCP. Requires Docker Engine 28 or newer; existing environments gain it on their next `update_environment`. (#395, #410)
+- **Share an environment over MCP** — `share_environment` returns the same link as **More → Share UI**. It is available on the full team endpoint only. (#400)
+- **Set how long a sign-in link works** — `connect_link` accepts `expires_in` and `max_uses`; `0` removes the limit. The default is still one sign-in within five minutes. (#401)
+- **Set auto-stop per team** — `[team.X] auto_stop_hours` overrides the global value, and `0` disables auto-stop for that team. It is also editable in Server settings. (#397)
 
 ### Bug Fixes
 
-- **Keep share links on HTTPS behind a TLS proxy** — in port mode, share links and the `/mcp/<env>` address now follow the proxy's `X-Forwarded-Proto: https`. Previously they could come out as `http://` and expose the link's key in the first request.
+- **Keep the published template when an import fails** — a new dump is validated before it replaces the template's database and files. An interrupted publication is rolled back, and a failed Odoo.sh restore can be retried with the same upload. (#399, #406, #408)
+- **Import Odoo.sh addons more reliably** — the importer finds Enterprise, Themes and submodule checkouts missing from the addons path, preserves pinned commits, and lists anything it could not find at the end. (#398, #407)
+- **Keep share links on HTTPS behind a TLS proxy** — in port mode, share links and `/mcp/<env>` addresses now follow `X-Forwarded-Proto: https`. Previously they could come out as `http://` and expose the link's key in the first request. (#409)
 
 ## v1.95.0
 
