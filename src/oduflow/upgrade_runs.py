@@ -97,6 +97,11 @@ def prepare(
     project = json.loads((path / "project.json").read_text())
     template = project["template"]
     metadata = json.loads(Path(team.get_template_metadata_path(template)).read_text())
+    branch, repo_url, extra_addons = upgrades.target_code(
+        path, branch, repo_url, extra_addons
+    )
+    if metadata.get("extra_addons") and not extra_addons:
+        raise ValueError("Supply the required target-version extra_addons branches.")
     if not branch or branch.startswith("-") or not re.fullmatch(r"[\w./-]+", branch):
         raise ValueError("Provide the target git branch.")
     remote = repo_url or metadata.get("repo_url", "")

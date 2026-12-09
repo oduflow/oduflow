@@ -133,6 +133,50 @@ def create(team: TeamSettings, template: str, target: int) -> dict[str, Any]:
     return info
 
 
+def target_code(
+    path: Path,
+    branch: str = "",
+    repo_url: str = "",
+    extras: dict[str, str] | None = None,
+) -> tuple[str, str, dict[str, str]]:
+    """Resolve the target checkout of an upgrade project.
+
+    The project remembers its target branch, repository and extra addon
+    branches, so later assessments and attempts use the same code without the
+    agent repeating them. A value passed explicitly replaces the stored one
+    and is remembered; an omitted one falls back to the stored value, then to
+    the stock ``<target>.0`` branch and the template's repository.
+    """
+    from oduflow import extra_addons
+
+    if branch:
+        extra_addons.validate_branch_name(branch)
+    if repo_url:
+        from oduflow import git_ops
+
+        git_ops.validate_repo_url(repo_url)
+    with locked(path):
+        info = json.loads((path / "project.json").read_text())
+        stored = info.get("code", {})
+        code: dict[str, Any] = {
+            "branch": branch or stored.get("branch") or f"{info['target']}.0",
+            "repo_url": repo_url or stored.get("repo_url", ""),
+            "extra_addons": extras or stored.get("extra_addons", {}),
+        }
+        if code != stored and (branch or repo_url or extras or not stored):
+            info["code"] = code
+            atomic_write_private_json(str(path / "project.json"), info)
+            # The repository URL stays out of the journal; the branch is enough
+            # to explain which code later attempts used.
+            record_locked(
+                path,
+                "target_code",
+                branch=code["branch"],
+                extra_addons=code["extra_addons"],
+            )
+    return code["branch"], code["repo_url"], dict(code["extra_addons"])
+
+
 def projects(team: TeamSettings) -> list[dict[str, Any]]:
     base = Path(team.data_dir, "upgrades")
     return sorted(

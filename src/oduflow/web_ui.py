@@ -2988,10 +2988,15 @@ def _build_routes(
                     not isinstance(body, dict)
                     or not isinstance(body.get("template"), str)
                     or type(body.get("target")) is not int
+                    or not isinstance(body.get("branch", ""), str)
+                    or not isinstance(body.get("extra_addons", ""), str)
                 ):
                     raise ValueError(
                         "Provide a template name and a target major version."
                     )
+                # Optional target code: the branch with the target-version
+                # modules (default <target>.0) and extra addon branches.
+                extras_raw = body.get("extra_addons", "").strip()
                 project = await _offload(
                     upgrade_assessment.create_project,
                     get_settings(),
@@ -2999,6 +3004,9 @@ def _build_routes(
                     locks,
                     body["template"],
                     body["target"],
+                    body.get("branch", "").strip(),
+                    "",
+                    _parse_extra_addons(extras_raw) if extras_raw else {},
                 )
                 return JSONResponse({"ok": True, "project": project}, status_code=201)
             if "upgrade_id" in request.path_params:

@@ -2074,7 +2074,13 @@ def create_upgrade(
     extra_addons: str = "",
 ) -> str:
     """Create a team upgrade project from a named template. target_version must be the
-    template's Odoo major + 1; upgrade further majors in follow-up projects."""
+    template's Odoo major + 1; upgrade further majors in follow-up projects.
+
+    branch is the git branch with the target-version code (default
+    "<target>.0"). If the user already ported the custom modules, pass that
+    branch. repo_url defaults to the template's repository; extra_addons is
+    "name:branch,…". The project remembers these values: assess_upgrade and
+    prepare_upgrade use them unless you pass new ones, which replace them."""
     return json.dumps(
         upgrade_assessment.create_project(
             _get_settings(),
@@ -2179,13 +2185,16 @@ def upgrade_mappings(
 @handle_errors
 def assess_upgrade(
     upgrade_id: str,
-    branch: str,
+    branch: str = "",
     repo_url: str = "",
     extra_addons: str = "",
     create_tasks: bool = True,
     ctx: Context | None = None,
 ) -> str:
-    """Scan source and target checkouts, inspect the template and save a versioned preflight report before allocating a slot."""
+    """Scan source and target checkouts, inspect the template and save a versioned preflight report before allocating a slot.
+
+    Omitted branch, repo_url and extra_addons use the project's target code; values
+    you pass replace it for later calls too."""
     team = _resolve_team(ctx)
     path = upgrades.directory(team, upgrade_id)
     result = upgrade_assessment.run_assessment(
@@ -2219,7 +2228,7 @@ def finalize_upgrade(
 @handle_errors
 def prepare_upgrade(
     upgrade_id: str,
-    branch: str,
+    branch: str = "",
     task_id: str = "",
     repo_url: str = "",
     extra_addons: str = "",
@@ -2227,7 +2236,8 @@ def prepare_upgrade(
 ) -> str:
     """Create a fresh isolated template copy with target checkout. Mail servers and
     payment providers in the copy are deactivated. Use run_db_query on its env_name
-    before booting Odoo. Pass target branches for required extra addons."""
+    before booting Odoo. Omitted branch, repo_url and extra_addons use the project's
+    target code (see create_upgrade); values you pass replace it."""
     team = _resolve_team(ctx)
     path = upgrades.directory(team, upgrade_id)
     template = json.loads((path / "project.json").read_text())["template"]
@@ -2242,10 +2252,6 @@ def prepare_upgrade(
         if metadata.get("source_production"):
             _check_unsanitized_production_copy(
                 team, metadata["source_production"], template
-            )
-        if metadata.get("extra_addons") and not extra_addons:
-            raise ValueError(
-                "Supply the required target-version extra_addons branches."
             )
         return json.dumps(
             upgrade_runs.prepare(

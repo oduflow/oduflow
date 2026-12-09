@@ -1600,6 +1600,8 @@
   <form id="upgrade-form" class="tab-toolbar">
     <label>Source template <select name="template" required></select></label>
     <label>Target Odoo <input name="target" type="number" min="15" max="20" value="20" required></label>
+    <label title="Git branch with the target-version code. Leave empty for the stock branch, e.g. 19.0.">Target branch <input name="branch" pattern="[A-Za-z0-9_./-]+" placeholder="default: <target>.0" autocomplete="off"></label>
+    <label title="Target branches of the template's extra addon repositories.">Extra addons <input name="extra_addons" placeholder="name:branch, …" autocomplete="off"></label>
     <button class="btn-create" type="submit">Create upgrade</button>
     <button class="btn" type="button" onclick="loadUpgrades()">Refresh</button>
   </form>
@@ -5687,6 +5689,9 @@ async function showUpgrade(id) {
     }
     line('h3', project.template + ' → Odoo ' + project.target + '.0');
     line('p', 'Project status · ' + project.state);
+    const code = project.code || {};
+    const extras = Object.entries(code.extra_addons || {}).map(([name, ref]) => name + ':' + ref).join(', ');
+    line('p', 'Target branch · ' + (code.branch || project.target + '.0') + (extras ? ' · Extra addons · ' + extras : ''));
     line('h4', 'Tasks');
     if (!project.tasks.length) line('p', 'No tasks yet.');
     for (const task of project.tasks) line('p', [task.id, task.status, task.assignee, task.title].filter(Boolean).join(' · '));
@@ -5733,7 +5738,8 @@ document.getElementById('upgrade-form').addEventListener('submit', async event =
   button.disabled = true;
   try {
     const {project} = await upgradeRequest('/api/upgrades', {method: 'POST', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({template: form.elements.template.value, target: Number(form.elements.target.value)})});
+      body: JSON.stringify({template: form.elements.template.value, target: Number(form.elements.target.value),
+        branch: form.elements.branch.value.trim(), extra_addons: form.elements.extra_addons.value.trim()})});
     selectedUpgrade = project.id;
     await loadUpgrades();
   } catch (error) { showToast(error.message, true); }

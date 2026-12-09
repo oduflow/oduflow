@@ -2,7 +2,16 @@
 
 Open the team project with get_upgrade. Read the source and target versions, artifact names, task dependencies and previous attempts. Use get_upgrade_run for the current process state. The selected template is addressed by name throughout this project.
 
-Creation scans the source and target checkouts against the installed module inventory. Read checks/preflight.json with upgrade_artifact and inspect its coverage, rule evidence, revisions, source/target counts and unresolved modules. The summary lists each module's finding count per rule; the file, line and rule of every finding are in the module's file named by its detail field (checks/preflight/<source|target>/<module>.json). Open those only for the modules you work on. Repeat assess_upgrade after code changes or to supply another target branch or extra addons. Review the grouped Beads tasks.
+## Target code
+
+Every attempt runs the target Odoo image with the custom and extra addon modules from the project's target branch. Before the first attempt, ask the user where the target-version code is, unless they already said so:
+
+- The modules are already ported in a branch. Use that branch (create_upgrade or assess_upgrade with branch, and extra_addons as name:branch for extra addon repositories). Do not change the module code; report module defects to the user.
+- The modules still need porting. Work in your own branch of the template's repository, based on the source branch. Port the modules guided by the preflight findings and the Beads tasks, push, then run assess_upgrade with that branch.
+
+The project remembers its target branch, repository and extra addon branches (shown as code in get_upgrade). assess_upgrade and prepare_upgrade use them when you omit them; passing new values replaces them for later calls. Push code changes before preparing an attempt, because the copy checks out the remote branch.
+
+Creation scans the source and target checkouts against the installed module inventory. Read checks/preflight.json with upgrade_artifact and inspect its coverage, rule evidence, revisions, source/target counts and unresolved modules. The summary lists each module's finding count per rule; the file, line and rule of every finding are in the module's file named by its detail field (checks/preflight/<source|target>/<module>.json). Open those only for the modules you work on. Repeat assess_upgrade after code changes or to switch the target branch or extra addons. Review the grouped Beads tasks.
 
 1. Choose a ready Beads task and claim it under a stable actor name. Record the business result that will demonstrate success. Heartbeat while working. After a disconnect, inspect the existing attempt before reclaiming work.
 2. Use prepare_upgrade for a separate database, filestore and target Git checkout. Inspect the old database through run_db_query using the returned env_name. The copy is neutralized: mail servers are inactive and payment providers are disabled and unpublished. The runner keeps them so through verify.py, so do not treat their state as source data. Compare schemas against a clean target installation. Identify installed custom modules and extra addon branches.

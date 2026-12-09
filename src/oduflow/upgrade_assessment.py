@@ -345,6 +345,7 @@ def run_assessment(
 
     project = json.loads((path / "project.json").read_text())
     template = project["template"]
+    branch, repo_url, extras = upgrades.target_code(path, branch, repo_url, extras)
     with locks.env_lock(
         template_lock_key(team.team_id, template),
         team.team_id,
@@ -370,15 +371,22 @@ def create_project(
     repo_url: str = "",
     extras: dict[str, str] | None = None,
 ) -> dict[str, Any]:
+    # Reject a bad branch or repository before a project exists for it.
+    if branch:
+        extra_addons.validate_branch_name(branch)
+    if repo_url:
+        git_ops.validate_repo_url(repo_url)
     project = upgrades.create(team, template, target)
     path = upgrades.directory(team, project["id"])
+    branch, repo_url, extras = upgrades.target_code(path, branch, repo_url, extras)
+    project["code"] = {"branch": branch, "repo_url": repo_url, "extra_addons": extras}
     try:
         project["assessment"] = run_assessment(
             settings,
             team,
             locks,
             path,
-            branch or f"{target}.0",
+            branch,
             repo_url,
             extras or {},
             True,

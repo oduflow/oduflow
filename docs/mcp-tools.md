@@ -3671,17 +3671,17 @@ verified upgrade therefore has mail and payments switched off.
 
 | Tool | Purpose |
 |---|---|
-| `create_upgrade` | Select a named template and target major. The target must be the next major after the template's (one major per project; chain projects through a template saved from the verified copy). Scan the source and target checkouts and create Beads tasks before allocating an environment. The default target branch is <major>.0. |
+| `create_upgrade` | Select a named template and target major. The target must be the next major after the template's (one major per project; chain projects through a template saved from the verified copy). Scan the source and target checkouts and create Beads tasks before allocating an environment. `branch` is the git branch with the target-version code (default `<major>.0`); pass the branch where the custom modules are already ported, or let the agent port them in its own branch. `repo_url` defaults to the template's repository; `extra_addons` is `name:branch,…`. The project remembers this target code. The dashboard form has the same optional Target branch and Extra addons fields. |
 | `list_upgrades` | Find project IDs for the current team. |
 | `get_upgrade` | Read project status, tasks, environment IDs, saved artifacts and events. |
 | `get_upgrade_guide` | Look up historical model and module mappings by source/target pair. Optionally supply a module or model name to filter mappings. |
 | `upgrade_task` | Create tasks, record dependencies, claim, heartbeat, reclaim expired claims, comment, block and close tasks in Beads. Reclaim releases the expired assignment. Claim it with your own actor name. |
 | `upgrade_artifact` | Save or read the project's AGENTS.md, decisions, SQL notes, Odoo migration hooks and ORM checks. |
 | `upgrade_mappings` | Read team knowledge for this version pair, or share a decision with its module, source project, attempt and observed outcome. |
-| `assess_upgrade` | Repeat source/target checks on a branch and optional extra addons. Read the versioned summary `checks/preflight.json` through upgrade_artifact; each module's findings are in the file its `detail` field names (`checks/preflight/<source|target>/<module>.json`). The report has no size cap; agent-saved artifacts are limited to 1 MB. Set create_tasks=false for report-only mode. |
+| `assess_upgrade` | Repeat source/target checks. Omitted `branch`, `repo_url` and `extra_addons` use the project's target code; passed values replace it for later calls. Read the versioned summary `checks/preflight.json` through upgrade_artifact; each module's findings are in the file its `detail` field names (`checks/preflight/<source|target>/<module>.json`). The report has no size cap; agent-saved artifacts are limited to 1 MB. Set create_tasks=false for report-only mode. |
 | `submit_upgrade_experience` | Send a saved experience report revision to the Oduflow review queue. Requires the server opt-in. Returns delivery status and the receipt on acceptance. |
 | `finalize_upgrade` | After accepting the restored result, clean up archived project attempts. Retains the latest two live copies. Set preview=true to inspect candidates. |
-| `prepare_upgrade` | Supply the target repository branch and any required extra addon branches. Returns a disposable environment for SQL inspection before Odoo loads. |
+| `prepare_upgrade` | Check out the project's target code (or the `branch`, `repo_url` and `extra_addons` you pass, which replace it) on a fresh template copy. Push code changes first: the copy checks out the remote branch. Returns a disposable environment for SQL inspection before Odoo loads. |
 | `run_upgrade` | Snapshot scripts and start one detached Odoo update on the prepared attempt. Defaults to all installed modules. |
 | `get_upgrade_run` | Read the attempt status, log tail, image, commit and input hashes. Reconnect using the original attempt ID. |
 
