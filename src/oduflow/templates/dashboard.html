@@ -1343,6 +1343,22 @@
     14%, 64% { transform: translateX(2px); }
     22%, 72% { transform: translateX(0); }
   }
+  #upgrade-dialog { margin: auto; width: min(460px, calc(100vw - 32px)); max-height: 85vh;
+    background: var(--surface-raised); color: var(--text); border: 1px solid var(--border-raised);
+    border-radius: var(--radius); padding: 0; box-shadow: var(--shadow-modal); }
+  #upgrade-dialog::backdrop { background: var(--backdrop); }
+  #upgrade-dialog summary { cursor: pointer; margin-bottom: 10px; }
+  #upgrade-form-error { color: var(--red); }
+  .upgrade-toolbar { flex-wrap: wrap; align-items: center; }
+  .upgrade-toolbar label { display: flex; align-items: center; gap: 8px; margin-right: auto; max-width: 100%; }
+  #upgrade-projects { min-width: 0; width: auto; font-family: var(--font-mono); }
+  #upgrade-detail { overflow-wrap: anywhere; }
+  .upgrade-section { border-top: 1px solid var(--border); margin-top: 14px; padding-top: 12px; }
+  .upgrade-section h4 { margin-bottom: 6px; }
+  .upgrade-row { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 10px; margin-block: 4px; }
+  .upgrade-meta { color: var(--text-dim); font-size: var(--text-sm); }
+  .upgrade-log { max-height: 360px; overflow: auto; white-space: pre-wrap; font-family: var(--font-mono);
+    padding: 12px; margin: 8px 0; background: var(--bg); border: 1px solid var(--border); }
   .tab-toolbar { display: flex; justify-content: flex-end; gap: 8px; margin-bottom: 12px; }
   .hint { font-size: var(--text-xs); color: var(--text-dim); margin-top: 4px; }
   .fb-diagnostics {
@@ -1597,16 +1613,32 @@
 </div>
 
 <div id="tab-upgrades" class="tab-content">
-  <form id="upgrade-form" class="tab-toolbar">
-    <label>Source template <select name="template" required></select></label>
-    <label>Target Odoo <input name="target" type="number" min="15" max="20" value="20" required></label>
-    <label title="Git branch with the target-version code. Leave empty for the stock branch, e.g. 19.0.">Target branch <input name="branch" pattern="[A-Za-z0-9_./-]+" placeholder="default: <target>.0" autocomplete="off"></label>
-    <label title="Target branches of the template's extra addon repositories.">Extra addons <input name="extra_addons" placeholder="name:branch, …" autocomplete="off"></label>
-    <button class="btn-create" type="submit">Create upgrade</button>
+  <div class="tab-toolbar upgrade-toolbar">
+    <label>Project <select id="upgrade-projects" class="text-input" onchange="showUpgrade(this.value)" disabled></select></label>
     <button class="btn" type="button" onclick="loadUpgrades()">Refresh</button>
-  </form>
-  <div id="upgrade-projects" class="tab-toolbar" aria-label="Upgrade projects"></div>
+    <button class="btn-create" type="button" onclick="document.getElementById('upgrade-dialog').showModal()">Create upgrade</button>
+  </div>
   <section id="upgrade-detail" class="env-card" aria-live="polite"></section>
+  <dialog id="upgrade-dialog" aria-labelledby="upgrade-dialog-title">
+    <div class="modal-header"><h2 id="upgrade-dialog-title">Create upgrade</h2>
+      <button class="modal-close" aria-label="Close" onclick="this.closest('dialog').close()">&times;</button>
+    </div>
+    <form id="upgrade-form" class="modal-body">
+      <div class="form-group"><label for="upgrade-template">Source template</label>
+        <select id="upgrade-template" name="template" required></select></div>
+      <div class="form-group"><label for="upgrade-target">Target Odoo version</label>
+        <input id="upgrade-target" name="target" type="number" min="15" max="20" value="20" required></div>
+      <details><summary>Target code options</summary>
+        <div class="form-group"><label for="upgrade-branch">Target branch</label>
+          <input id="upgrade-branch" name="branch" pattern="[A-Za-z0-9_.\/\-]+" placeholder="Defaults to the target version, e.g. 20.0" autocomplete="off"></div>
+        <div class="form-group"><label for="upgrade-addons">Extra addon branches</label>
+          <input id="upgrade-addons" name="extra_addons" placeholder="name:branch, …" autocomplete="off"></div>
+      </details>
+      <p id="upgrade-form-error" role="alert"></p>
+      <div class="form-actions"><button class="btn" type="button" onclick="this.closest('dialog').close()">Cancel</button>
+        <button class="btn-create" type="submit">Create upgrade</button></div>
+    </form>
+  </dialog>
 </div>
 
 <div id="tab-templates" class="tab-content">
@@ -5663,17 +5695,74 @@ async function loadUpgrades() {
     const previous = select.value;
     select.replaceChildren(...templates.templates.map(t => new Option(t.template_name, t.template_name)));
     if (Array.from(select.options).some(o => o.value === previous)) select.value = previous;
-    list.replaceChildren();
-    for (const project of data.projects) {
-      const button = document.createElement('button');
-      button.className = 'btn';
-      button.textContent = project.template + ' → ' + project.target + '.0 · ' + project.id;
-      button.onclick = () => showUpgrade(project.id);
-      list.append(button);
+    list.replaceChildren(...data.projects.map(project => new Option(
+      project.template + ' → ' + project.target + '.0 · ' + project.id, project.id)));
+    list.disabled = !data.projects.length;
+    if (data.projects.length) {
+      if (data.projects.some(project => project.id === selectedUpgrade)) list.value = selectedUpgrade;
+      await showUpgrade(list.value);
+    } else {
+      selectedUpgrade = '';
+      list.add(new Option('No projects', ''));
+      detail.textContent = 'No upgrades yet.';
     }
-    if (data.projects.length) await showUpgrade(selectedUpgrade || data.projects[0].id);
-    else detail.textContent = 'No upgrades yet.';
+    if (!select.options.length) select.add(new Option('No templates available', ''));
   } catch (error) { detail.textContent = error.message; }
+}
+function upgradeElement(parent, tag, text, className) {
+  const element = document.createElement(tag);
+  element.textContent = text;
+  if (className) element.className = className;
+  parent.append(element);
+  return element;
+}
+function setUpgradeBadge(badge, state) {
+  const tones = {failed: 'exited', prepare_failed: 'exited', interrupted: 'partial',
+    succeeded: 'running', verified: 'running', needs_verification: 'partial'};
+  badge.textContent = state.replaceAll('_', ' ');
+  badge.className = 'badge badge-' + (tones[state] || 'neutral');
+}
+function renderUpgradeAttempt(parent, projectId, run) {
+  const row = upgradeElement(parent, 'div', '', 'upgrade-row');
+  upgradeElement(row, 'code', run.env_name);
+  const badge = upgradeElement(row, 'span', '');
+  setUpgradeBadge(badge, run.state);
+  upgradeElement(row, 'span', run.finished || run.created, 'upgrade-meta');
+  const toggle = upgradeElement(row, 'button', 'View log', 'btn');
+  const reason = upgradeElement(parent, 'p', '');
+  const panel = upgradeElement(parent, 'div', '');
+  panel.hidden = true;
+  const output = upgradeElement(panel, 'pre', '', 'upgrade-log');
+  const page = upgradeElement(panel, 'button', 'Read log from start', 'btn');
+  page.hidden = true;
+  let offset = 0;
+  function showReason(attempt) {
+    reason.textContent = attempt.reason || (attempt.exit_code ? 'Exit code ' + attempt.exit_code : '');
+  }
+  showReason(run);
+  async function readLog(fromStart) {
+    const button = fromStart ? page : toggle;
+    button.disabled = true;
+    try {
+      const url = '/api/upgrades/' + projectId + '/runs/' + run.id;
+      const {attempt} = await upgradeRequest(url + (fromStart ? '?offset=' + offset : ''));
+      setUpgradeBadge(badge, attempt.state);
+      showReason(attempt);
+      output.textContent = attempt.log || 'No output yet.';
+      offset = fromStart ? attempt.next_offset : 0;
+      page.hidden = !(offset < attempt.log_size);
+      page.textContent = fromStart ? 'Read next log page' : 'Read log from start';
+    } catch (error) { output.textContent = error.message; }
+    finally { button.disabled = false; }
+  }
+  toggle.setAttribute('aria-expanded', 'false');
+  toggle.onclick = () => {
+    panel.hidden = !panel.hidden;
+    toggle.textContent = panel.hidden ? 'View log' : 'Hide log';
+    toggle.setAttribute('aria-expanded', String(!panel.hidden));
+    if (!panel.hidden) readLog(false);
+  };
+  page.onclick = () => readLog(true);
 }
 async function showUpgrade(id) {
   selectedUpgrade = id;
@@ -5683,66 +5772,59 @@ async function showUpgrade(id) {
     const {project} = await upgradeRequest('/api/upgrades/' + id);
     if (selectedUpgrade !== id) return;
     detail.replaceChildren();
-    function line(tag, text) {
-      const el = document.createElement(tag);
-      el.textContent = text; detail.append(el); return el;
+    function section(title) {
+      const block = upgradeElement(detail, 'section', '', 'upgrade-section');
+      upgradeElement(block, 'h4', title);
+      return block;
     }
-    line('h3', project.template + ' → Odoo ' + project.target + '.0');
-    line('p', 'Project status · ' + project.state);
+    const header = upgradeElement(detail, 'div', '', 'upgrade-row');
+    upgradeElement(header, 'h3', project.template + ' → Odoo ' + project.target + '.0');
+    setUpgradeBadge(upgradeElement(header, 'span', ''), project.state);
     const code = project.code || {};
     const extras = Object.entries(code.extra_addons || {}).map(([name, ref]) => name + ':' + ref).join(', ');
-    line('p', 'Target branch · ' + (code.branch || project.target + '.0') + (extras ? ' · Extra addons · ' + extras : ''));
-    line('h4', 'Tasks');
-    if (!project.tasks.length) line('p', 'No tasks yet.');
-    for (const task of project.tasks) line('p', [task.id, task.status, task.assignee, task.title].filter(Boolean).join(' · '));
-    line('h4', 'Attempts');
-    if (!project.runs.length) line('p', 'No attempts yet.');
-    for (const run of project.runs) {
-      const button = line('button', run.env_name + ' · ' + run.state);
-      button.className = 'btn';
-      const output = line('pre', '');
-      output.style.whiteSpace = 'pre-wrap';
-      const page = line('button', 'Read log from start');
-      page.className = 'btn';
-      page.hidden = true;
-      const runUrl = '/api/upgrades/' + id + '/runs/' + run.id;
-      let offset = 0;
-      page.onclick = async () => {
-        try {
-          const {attempt} = await upgradeRequest(runUrl + '?offset=' + offset);
-          output.textContent = attempt.log || 'No output.';
-          offset = attempt.next_offset;
-          page.hidden = offset >= attempt.log_size;
-          page.textContent = 'Read next log page';
-        } catch (error) { output.textContent = error.message; }
-      };
-      button.onclick = async () => {
-        try {
-          const {attempt} = await upgradeRequest(runUrl);
-          offset = 0;
-          page.textContent = 'Read log from start';
-          page.hidden = !attempt.log_size;
-          button.textContent = run.env_name + ' · ' + attempt.state;
-          output.textContent = attempt.log || attempt.reason || 'No output yet.';
-        } catch (error) { output.textContent = error.message; }
-      };
+    upgradeElement(detail, 'p', 'Target branch · ' + (code.branch || project.target + '.0') +
+      (extras ? ' · Extra addons · ' + extras : ''), 'upgrade-meta');
+    const latest = section('Latest attempt');
+    const runs = project.runs.slice().reverse();
+    if (runs.length) renderUpgradeAttempt(latest, id, runs.shift());
+    else upgradeElement(latest, 'p', 'No attempts yet.', 'upgrade-meta');
+    const tasks = section('Tasks');
+    if (!project.tasks.length) upgradeElement(tasks, 'p', 'No tasks yet.', 'upgrade-meta');
+    for (const task of project.tasks) {
+      const row = upgradeElement(tasks, 'div', '', 'upgrade-row');
+      upgradeElement(row, 'span', task.title);
+      setUpgradeBadge(upgradeElement(row, 'span', ''), task.status);
+      upgradeElement(row, 'span', [task.id, task.assignee].filter(Boolean).join(' · '), 'upgrade-meta');
     }
-    line('h4', 'Journal');
-    for (const event of project.events) line('p', [event.time, event.event, event.attempt, event.name, event.task, event.actor, event.text, event.reason].filter(Boolean).join(' · '));
+    if (runs.length) {
+      const history = section('Previous attempts');
+      for (const run of runs) renderUpgradeAttempt(history, id, run);
+    }
+    const journal = section('Journal');
+    if (!project.events.length) upgradeElement(journal, 'p', 'No events yet.', 'upgrade-meta');
+    for (const event of project.events.slice().reverse()) {
+      const row = upgradeElement(journal, 'div', '', 'upgrade-row');
+      upgradeElement(row, 'time', event.time, 'upgrade-meta');
+      upgradeElement(row, 'span', [event.event, event.attempt, event.name, event.task, event.actor, event.text, event.reason].filter(Boolean).join(' · '));
+    }
   } catch (error) { if (selectedUpgrade === id) detail.textContent = error.message; }
 }
 document.getElementById('upgrade-form').addEventListener('submit', async event => {
   event.preventDefault();
   const form = event.target;
   const button = form.querySelector('[type=submit]');
+  const errorMessage = document.getElementById('upgrade-form-error');
+  errorMessage.textContent = '';
   button.disabled = true;
   try {
     const {project} = await upgradeRequest('/api/upgrades', {method: 'POST', headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({template: form.elements.template.value, target: Number(form.elements.target.value),
         branch: form.elements.branch.value.trim(), extra_addons: form.elements.extra_addons.value.trim()})});
     selectedUpgrade = project.id;
+    form.closest('dialog').close();
+    form.reset();
     await loadUpgrades();
-  } catch (error) { showToast(error.message, true); }
+  } catch (error) { errorMessage.textContent = error.message; }
   finally { button.disabled = false; }
 });
 
