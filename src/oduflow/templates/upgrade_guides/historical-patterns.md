@@ -8,6 +8,7 @@
 | Timesheet changes | Record historical cost, employee, task hierarchy and company before target recomputation. | Compare hours and cost by employee, project and period. |
 | Website documents | Detect legacy relation tables and optional MRP columns. Follow the old attachment to its product and filestore object. | Read the new product document and check checksum and visibility. |
 | Website template copies | Compare site-specific QWeb content with its upstream counterpart before either changes. | Reapply stock updates to matching copies and explicitly test customized templates. |
+| File-backed history retired by cleanup | Select the attachments to keep while the source filestore is mounted. Archive their bytes privately with size, SHA-1 and SHA-256, before target cleanup can remove the last reference. | Re-hash the archive and surviving attachments after migration. Check separately that the application still shows the history. |
 | Translations and company properties | Inventory every language and company key, including defaults and missing values. | Compare ORM reads in multiple languages/companies and test fallback values. |
 
 Evidence and applicability:
