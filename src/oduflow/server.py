@@ -50,6 +50,7 @@ from oduflow import (
     quotas,
     reaper,
     secret_store,
+    upgrade_acceptance,
     upgrade_assessment,
     upgrade_experience,
     upgrade_runs,
@@ -1538,6 +1539,10 @@ def save_as_template(
         f"Dump: {result['dump']}",
         f"Filestore: {result['filestore']}",
     ]
+    if result.get("upgrade_status"):
+        lines.append(
+            f"Upgrade template status: {result['upgrade_status']}. Production requires accept_upgrade."
+        )
     if affected:
         verb = "Reset" if reset_env_changes else "Remounted (changes preserved)"
         lines.append(f"{verb} filestore overlays for: {', '.join(affected)}")
@@ -1669,6 +1674,12 @@ def list_templates(ctx: Context | None = None) -> str:
         # Provenance: which code this database snapshot came from. A branch that
         # does not contain that commit will hit upgrade failures against newer data.
         origin_parts = []
+        if upgrade_origin := r.get("upgrade_origin"):
+            origin_parts.append(
+                "upgrade candidate"
+                if upgrade_origin.get("candidate")
+                else "upgrade draft"
+            )
         if r.get("source_branch"):
             origin_parts.append(str(r["source_branch"]))
         if r.get("source_commit"):
@@ -2190,6 +2201,7 @@ def assess_upgrade(
     extra_addons: str = "",
     create_tasks: bool = True,
     ctx: Context | None = None,
+    target_image: str = "",
 ) -> str:
     """Scan source and target checkouts, inspect the template and save a versioned preflight report before allocating a slot.
 
@@ -2206,6 +2218,7 @@ def assess_upgrade(
         repo_url,
         _parse_extra_addons(extra_addons) if extra_addons else {},
         create_tasks,
+        target_image=target_image,
     )
     return json.dumps(result)
 
@@ -2233,11 +2246,12 @@ def prepare_upgrade(
     repo_url: str = "",
     extra_addons: str = "",
     ctx: Context | None = None,
+    release: bool = False,
 ) -> str:
-    """Create a fresh isolated template copy with target checkout. Mail servers and
-    payment providers in the copy are deactivated. Use run_db_query on its env_name
-    before booting Odoo. Omitted branch, repo_url and extra_addons use the project's
-    target code (see create_upgrade); values you pass replace it."""
+    """Create a fresh copy and inventory source data before migration. Rehearsals
+    disable mail and payments. release=True preserves integration settings on an
+    internal network for a full run and independent acceptance. Omitted checkout
+    arguments use the project's target code."""
     team = _resolve_team(ctx)
     path = upgrades.directory(team, upgrade_id)
     template = json.loads((path / "project.json").read_text())["template"]
@@ -2262,8 +2276,61 @@ def prepare_upgrade(
                 repo_url,
                 task_id,
                 _parse_extra_addons(extra_addons) if extra_addons else {},
+                release=release,
             )
         )
+
+
+@mcp.tool()
+@handle_errors
+@with_team_lock
+@with_key_lock(template_lock_key, name_arg="template_name")
+def accept_upgrade(
+    upgrade_id: str, attempt_id: str, template_name: str, ctx: Context | None = None
+) -> str:
+    """Publish a full release attempt under a fresh name, restore its dump and filestore
+    independently and compare data and business assertions. Reuse the same name after
+    documenting expected differences in checks/changes.json."""
+    team = _resolve_team(ctx)
+    path = upgrades.directory(team, upgrade_id)
+    template = json.loads((path / "project.json").read_text())["template"]
+    metadata = json.loads(
+        pathlib.Path(team.get_template_metadata_path(template)).read_text()
+    )
+    if metadata.get("source_production"):
+        _check_unsanitized_production_copy(
+            team, metadata["source_production"], template
+        )
+    return json.dumps(
+        upgrade_acceptance.accept(
+            _get_settings(), team, path, attempt_id, template_name
+        )
+    )
+
+
+@mcp.tool()
+@handle_errors
+def get_upgrade_acceptance_report(
+    upgrade_id: str,
+    attempt_id: str,
+    offset: int = 0,
+    limit: int = 50,
+    ctx: Context | None = None,
+    *,
+    section: str = "changes",
+    table: str = "",
+) -> str:
+    """Page changes, business_tables, columns (supply table), or 19→20 oasis_checks on the restore."""
+    return json.dumps(
+        upgrade_acceptance.read_report(
+            upgrades.directory(_resolve_team(ctx), upgrade_id),
+            attempt_id,
+            offset,
+            limit,
+            section,
+            table,
+        )
+    )
 
 
 @mcp.tool()

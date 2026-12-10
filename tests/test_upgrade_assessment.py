@@ -1,12 +1,15 @@
 import hashlib
 import json
+import subprocess
 from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
 
 from oduflow import (
+    upgrade_acceptance,
     upgrade_data,
+    upgrade_inventory,
     upgrade_runs,
     upgrade_scan,
     upgrades,
@@ -34,6 +37,72 @@ def test_scan_skips_symlinked_source(tmp_path):
     (module / "outside.py").symlink_to(tmp_path.parent / "outside.py")
     report = upgrade_scan.scan({"main": tmp_path}, 20)
     assert report["issues"] == ["main/test_module/outside.py: skipped non-regular file"]
+
+
+def test_source_extra_scan_uses_the_captured_commit_after_the_branch_moves(
+    tmp_path, monkeypatch
+):
+    from oduflow import upgrade_assessment as assessment
+
+    team = TeamSettings(team_id="1", data_dir=str(tmp_path))
+    repo = tmp_path / "source-repo"
+
+    def git(*args):
+        return subprocess.check_output(
+            [
+                "git",
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.test",
+                *args,
+            ],
+            text=True,
+        ).strip()
+
+    git("init", "-qb", "19.0", str(repo))
+    marker = repo / "revision.txt"
+    marker.write_text("captured")
+    git("-C", str(repo), "add", "revision.txt")
+    git("-C", str(repo), "commit", "-qm", "snapshot")
+    captured = git("-C", str(repo), "rev-parse", "HEAD")
+    marker.write_text("new tip")
+    git("-C", str(repo), "commit", "-qam", "post-snapshot")
+    head = git("-C", str(repo), "rev-parse", "HEAD")
+    bare = Path(team.shared_repos_dir) / "custom"
+    bare.parent.mkdir(parents=True)
+    git("clone", "--bare", str(repo), str(bare))
+    monkeypatch.setattr(
+        assessment.env_ops,
+        "_clone_repo",
+        lambda url, ref, dest, *args, **kwargs: git(
+            "clone", "-qb", ref, str(repo), dest
+        ),
+    )
+    monkeypatch.setattr(
+        assessment.extra_addons,
+        "ensure_shared_checkout",
+        lambda *args: {"path": str(repo), "revision": head},
+    )
+    monkeypatch.setattr(
+        assessment.upgrade_scan,
+        "scan",
+        lambda roots, target: {
+            "extra_contents": (roots["extra/custom"] / "revision.txt").read_text()
+        },
+    )
+    result = assessment.checkout_scan(
+        team,
+        {"extra_addon_revisions": {"custom": captured}},
+        "https://192.0.2.1/repo.git",
+        "19.0",
+        {"custom": "19.0"},
+        20,
+        captured,
+    )
+    assert result["revisions"] == {"main": captured, "extra/custom": captured}
+    assert result["extra_contents"] == "captured"
+    assert marker.read_text() == "new tip"
 
 
 def test_verify_detects_new_ids_changed_hours_and_enabled_payments():
@@ -91,9 +160,14 @@ def test_finalize_uses_identity_archives_and_retains_newest(tmp_path, monkeypatc
             (folder / "inputs/check.sql").write_text("edited")
     client.containers.get.side_effect = containers.__getitem__
     monkeypatch.setattr(upgrade_runs, "get_client", lambda: client)
+    accepted = {"attempt": runs[-1]["id"], "candidate": "v20"}
     monkeypatch.setattr(
-        upgrades, "detail", lambda _: {"state": "verified", "runs": runs}
+        upgrades,
+        "detail",
+        lambda _: {"state": "verified", "runs": runs, "accepted": accepted},
     )
+    monkeypatch.setattr(upgrade_acceptance, "current", lambda _: accepted)
+    monkeypatch.setattr(upgrade_acceptance, "require_candidate", lambda *_: accepted)
     monkeypatch.setattr(upgrade_runs.env_ops, "list_environments", lambda *args: envs)
     delete = Mock(return_value=[])
     monkeypatch.setattr(upgrade_runs.env_ops, "delete_environment", delete)
@@ -158,6 +232,7 @@ def test_assessment_port_report_preserves_revisions_and_groups_access(
 
     monkeypatch.setattr(assessment, "checkout_scan", checkout)
     values = {
+        upgrade_inventory.PENDING: {"missing_module": "to remove"},
         upgrade_data.MODULES: {"base": "19.0.1.0", "missing_module": "19.0.1.0"},
         upgrade_data.ODISHA: {"states": [4], "new": None},
     }
@@ -166,13 +241,16 @@ def test_assessment_port_report_preserves_revisions_and_groups_access(
     )
     client = Mock()
     client.images.get.return_value.id = "stock20"
-    client.containers.run.return_value = b'["base"]'
+    scanner = client.containers.create.return_value
+    scanner.wait.return_value = {"StatusCode": 0}
+    scanner.logs.return_value = b'["base"]'
     monkeypatch.setattr(assessment, "get_client", lambda: client)
     result = assessment.assessment(settings, team, tmp_path, "20.0", "", {}, False)
     payload = json.loads(
         upgrades.artifact(tmp_path, result["artifact"], revision=result["revision"])
     )
     assert result["coverage"] == "incomplete"
+    assert payload["pending"] == {"missing_module": "to remove"}
     assert payload["checkouts"]["target"]["revisions"] == {"main": "b" * 40}
     assert not payload["installed"]["missing_module"]["available"]
     assert {t for t in result["task_topics"] if "IR-ACCESS" in t} == {

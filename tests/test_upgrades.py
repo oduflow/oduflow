@@ -91,7 +91,7 @@ def test_concurrent_launch_reconnect_and_archive(
     with pytest.raises(ConflictError):
         upgrade_runs.start(path, run_id, "base")
     result = upgrades.detail(path)
-    assert result["state"] == ("verified" if not exit_code else "failed")
+    assert result["state"] == ("needs_verification" if not exit_code else "failed")
     assert result["runs"][0]["state"] == expected
     client.containers.get.side_effect = AssertionError(
         "Terminal attempt must use the archive"
@@ -106,6 +106,9 @@ def test_concurrent_launch_reconnect_and_archive(
 
 
 def test_dashboard_reads_team_project(project, monkeypatch):
+    monkeypatch.setattr(
+        "oduflow.upgrade_assessment.template_query", lambda *args: {"base": "19.0.1.0"}
+    )
     monkeypatch.setattr(
         "oduflow.upgrade_assessment.run_assessment",
         lambda *args: {"coverage": "complete"},

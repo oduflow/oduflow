@@ -1,11 +1,12 @@
-"""Upgrade copies must not reach real mailboxes or payment providers.
+"""Neutralize mail and payments in disposable upgrade rehearsals.
 
 Regular environments are neutralized by ``odoo neutralize`` when they are
 created. An upgrade copy skips that step: the target version's neutralize SQL
 does not fit the source schema. This script works on both schemas instead and
 deactivates every outgoing and incoming mail server and every payment
 provider. The detached runner applies it before the migration and again after
-it, before ``checks/verify.py``; prepare applies it to the fresh copy.
+it, before ``checks/verify.py``. Prepare captures the pristine baseline first.
+Release copies preserve the flags and run on an internal network.
 
 The script runs with the Odoo image's own Python, so it must stay
 self-contained (standard library plus psycopg2).

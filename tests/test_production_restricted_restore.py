@@ -754,7 +754,7 @@ def test_an_environment_is_promoted_as_the_productions_role(tmp_path):
     settings, team = _settings(tmp_path)
     creds = _production_role(team)
     role = creds["pg_user"]
-    docker = _FakeDocker()
+    docker = _FakeDocker(answers={"substring(latest_version": b"19"})
     db = production_ops.prod_db_name(team, "erp")
     staged = f"{db}__restore"
     source_env = {
@@ -808,6 +808,11 @@ def test_an_environment_is_promoted_as_the_productions_role(tmp_path):
         )
     ]
     assert docker.execs(PROD) == []
+    assert [
+        (user, database)
+        for _, user, database, sql in docker.sql(PROD)
+        if "substring(latest_version" in sql
+    ] == [(role, staged), (role, db)]
     (client,) = docker.clients()
     assert client["image"] == PROD_IMAGE
     assert client["command"] == ["--no-owner", "-w", "-d", staged, "/restore/dump"]

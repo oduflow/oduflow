@@ -89,13 +89,16 @@ def _bd(path: Path, *args: str, actor: str = "oduflow") -> str:
     return result.stdout.strip()
 
 
-def create(team: TeamSettings, template: str, target: int) -> dict[str, Any]:
+def create(
+    team: TeamSettings, template: str, target: int, *, source: int | None = None
+) -> dict[str, Any]:
     meta = Path(team.get_template_metadata_path(template))
     if not meta.is_file():
         raise NotFoundError(f"Unknown template {template}")
-    source = major_from_image_reference(
-        json.loads(meta.read_text()).get("odoo_image", "")
-    )
+    if source is None:
+        source = major_from_image_reference(
+            json.loads(meta.read_text()).get("odoo_image", "")
+        )
     if source is None:
         raise ValueError(
             "The template metadata needs an identifiable Odoo source major."
@@ -107,8 +110,7 @@ def create(team: TeamSettings, template: str, target: int) -> dict[str, Any]:
         # checks exist per adjacent pair, so a jump would run without them.
         raise ValueError(
             f"Upgrade one major at a time: this template is Odoo {source}, so "
-            f"choose target {source + 1}. After that upgrade is verified, save the "
-            "upgraded copy as a template and create the next project from it."
+            f"choose target {source + 1}. Create the next project from the accepted candidate template."
         )
     upgrade_id = uuid.uuid4().hex[:16]
     path = Path(team.data_dir, "upgrades", upgrade_id)
@@ -299,15 +301,20 @@ def detail(path: Path) -> dict[str, Any]:
     if any(run["state"] in {"running", "launching", "preparing"} for run in runs):
         state = "in_progress"
     elif state == "succeeded":
-        last = runs[-1]
-        state = (
-            "verified"
-            if "all" in last["modules"] and "checks/verify.py" in last["inputs"]
-            else "needs_verification"
-        )
+        state = "needs_verification"
+    from oduflow import upgrade_acceptance
+
+    accepted = upgrade_acceptance.current(path)
+    if (
+        accepted
+        and state == "needs_verification"
+        and accepted["attempt"] == runs[-1]["id"]
+    ):
+        state = "verified"
     return {
         **info,
         "state": state,
+        "accepted": accepted,
         "artifacts": ["AGENTS.md"]
         + sorted(
             str(p.relative_to(path / "work"))

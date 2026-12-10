@@ -12,7 +12,7 @@ import pytest
 
 from oduflow import backup_ops
 from oduflow.docker_ops import pgvector, production_ops
-from oduflow.errors import ExternalCommandError, PrerequisiteNotMetError
+from oduflow.errors import ConflictError, ExternalCommandError, PrerequisiteNotMetError
 from oduflow.naming import get_filestore_paths
 from oduflow.settings import BackupSettings, Settings, TeamSettings
 
@@ -325,6 +325,7 @@ def _env_restore_patches(*, container=None, source_env=None, copy_result=None):
             ),
             patch.object(backup_ops.production_registry, "update_production"),
             patch.object(backup_ops, "database_uses_vector", return_value=False),
+            patch.object(backup_ops, "_check_data_restore_major"),
             patch.object(backup_ops, "get_client", return_value=client),
             patch.object(production_ops, "_source_env_info", return_value=source_env),
             patch.object(production_ops, "_get_container", return_value=container),
@@ -378,6 +379,30 @@ def test_env_restore_swaps_staged_pair_without_backup_config(tmp_path):
     assert result["healthy"] is True
     assert result["source_environment"] == "feature-x"
     assert result["warning"] == ""
+
+
+@pytest.mark.parametrize(
+    "old,staged,tag",
+    [
+        ("18", "19", "customer:latest"),
+        ("19", "18", "odoo:19.0"),
+        ("19", "", "odoo:19.0"),
+    ],
+)
+def test_env_restore_blocks_incompatible_or_unreadable_staged_database(
+    tmp_path, old, staged, tag
+):
+    settings, _ = _env_restore_settings(tmp_path)
+    with (
+        patch.object(backup_ops, "_exec_sql", side_effect=[staged, old]) as sql,
+        pytest.raises(ConflictError, match="Odoo major"),
+    ):
+        backup_ops._check_data_restore_major(
+            MagicMock(), settings, None, tag, "prod_role", "prod", "staged"
+        )
+    assert [
+        (call.kwargs["db"], call.kwargs["user"]) for call in sql.call_args_list
+    ] == [("staged", "prod_role"), ("prod", "prod_role")]
 
 
 def test_env_restore_copy_failure_leaves_production_running(tmp_path):

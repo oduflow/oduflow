@@ -15,7 +15,14 @@ from pathlib import Path
 from typing import Any
 
 import docker
-from oduflow import git_ops, upgrades
+from oduflow import (
+    git_ops,
+    production_registry,
+    upgrade_acceptance,
+    upgrade_inventory,
+    upgrade_oasis,
+    upgrades,
+)
 from oduflow.docker_ops import env_ops, system_ops
 from oduflow.docker_ops.client import get_client
 from oduflow.errors import (
@@ -27,7 +34,7 @@ from oduflow.errors import (
 )
 from oduflow.fsutil import atomic_write_private_json, copy_tenant_tree
 from oduflow.locking import LockManager
-from oduflow.naming import get_resource_name
+from oduflow.naming import get_resource_name, normalize_env_vars
 from oduflow.settings import Settings, TeamSettings
 
 logger = logging.getLogger(__name__)
@@ -59,11 +66,11 @@ if not started.exists():
     def data_check(phase):
         return subprocess.run([sys.executable, str(check_data), phase, db]).returncode
     def neutralize():
-        if not neutral.is_file():
+        if options.get("release") or not neutral.is_file():
             return 0
         return subprocess.run([sys.executable, str(neutral), db]).returncode
     code = neutralize()
-    if code == 0 and check_data.is_file():
+    if code == 0 and check_data.is_file() and not (root / "source-data.json").exists():
         code = data_check("before")
     if code == 0:
         code = subprocess.run(args).returncode
@@ -77,6 +84,12 @@ if not started.exists():
         with check.open() as script:
             code = subprocess.run(["/entrypoint.sh", "odoo", "shell", "-d", db,
                                    "--no-http"], stdin=script).returncode
+    if code == 0 and options.get("release"):
+        snapshot = root / "migrated.jsonl.gz.tmp"
+        with snapshot.open("wb") as stream:
+            code = subprocess.run([sys.executable, str(root / "oduflow_inventory.py"), db], stdout=stream).returncode
+        if code == 0:
+            snapshot.replace(root / "migrated.jsonl.gz")
     temp = root / "exit.tmp"
     temp.write_text(str(code))
     temp.replace(root / "exit")
@@ -93,6 +106,7 @@ def prepare(
     repo_url: str,
     task_id: str,
     extra_addons: dict[str, str],
+    release: bool = False,
 ) -> dict[str, Any]:
     project = json.loads((path / "project.json").read_text())
     template = project["template"]
@@ -100,8 +114,63 @@ def prepare(
     branch, repo_url, extra_addons = upgrades.target_code(
         path, branch, repo_url, extra_addons
     )
-    if metadata.get("extra_addons") and not extra_addons:
-        raise ValueError("Supply the required target-version extra_addons branches.")
+    plan_file = path / "work/checks/module-plan.json"
+    plan = upgrade_acceptance.read_module_plan(plan_file)
+    missing = (
+        system_ops._normalize_extra_addons(metadata.get("extra_addons") or {}).keys()
+        - extra_addons.keys()
+    )
+    for name in sorted(missing):
+        if not plan.get("omit_extra_addons", {}).get(name):
+            raise ValueError(
+                f"Supply target extra_addons for {name} or document its replacement in checks/module-plan.json."
+            )
+    from oduflow import upgrade_assessment, upgrade_data
+
+    installed = upgrade_assessment.template_query(
+        settings, team, template, upgrade_data.MODULES
+    )
+    if not installed.get("base", "").startswith(str(project["source"]) + "."):
+        raise ConflictError(
+            "Template base version changed. Create a project for its actual source major."
+        )
+    pending = upgrade_assessment.template_query(
+        settings, team, template, upgrade_inventory.PENDING
+    )
+    for name, state in pending.items():
+        review = plan.get("pending", {}).get(name, {})
+        if (
+            review.get("state") != state
+            or not isinstance(review.get("reason"), str)
+            or not review["reason"].strip()
+            or (release and review.get("outcome") not in {"installed", "uninstalled"})
+        ):
+            raise ConflictError(
+                f"Review pending module {name} ({state}) in checks/module-plan.json."
+            )
+    report_file = path / "work" / upgrades.PREFLIGHT
+    report = json.loads(report_file.read_text()) if report_file.is_file() else {}
+    identity = upgrade_acceptance.generation(Path(team.get_template_dir(template)))
+    if report.get("source_generation", identity) != identity:
+        raise ConflictError("Template generation changed. Run assess_upgrade again.")
+    if release:
+        upgrade_acceptance.require_candidate(team, template)
+        code = {"branch": branch, "repo_url": repo_url, "extra_addons": extra_addons}
+        if (
+            report.get("code") != code
+            or report.get("source_generation") != identity
+            or report.get("image")
+            != (project.get("target_image") or f"odoo:{project['target']}.0")
+            or not report.get("image_id")
+            or "Target image has no verified base manifest" in report["issues"]
+        ):
+            raise ConflictError(
+                "Assess this exact source and target code before preparing a release."
+            )
+        if any(not plan.get("coverage", {}).get(issue) for issue in report["issues"]):
+            raise ConflictError(
+                "Resolve preflight issues or record specific coverage decisions in checks/module-plan.json."
+            )
     if not branch or branch.startswith("-") or not re.fullmatch(r"[\w./-]+", branch):
         raise ValueError("Provide the target git branch.")
     remote = repo_url or metadata.get("repo_url", "")
@@ -127,6 +196,10 @@ def prepare(
             remote,
             task_id,
             extra_addons,
+            release,
+            report,
+            identity,
+            repo_url,
         )
 
 
@@ -142,23 +215,61 @@ def _prepare_locked(
     remote: str,
     task_id: str,
     extra_addons: dict[str, str],
+    release: bool,
+    report: dict[str, Any],
+    identity: str,
+    configured_url: str,
 ) -> dict[str, Any]:
     template = project["template"]
     env_name = f"upg-{run_id}"
-    info = {
+    code = {"repo_url": configured_url, "branch": branch, "extra_addons": extra_addons}
+    pair = (project["source"], project["target"]) == (19, 20)
+    info: dict[str, Any] = {
         "id": run_id,
+        "release": release,
+        "source_generation": identity,
+        "code": code,
+        "pair_checks": pair,
+        "source_seal": upgrade_acceptance.source_seal(team, template)
+        if release
+        else None,
+        "production": {
+            "name": metadata["source_production"],
+            "stopped": metadata.get("stopped_source"),
+        }
+        if metadata.get("source_production")
+        else {},
+        "assessment": upgrade_acceptance.digest(path / "work" / upgrades.PREFLIGHT)
+        if report
+        else "",
+        "module_plan": upgrade_acceptance.module_plan_revision(path),
         "env_name": env_name,
         "branch": branch,
         "task": task_id,
         "state": "preparing",
         "supports_data_checks": True,
         "created": upgrades.now(),
-        "image": f"odoo:{project['target']}.0",
+        "image": project.get("target_image") or f"odoo:{project['target']}.0",
     }
     atomic_write_private_json(str(run / "attempt.json"), info)
     upgrades.record(path, "preparing", attempt=run_id, env_name=env_name)
     created = False
     try:
+        reader = run / "inventory.py"
+        shutil.copyfile(upgrade_inventory.__file__, reader)
+        oasis = run / upgrade_oasis.SCRIPT if release and pair else None
+        if oasis:
+            shutil.copyfile(upgrade_oasis.__file__, oasis)
+        if release:
+            # Only the isolated release copy inherits a managed production's
+            # recorded references. A normal development template can be sanitized.
+            origin = metadata.get("source_production")
+            source = (
+                production_registry.get_production(team, origin) if origin else metadata
+            )
+            env_vars = normalize_env_vars(source.get("env_vars") or {})
+        else:
+            env_vars = system_ops._template_env_vars(metadata, template)
         result = env_ops.create_environment(
             settings,
             team,
@@ -169,19 +280,58 @@ def _prepare_locked(
             template_name=template,
             git_user=metadata.get("git_user", ""),
             extra_addons=extra_addons,
-            env_vars=system_ops._template_env_vars(metadata, template) or None,
+            env_vars=env_vars or None,
             upgrade_attempt=run_id,
+            upgrade_copy=upgrade_acceptance.Copy(
+                path.name,
+                run / "source.jsonl.gz",
+                release,
+                check_pair=pair,
+                reader=reader,
+                oasis_reader=oasis,
+            ),
         )
         created = True
+        if oasis:
+            info["oasis_baseline"] = upgrade_acceptance.digest(
+                run / upgrade_oasis.BASELINE
+            )
+            info["oasis_reader"] = upgrade_acceptance.digest(oasis)
         commit = git_ops.rev_parse(str(Path(result["workspace"], "repo")))
+        before = upgrade_acceptance.header(run / "source.jsonl.gz")
+        if (
+            not before["installed"]
+            .get("base", "")
+            .startswith(str(project["source"]) + ".")
+        ):
+            raise ConflictError("Cloned database has the wrong source major.")
+        if release:
+            revisions = {
+                "main": commit,
+                **{"extra/" + k: v for k, v in result["extra_addon_revisions"].items()},
+            }
+            if (
+                report["checkouts"]["target"]["revisions"] != revisions
+                or result["image_id"] != report["image_id"]
+                or before["pending"] != report["pending"]
+                or before["installed"]
+                != {k: v["version"] for k, v in report["installed"].items()}
+            ):
+                raise ConflictError(
+                    "Preflight and actual clone differ. Reassess the template and target revisions."
+                )
         info.update(
             state="prepared",
             container=result["container_id"],
             commit=commit,
             image_id=result["image_id"],
             extra_addon_revisions=result["extra_addon_revisions"],
+            baseline=upgrade_acceptance.digest(run / "source.jsonl.gz"),
+            pair_baseline=upgrade_acceptance.digest(run / "source-data.json")
+            if pair
+            else "",
             # Mail servers and payment providers are deactivated (env_ops).
-            neutralized=True,
+            neutralized=not release,
         )
     except Exception as exc:
         if created:
@@ -208,7 +358,9 @@ def _prepare_locked(
         )
         raise
     atomic_write_private_json(str(run / "attempt.json"), info)
-    upgrades.record(path, "prepared", attempt=run_id, commit=commit, neutralized=True)
+    upgrades.record(
+        path, "prepared", attempt=run_id, commit=commit, neutralized=not release
+    )
     return info
 
 
@@ -260,12 +412,43 @@ def start(path: Path, run_id: str, modules: str) -> dict[str, Any]:
         if container.status != "running":
             raise ConflictError("Prepared environment is stopped.")
         if info["state"] == "prepared":
+            if info.get("release"):
+                upgrade_acceptance.verify_runner_code(container, info)
+                if names != ["all"]:
+                    raise ConflictError("Release attempts must run all modules.")
+                if not upgrade_acceptance.assertion_lines(
+                    path / "work/checks/verify.py"
+                ):
+                    raise ConflictError(
+                        "Save executable business assertions in checks/verify.py before launch."
+                    )
+                if (
+                    upgrade_acceptance.digest(path / "work" / upgrades.PREFLIGHT)
+                    != info["assessment"]
+                    or upgrade_acceptance.module_plan_revision(path)
+                    != info["module_plan"]
+                    or not upgrade_acceptance.matches_project(
+                        json.loads((path / "project.json").read_text()), info
+                    )
+                ):
+                    raise ConflictError(
+                        "Inputs changed after prepare. Prepare a fresh release attempt."
+                    )
             bundle = run / "inputs"
             if bundle.exists():
                 shutil.rmtree(bundle)
             copy_tenant_tree(str(path / "work"), str(bundle))
             if any(p.is_symlink() for p in bundle.rglob("*")):
                 raise ConflictError("Upgrade inputs must be regular files.")
+            if info.get("release"):
+                shutil.copyfile(run / "inventory.py", bundle / "oduflow_inventory.py")
+                if info.get("oasis_reader"):
+                    frozen = run / upgrade_oasis.SCRIPT
+                    if upgrade_acceptance.digest(frozen) != info["oasis_reader"]:
+                        raise ConflictError(
+                            "OASIS checks changed after prepare. Prepare a fresh release."
+                        )
+                    shutil.copyfile(frozen, bundle / upgrade_oasis.SCRIPT)
             if (bundle / "pre.py").is_file():
                 # Odoo 15 has no --pre-upgrade-scripts; refuse before launch
                 # instead of failing the attempt on an unknown option.
@@ -289,7 +472,8 @@ def start(path: Path, run_id: str, modules: str) -> dict[str, Any]:
                     bundle / "oduflow_data_check.py",
                 )
             atomic_write_private_json(
-                str(bundle / "options.json"), {"modules": ",".join(names)}
+                str(bundle / "options.json"),
+                {"modules": ",".join(names), "release": info.get("release", False)},
             )
             info.update(
                 state="launching",
@@ -432,6 +616,26 @@ def inspect(path: Path, run_id: str, log_offset: int | None = None) -> dict[str,
             ):
                 state = "interrupted"
         if state != info["state"]:
+            if state == "succeeded" and info.get("release"):
+                try:
+                    upgrade_acceptance.verify_runner_code(container, info)
+                except ConflictError as exc:
+                    state = "failed"
+                    info["reason"] = str(exc)
+                else:
+                    partial = run / "migrated.jsonl.gz.tmp"
+                    try:
+                        system_ops._copy_file_from_container(
+                            container,
+                            "/tmp/oduflow-upgrade/migrated.jsonl.gz",
+                            str(partial),
+                        )
+                        info["migrated_inventory"] = (
+                            upgrade_acceptance.inventory_digest(partial)
+                        )
+                        partial.replace(run / "migrated.jsonl.gz")
+                    finally:
+                        partial.unlink(missing_ok=True)
             with (run / "execution.log").open("wb") as stream:
                 for block in container.logs(stream=True, follow=False):
                     stream.write(block)
@@ -453,7 +657,12 @@ def finalize(
 ) -> dict[str, Any]:
     """Release archived project attempts after acceptance, retaining the newest two live copies."""
     project = upgrades.detail(path)
-    if project["state"] != "verified":
+    accepted = project.get("accepted")
+    if (
+        project["state"] != "verified"
+        or not accepted
+        or upgrade_acceptance.require_candidate(team, accepted["candidate"]) != accepted
+    ):
         raise ConflictError(
             "Finalize after the integrated migration and verification succeed."
         )
@@ -464,14 +673,17 @@ def finalize(
         if r["env_name"] in live
         and live[r["env_name"]].get("upgrade_attempt") == r["id"]
     ]
+    keep = {r["id"] for r in owned[-2:]} | {accepted["attempt"]}
     result: dict[str, Any] = {
-        "retained": [r["env_name"] for r in owned[-2:]],
+        "retained": [r["env_name"] for r in owned if r["id"] in keep],
         "eligible": [],
         "released": [],
         "skipped": {},
     }
-    for run in owned[:-2]:
+    for run in owned:
         name, rid = run["env_name"], upgrades.identifier(run["id"])
+        if rid in keep:
+            continue
         if (
             name != "upg-" + rid
             or run["state"] not in {"failed", "succeeded", "interrupted"}
@@ -483,6 +695,8 @@ def finalize(
             locks.env_lock(name, team.team_id, operation="finalize_upgrade"),
             upgrades.locked(path),
         ):
+            if upgrade_acceptance.current(path) != accepted:
+                raise ConflictError("Acceptance changed during cleanup.")
             folder, info = _metadata(path, rid)
             archive = folder / "execution.log"
             if (
@@ -518,9 +732,16 @@ def finalize(
                 warnings = env_ops.delete_environment(
                     settings, team, name, delete_branch=False
                 )
-                result["released"].append(name)
+                if warnings:
+                    result["skipped"][name] = "partial cleanup: " + ", ".join(warnings)
+                else:
+                    result["released"].append(name)
                 upgrades.record_locked(
-                    path, "copy_released", attempt=rid, env_name=name, warnings=warnings
+                    path,
+                    "copy_cleanup_incomplete" if warnings else "copy_released",
+                    attempt=rid,
+                    env_name=name,
+                    warnings=warnings,
                 )
     if not preview:
         upgrades.record(path, "final_cleanup", **result)

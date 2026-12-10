@@ -7,7 +7,7 @@ from typing import Any
 
 # Values are stable database IDs or aggregates, suitable for a project journal.
 MODULES = """SELECT coalesce(json_object_agg(name, latest_version), '{}')
-             FROM ir_module_module WHERE state='installed'"""
+             FROM ir_module_module WHERE state IN ('installed','to upgrade','to remove')"""
 ODISHA = """SELECT json_build_object(
     'states', coalesce(json_agg(s.id ORDER BY s.id), '[]'),
     'old', (SELECT res_id FROM ir_model_data WHERE module='base' AND

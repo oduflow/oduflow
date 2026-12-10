@@ -768,6 +768,11 @@ one. Take a `snapshot_production` first if the current production data may
 still be needed. `snapshot_id` and `from_environment` are mutually
 exclusive.
 
+The staged database must have the production's Odoo major. A major upgrade
+uses a separate production created from the independently restored candidate.
+The [major-version upgrade workflow](mcp-tools.md#major-version-upgrades)
+describes the write freeze, acceptance checks and traffic switch.
+
 The filestore engine (a clean-room, duplicacy-inspired content-defined
 chunking store) deduplicates across daily revisions *and* across a team's
 productions; retention (`keep`) is applied weekly with safe two-step fossil

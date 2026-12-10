@@ -4345,6 +4345,11 @@ one. Take a `snapshot_production` first if the current production data may
 still be needed. `snapshot_id` and `from_environment` are mutually
 exclusive.
 
+The staged database must have the production's Odoo major. A major upgrade
+uses a separate production created from the independently restored candidate.
+The [major-version upgrade workflow](mcp-tools.md#major-version-upgrades)
+describes the write freeze, acceptance checks and traffic switch.
+
 The filestore engine (a clean-room, duplicacy-inspired content-defined
 chunking store) deduplicates across daily revisions *and* across a team's
 productions; retention (`keep`) is applied weekly with safe two-step fossil
@@ -10246,6 +10251,10 @@ not match the source's commit. A snapshot restore needs about twice the dump
 size free in the team's `tmp` directory plus room for a second copy of the
 filestore; see [How a snapshot restore runs](production.md#how-a-snapshot-restore-runs).
 
+A restore from a dev environment checks the Odoo major installed in the staged
+database against the production before swapping data. For a major upgrade, use
+the accepted template to create a separate production.
+
 Lock: production + backup store. Destructive for current data.
 { .odu-tool-meta }
 
@@ -10642,13 +10651,13 @@ server's OS and CPU from GitHub, checks it against the release's
 the cached directory to pick up a newer release. On servers without internet
 access, set `[server] beads_auto_install = false` and install `bd` by hand.
 
-Before handing out an upgrade copy, Oduflow deactivates every outgoing and
-incoming mail server and every payment provider in it (`active = false`;
-payment providers before Odoo 20 have no `active` field and are set to
-`state = 'disabled'`) and unpublishes the providers. `run_db_query` on a
-prepared copy shows this neutralized data. The detached runner repeats this before the migration
-and again after it, before `checks/verify.py` runs. A copy kept after a
-verified upgrade therefore has mail and payments switched off.
+Each attempt inventories the source before the first migration or neutralization.
+A rehearsal disables outgoing mail, incoming mail and payment providers. A release
+attempt restores the source archive, copies the entire filestore, preserves the
+original integration settings and runs on a Docker internal network with PostgreSQL.
+Allow disk space for the private copies and a temporary verification environment.
+Repositories with additional system or Python requirements can use a target image
+with their dependencies installed. Select it with `assess_upgrade(target_image=…)`.
 
 | Tool | Purpose |
 |---|---|
@@ -10661,19 +10670,91 @@ verified upgrade therefore has mail and payments switched off.
 | `upgrade_mappings` | Read team knowledge for this version pair, or share a decision with its module, source project, attempt and observed outcome. |
 | `assess_upgrade` | Repeat source/target checks. Omitted `branch`, `repo_url` and `extra_addons` use the project's target code; passed values replace it for later calls. Read the versioned summary `checks/preflight.json` through upgrade_artifact; each module's findings are in the file its `detail` field names (`checks/preflight/<source|target>/<module>.json`). The report has no size cap; agent-saved artifacts are limited to 1 MB. Set create_tasks=false for report-only mode. |
 | `submit_upgrade_experience` | Send a saved experience report revision to the Oduflow review queue. Requires the server opt-in. Returns delivery status and the receipt on acceptance. |
-| `finalize_upgrade` | After accepting the restored result, clean up archived project attempts. Retains the latest two live copies. Set preview=true to inspect candidates. |
-| `prepare_upgrade` | Check out the project's target code (or the `branch`, `repo_url` and `extra_addons` you pass, which replace it) on a fresh template copy. Push code changes first: the copy checks out the remote branch. Returns a disposable environment for SQL inspection before Odoo loads. |
+| `prepare_upgrade` | Prepare a fresh attempt. Set `release=true` for a full replay of the assessed source and exact target revisions. |
+| `accept_upgrade` | Publish a succeeded release under a fresh `template_name`, restore the archive into another database and run the comparison and business checks. Reuse the name to review the same candidate. |
+| `get_upgrade_acceptance_report` | Page through `changes` (default), `business_tables`, `columns` or `oasis_checks` with `section`, `offset` and `limit`. For columns, also pass `table`. The report identifies the two inventories compared, unresolved modules and unreadable content. |
+| `finalize_upgrade` | Preview or release older archived attempts after acceptance. The accepted attempt and the two newest live copies are retained. |
 | `run_upgrade` | Snapshot scripts and start one detached Odoo update on the prepared attempt. Defaults to all installed modules. |
 | `get_upgrade_run` | Read the attempt status, log tail, image, commit and input hashes. Reconnect using the original attempt ID. |
 
 Use `run_db_query` with the prepared environment name to inspect source records.
-Save global preparation in `pre.py`, phased scripts under
-`migrations/<module>/<target-module-version>/`, and business assertions in
-`checks/verify.py`. The latter runs through the target Odoo shell after a
-successful update. Review its coverage when interpreting the verified status.
-Each attempt keeps its inputs and completed execution log in `runs/<attempt>/`.
-A fresh attempt permits replay after a partial database commit. Use the normal
-environment deletion tool to release a copy once its investigation is complete.
+Save preparation in `pre.py`, module steps in `migrations/<module>/<target-module-version>/`
+and business assertions in `checks/verify.py`. A succeeded full update enters
+`needs_verification`. Acceptance first compares the restored database and files with
+the finished migration. It then compares source records, fields, links, sequences,
+large objects, inline attachments and filestore contents with the restored result.
+External binary storage and foreign tables require materializing the data before release.
+URL attachments preserve their references. A private team project holds the evidence.
+
+`business_tables` shows totals on each copy, added and removed IDs, and retained IDs
+with changed values. A relation without an ID uses a fingerprint of the entire row
+and counts duplicate occurrences. Each table includes up to five examples per kind.
+For example, request `section="columns", table="ir_attachment"` to see populated
+values on either side, the schema change and the number of retained IDs whose value
+changed. Zero and false count as populated. The summary includes attachments,
+messages, revisions, relations and unknown custom tables. It filters known transient
+models, framework metadata and PostgreSQL storage objects. All tables still take
+part in the underlying acceptance comparison.
+
+On a 19→20 release, `oasis_checks` compares the original stored values with records
+in the independently restored Odoo registry. Each rule reports its target paths,
+the number populated in the full source inventory, the number checked and matched,
+and up to five source IDs per failure reason. A discrepancy in source coverage blocks acceptance.
+Missing receivers, missing type mappings and partial matches require a fix and prevent
+acceptance. A field absent on the source is `not_applicable`. A present field
+with no non-null values is `no_data`. A `diagnostic` compares a possible
+replacement and leaves the business decision open. Older reports expose
+`available=false` for sections they did not capture. Prepare a fresh 19→20 release
+to obtain the source evidence, including for a candidate verified with older checks.
+
+Record module decisions in `checks/module-plan.json` before the final replay.
+`pending` maps each module to its source `state`, intended `outcome` (`installed`
+or `uninstalled`) and `reason`. `receivers` maps retired modules to target modules.
+`coverage` and `omit_extra_addons` map individual findings and omitted repositories
+to specific explanations. A dropped column fully verified by a passing OASIS
+rule carries `verified_by`. Its table schema group can be verified automatically
+when every dropped column has that evidence for every source row. A source
+NULL can inherit a default, so its schema change still needs a business assertion.
+For each remaining expected change group, save its exact `sha256`,
+`reason` and `assertion_line` from `checks/verify.py` in `checks/changes.json`, keyed
+by the group name. The business script must query the independent restore and
+execute each referenced assertion there.
+A changed fingerprint requires a fresh review. Edits to migration code, business
+checks or the module plan require a new attempt.
+
+The following 19→20 module plan illustrates `oasis_crosswalks`.
+
+```json
+{
+  "oasis_crosswalks": {
+    "contract_type": {"3": 9},
+    "employee_type": {"employee": 7, "employee@3": 9},
+    "leave_type": {"2": 14}
+  }
+}
+```
+
+These illustrative IDs denote source contract 3, target employee types 7 and 9,
+source leave type 2 and target work-entry type 14. Use IDs from the project's
+own databases. A selection with an explicit source contract can use the more
+specific `selection@contractID` entry. Requests and allocations share the leave
+type map. Only source values present in this database need entries.
+For additional source calendar selections, `schedule_type` maps each selection
+string to the expected target selection. The built-in mapping is `fully_fixed` to `fixed`.
+
+For production cutover, stop all writers, including external jobs. Save a fresh
+source template, reassess, replay and accept. For a source managed outside Oduflow,
+record `source_freeze` in the module plan with the preflight `source_generation`
+as `generation` and a `reason` describing the write freeze and capture. Oduflow can
+check a local production's stopped container, database write counters and files.
+Create a separately named production from the accepted template with its exact
+code, image and environment. The final check also hashes a logical dump of the
+stopped production, including schema and sequence state, using its scoped database
+role. The original workspace, database and files remain
+available while the health check probes the workers and loads the target database
+registry. Switch traffic after validation. If the new
+instance has received writes, reconcile them before routing traffic back. Provision
+optional OduMCP afterwards with `sync_production_mcp`.
 
 For a completed attempt, pass a byte position in `log_offset` to
 `get_upgrade_run`. Start at zero and pass the returned `next_offset` until it

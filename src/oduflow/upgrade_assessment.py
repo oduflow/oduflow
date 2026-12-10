@@ -12,10 +12,19 @@ from pathlib import Path
 from typing import Any
 
 import docker
-from oduflow import extra_addons, git_ops, upgrade_data, upgrade_scan, upgrades
+from oduflow import (
+    extra_addons,
+    git_ops,
+    upgrade_acceptance,
+    upgrade_data,
+    upgrade_inventory,
+    upgrade_scan,
+    upgrades,
+)
 from oduflow.docker_ops import env_ops, system_ops
 from oduflow.docker_ops.client import get_client
-from oduflow.errors import FlowError
+from oduflow.errors import FlowError, NotFoundError
+from oduflow.fsutil import atomic_write_private_json
 from oduflow.locking import LockManager, template_lock_key
 from oduflow.naming import get_template_db_name, get_template_owner_role
 from oduflow.settings import Settings, TeamSettings
@@ -32,6 +41,18 @@ def checkout_scan(
 ) -> dict[str, Any]:
     extra_addons.validate_branch_name(branch)
     git_ops.validate_repo_url(remote)
+
+    def detach(checkout: Path, sha: str) -> None:
+        if not re.fullmatch(r"[a-fA-F0-9]{40}|[a-fA-F0-9]{64}", sha):
+            raise ValueError("Invalid source revision in template")
+        subprocess.run(
+            ["git", "-C", str(checkout), "checkout", "--detach", sha],
+            check=True,
+            capture_output=True,
+            timeout=60,
+            env=git_ops.base_git_env(),
+        )
+
     with tempfile.TemporaryDirectory(dir=team.data_dir) as temporary:
         root = Path(temporary) / "repo"
         env_ops._clone_repo(
@@ -43,22 +64,42 @@ def checkout_scan(
             depth=0 if commit else 1,
         )
         if commit:
-            if not re.fullmatch(r"[a-fA-F0-9]{40,64}", commit):
-                raise ValueError("Invalid source revision in template")
-            subprocess.run(
-                ["git", "-C", str(root), "checkout", "--detach", commit],
-                check=True,
-                capture_output=True,
-                timeout=60,
-            )
+            detach(root, commit)
         roots = {"main": root}
         revisions = {"main": git_ops.rev_parse(str(root))}
         for name, ref in extras.items():
             extra_addons.validate_extra_repo_name(name)
             extra_addons.validate_branch_name(ref)
             checkout = extra_addons.ensure_shared_checkout(team, name, ref)
-            roots["extra/" + name] = Path(checkout["path"])
-            revisions["extra/" + name] = checkout["revision"]
+            extra = Path(checkout["path"])
+            captured = (
+                (metadata.get("extra_addon_revisions") or {}).get(name)
+                if commit
+                else None
+            )
+            if captured and checkout["revision"] != captured:
+                # The shared checkout always follows the current branch tip.
+                # Read the saved revision without changing anyone else's checkout.
+                extra = Path(temporary) / "extra" / name
+                extra.parent.mkdir(exist_ok=True)
+                subprocess.run(
+                    [
+                        "git",
+                        "clone",
+                        "--shared",
+                        "--no-checkout",
+                        "--",
+                        str(Path(team.shared_repos_dir) / name),
+                        str(extra),
+                    ],
+                    check=True,
+                    capture_output=True,
+                    timeout=60,
+                    env=git_ops.base_git_env(),
+                )
+                detach(extra, captured)
+            roots["extra/" + name] = extra
+            revisions["extra/" + name] = git_ops.rev_parse(str(extra))
         return {
             **upgrade_scan.scan(roots, target),
             "branch": branch,
@@ -111,6 +152,7 @@ def assessment(
     def query(sql: str) -> Any:
         return template_query(settings, team, project["template"], sql)
 
+    pending = query(upgrade_inventory.PENDING)
     installed = query(upgrade_data.MODULES)
     if not installed.get("base", "").startswith(str(project["source"]) + "."):
         raise ValueError("The template source version has changed")
@@ -120,6 +162,8 @@ def assessment(
         else {}
     )
     issues: list[str] = []
+    if not metadata.get("source_commit"):
+        issues.append("Template has no captured source repository commit")
     scans: dict[str, Any] = {}
     raw_extras = metadata.get("extra_addons") or {}
     source_extras = system_ops._normalize_extra_addons(raw_extras)
@@ -151,12 +195,21 @@ def assessment(
             scans[side] = empty
             issues.append(f"{side}: checkout unavailable ({type(exc).__name__})")
         issues.extend(f"{side}: {issue}" for issue in scans[side]["issues"])
+    for name in source_extras:
+        expected = (metadata.get("extra_addon_revisions") or {}).get(name)
+        if (
+            not expected
+            or scans["source"]["revisions"].get("extra/" + name) != expected
+        ):
+            issues.append(
+                f"Source extra addon {name} has no matching captured revision"
+            )
     if missing_repos := source_extras.keys() - extras.keys():
         issues.append(
             "Missing target extra addon branches: " + ", ".join(sorted(missing_repos))
         )
     # Enumerate stock manifests in the actual target image without starting the ORM.
-    image = f"odoo:{target}.0"
+    image = project.get("target_image") or f"odoo:{target}.0"
     client = get_client()
     image_id = ""
     stock: set[str] = set()
@@ -165,19 +218,25 @@ def assessment(
             image_id = client.images.get(image).id
         except docker.errors.ImageNotFound:
             image_id = client.images.pull(image).id
-        names = client.containers.run(
+        scanner = client.containers.create(
             image_id,
             [
                 "-c",
-                "import odoo.addons,json,pathlib;print(json.dumps(sorted({p.parent.name "
-                "for root in odoo.addons.__path__ for p in pathlib.Path(root).glob('*/__manifest__.py')})))",
+                "import ast, json, pathlib, odoo.addons, odoo.release\n"
+                f"assert odoo.release.version_info[0] == {int(target)}\n"
+                "paths = (p for root in odoo.addons.__path__ for p in pathlib.Path(root).glob('*/__manifest__.py'))\n"
+                "print(json.dumps(sorted({p.parent.name for p in paths if ast.literal_eval(p.read_text()).get('installable', True)})))",
             ],
             entrypoint="python3",
             network_disabled=True,
             read_only=True,
-            remove=True,
         )
-        stock = set(json.loads(names))
+        try:
+            scanner.start()
+            if scanner.wait()["StatusCode"] == 0:
+                stock = set(json.loads(scanner.logs(stderr=False)))
+        finally:
+            scanner.remove(force=True, v=True)
     except docker.errors.DockerException as exc:
         issues.append(f"Target image inventory unavailable ({type(exc).__name__})")
     if "base" not in stock:
@@ -203,19 +262,25 @@ def assessment(
         }
         for name, version in sorted(installed.items())
     }
-    topics = set()
+    topics = {
+        f"Review pending module {name} ({state})" for name, state in pending.items()
+    }
     for name, item in inventory.items():
+        if item["target"] != name:
+            topics.add(
+                f"Verify migrated records and links for {name} in {item['target']}"
+            )
         if not item["available"]:
             issues.append(f"{name}: installed module missing from target")
             topics.add(f"Locate target code or receiver for {name}")
     catalog_rules = {r["id"]: r for r in upgrade_scan.CATALOG["rules"]}
     # For modules still awaiting a target checkout, use the source findings to plan the port.
-    pending = {
+    unported = {
         name: mod
         for name, mod in scans["source"]["modules"].items()
         if name not in target_code and not inventory.get(name, {}).get("available")
     }
-    for name, module in (pending | target_code).items():
+    for name, module in (unported | target_code).items():
         for finding in module["findings"]:
             if finding["severity"] == "cleanup":
                 continue
@@ -263,12 +328,18 @@ def assessment(
         source=project["source"],
         target=target,
         template=project["template"],
+        image=image,
         image_id=image_id,
         catalog_revision=upgrade_scan.CATALOG["revision"],
         rules={k: catalog_rules[k] for k in sorted(rule_ids)},
         coverage="incomplete" if issues else "complete",
         issues=issues,
         installed=inventory,
+        pending=pending,
+        source_generation=upgrade_acceptance.generation(
+            Path(team.get_template_dir(project["template"]))
+        ),
+        code={"branch": branch, "repo_url": repo_url, "extra_addons": extras},
         checkouts=checkouts,
         source_data=before,
         task_topics=sorted(topics),
@@ -340,6 +411,7 @@ def run_assessment(
     repo_url: str,
     extras: dict[str, str],
     create_tasks: bool,
+    target_image: str = "",
 ) -> dict[str, Any]:
     from oduflow.server import _check_unsanitized_production_copy
 
@@ -351,6 +423,14 @@ def run_assessment(
         team.team_id,
         operation="assess_upgrade",
     ):
+        if target_image:
+            if not re.fullmatch(r"[a-zA-Z0-9][\w.:/@-]{0,254}", target_image):
+                raise ValueError("Invalid target Docker image.")
+            with upgrades.locked(path):
+                file = path / "project.json"
+                project = json.loads(file.read_text())
+                project["target_image"] = target_image
+                atomic_write_private_json(str(file), project)
         metadata = json.loads(
             Path(team.get_template_metadata_path(template)).read_text()
         )
@@ -376,7 +456,28 @@ def create_project(
         extra_addons.validate_branch_name(branch)
     if repo_url:
         git_ops.validate_repo_url(repo_url)
-    project = upgrades.create(team, template, target)
+    from oduflow.server import _check_unsanitized_production_copy
+
+    with locks.env_lock(
+        template_lock_key(team.team_id, template),
+        team.team_id,
+        operation="create_upgrade",
+    ):
+        meta_file = Path(team.get_template_metadata_path(template))
+        if not meta_file.is_file():
+            raise NotFoundError(f"Unknown template {template}")
+        meta = json.loads(meta_file.read_text())
+        if meta.get("source_production"):
+            _check_unsanitized_production_copy(
+                team, meta["source_production"], template
+            )
+        installed = template_query(settings, team, template, upgrade_data.MODULES)
+        match = re.match(r"^(\d+)\.", installed.get("base") or "")
+        if not match:
+            raise ValueError(
+                "The template database has no installed base module with a recognizable major."
+            )
+        project = upgrades.create(team, template, target, source=int(match.group(1)))
     path = upgrades.directory(team, project["id"])
     branch, repo_url, extras = upgrades.target_code(path, branch, repo_url, extras)
     project["code"] = {"branch": branch, "repo_url": repo_url, "extra_addons": extras}
