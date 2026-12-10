@@ -105,6 +105,37 @@ def test_concurrent_launch_reconnect_and_archive(
     assert events.count("started") == events.count(expected) == 1
 
 
+def test_full_19_to_20_launch_ships_the_data_checks(project, monkeypatch):
+    _, path = project
+    run_id = "d" * 16
+    run = path / "runs" / run_id
+    run.mkdir()
+    info = {
+        "id": run_id,
+        "created": upgrades.now(),
+        "state": "prepared",
+        "container": "original",
+        "supports_data_checks": True,
+    }
+    (run / "attempt.json").write_text(json.dumps(info))
+    container = MagicMock(status="running")
+    container.attrs = {"State": {"StartedAt": "boot"}}
+    container.labels = {"oduflow.upgrade_attempt": run_id}
+    client = MagicMock()
+    client.containers.get.return_value = container
+    monkeypatch.setattr(upgrade_runs, "get_client", lambda: client)
+    container.exec_run.side_effect = lambda cmd, **kwargs: SimpleNamespace(
+        exit_code=1 if cmd[0] == "test" else 0, output=b""
+    )
+    info = upgrade_runs.start(path, run_id, "all")
+    # The data check imports the inventory to find views that kept a parent.
+    assert {"oduflow_data_check.py", "oduflow_target_data.py"} <= set(info["inputs"])
+    bundle = run / "inputs"
+    assert (bundle / "oduflow_target_data.py").read_text() == (
+        Path(upgrade_runs.__file__).with_name("upgrade_target_data.py").read_text()
+    )
+
+
 def test_dashboard_reads_team_project(project, monkeypatch):
     monkeypatch.setattr(
         "oduflow.upgrade_assessment.run_assessment",

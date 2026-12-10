@@ -12,7 +12,14 @@ from pathlib import Path
 from typing import Any
 
 import docker
-from oduflow import extra_addons, git_ops, upgrade_data, upgrade_scan, upgrades
+from oduflow import (
+    extra_addons,
+    git_ops,
+    upgrade_data,
+    upgrade_scan,
+    upgrade_target_data,
+    upgrades,
+)
 from oduflow.docker_ops import env_ops, system_ops
 from oduflow.docker_ops.client import get_client
 from oduflow.errors import FlowError
@@ -208,6 +215,27 @@ def assessment(
         if not item["available"]:
             issues.append(f"{name}: installed module missing from target")
             topics.add(f"Locate target code or receiver for {name}")
+    conflicts: dict[str, Any] = {}
+    if image_id:
+        try:
+            conflicts = data_conflicts(
+                client,
+                image_id,
+                {i["target"] for i in inventory.values()} & stock,
+                query,
+                mappings,
+            )
+        except (
+            docker.errors.DockerException,
+            FlowError,
+            ValueError,
+            KeyError,
+            TypeError,
+        ) as exc:
+            issues.append(f"Target data comparison unavailable ({type(exc).__name__})")
+        else:
+            issues.extend(conflicts.pop("issues"))
+            topics |= upgrade_target_data.task_topics(conflicts)
     catalog_rules = {r["id"]: r for r in upgrade_scan.CATALOG["rules"]}
     # For modules still awaiting a target checkout, use the source findings to plan the port.
     pending = {
@@ -271,6 +299,7 @@ def assessment(
         installed=inventory,
         checkouts=checkouts,
         source_data=before,
+        data_conflicts=conflicts,
         task_topics=sorted(topics),
     )
     filename = upgrades.PREFLIGHT
@@ -282,6 +311,7 @@ def assessment(
         "coverage": report["coverage"],
         "issues": issues,
         "installed": len(inventory),
+        "data_conflicts": {kind: len(items) for kind, items in conflicts.items()},
         "findings": {
             side: sum(len(m["findings"]) for m in scan["modules"].values())
             for side, scan in scans.items()
@@ -289,6 +319,38 @@ def assessment(
         "task_topics": sorted(topics),
         "tasks": ids,
     }
+
+
+def data_conflicts(
+    client: Any,
+    image_id: str,
+    modules: set[str],
+    query: Any,
+    mappings: dict[str, Any],
+) -> dict[str, Any]:
+    """Compare the stock data of the target image with the source template.
+
+    The inventory runs in the target image like the manifest listing: no
+    network, read-only, nothing imported from an addon. Only the stock modules
+    that the installed set will load are read.
+    """
+    output = client.containers.run(
+        image_id,
+        ["-c", TARGET_DATA_SCRIPT, *sorted(modules)],
+        entrypoint="python3",
+        network_disabled=True,
+        read_only=True,
+        remove=True,
+    )
+    target = json.loads(output)
+    result = upgrade_target_data.compare(
+        target, upgrade_target_data.source_data(query), mappings
+    )
+    result["issues"] = [f"target data: {issue}" for issue in target["issues"]]
+    return result
+
+
+TARGET_DATA_SCRIPT = Path(upgrade_target_data.__file__).read_text()
 
 
 def _detail_name(side: str, module: str) -> str:

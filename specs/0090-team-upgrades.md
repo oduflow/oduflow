@@ -33,6 +33,10 @@ The preflight report first went through the agent artifact helper and inherited 
 
 Beads was the one external prerequisite that a plain installation lacked. The Docker image now bakes in the latest stable `bd` release, and the release workflow pins that version so a cached layer cannot go stale. Other installations download the latest stable release the first time a project needs it. The download is verified against the release checksums and cached under the data directory. Operators of offline servers can switch it off.
 
+The preflight now compares data as well as code. A shared 19 to 20 report showed four conflicts that surfaced only while target data loaded or the storefront rendered. An action XML ID had changed model. A merged module's action held the path that its receiver declares. A template had become a root while the loader kept its old parent. Noupdate payment providers still pointed at removed redirect forms. The target image now inventories the stock data files of the modules the template will load. The inventory uses the standard library only, runs without network, and imports nothing from an addon. The preflight compares it with read-only queries of the template, records the four kinds of conflict under `data_conflicts` and opens a Beads task per module or table. Full 19 to 20 attempts rerun the inventory after the update and fail when a stock root view still has a parent; until then that showed up only as an HTTP 500 in the shop. The mapping catalogue lists the moved, re-modelled, detached and replaced stock records of the pair, and the guide shows them. The comparison covers stock add-ons only; ported custom modules keep their own review.
+
 ## History
 
 Introduced with the template-based 19 to 20 rehearsal and two-agent Beads takeover experiment.
+
+Stock data comparison in the preflight: oduflow/oduflow#423.

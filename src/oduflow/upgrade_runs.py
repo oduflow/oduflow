@@ -288,6 +288,12 @@ def start(path: Path, run_id: str, modules: str) -> dict[str, Any]:
                     Path(__file__).with_name("upgrade_data.py"),
                     bundle / "oduflow_data_check.py",
                 )
+                # The data check imports it to find stock views that kept an
+                # old parent after the target declared them root templates.
+                shutil.copyfile(
+                    Path(__file__).with_name("upgrade_target_data.py"),
+                    bundle / "oduflow_target_data.py",
+                )
             atomic_write_private_json(
                 str(bundle / "options.json"), {"modules": ",".join(names)}
             )

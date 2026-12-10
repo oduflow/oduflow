@@ -60,6 +60,47 @@ def verify(query: Callable[[str], Any], before: dict[str, Any]) -> dict[str, boo
     return result
 
 
+def stale_views(
+    query: Callable[[str], Any],
+    target_data: Any,
+    inventory: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Views of the migrated copy that keep a parent the target no longer gives.
+
+    The loader writes neither inherit_id nor mode for a view whose target
+    declaration has no parent, so an Odoo 19 extension that became a root
+    template keeps extending its old parent (website_sale's suggested
+    products recursed into the cart and returned HTTP 500). *target_data* is
+    the upgrade_target_data module; the runner copies it next to this file.
+    """
+    if inventory is None:
+        inventory = target_data.image_inventory(query(MODULES))
+    found: list[dict[str, Any]] = target_data.stale_parents(
+        query(target_data.INHERITED_VIEWS), target_data.root_views(inventory)
+    )
+    return found
+
+
+def after_checks(
+    query: Callable[[str], Any], before: dict[str, Any], target_data: Any
+) -> dict[str, bool]:
+    """Checks of the updated copy; all must hold for the attempt to succeed."""
+    import json
+
+    checks = verify(query, before)
+    if target_data is None:
+        return checks
+    try:
+        stale = stale_views(query, target_data)
+    except Exception as exc:  # a fault of the checker must not fail the update
+        print("View check unavailable:", repr(exc), flush=True)
+        return checks
+    checks["views"] = not stale
+    if stale:
+        print("Views that keep a parent the target removed:", json.dumps(stale))
+    return checks
+
+
 def run_in_copy(phase: str, db: str) -> None:
     """Invoked by the detached runner inside the Odoo image."""
     import json
@@ -87,7 +128,13 @@ def run_in_copy(phase: str, db: str) -> None:
                 baseline.write_text(json.dumps(values))
                 print("Source data checks:", json.dumps(values), flush=True)
             else:
-                checks = verify(query, json.loads(baseline.read_text()))
+                try:
+                    import oduflow_target_data as target_data  # noqa: PLC0415
+                except ImportError:  # launched before the runner copied it
+                    target_data = None
+                checks = after_checks(
+                    query, json.loads(baseline.read_text()), target_data
+                )
                 print("Target data checks:", json.dumps(checks), flush=True)
                 if not all(checks.values()):
                     raise ValueError("Upgrade data check failed")
