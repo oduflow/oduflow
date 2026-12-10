@@ -211,20 +211,19 @@ def test_business_tables_count_both_sides_and_page_changed_columns(tmp_path):
         acceptance.read_report(tmp_path, run.name, 0, 1, "columns")
 
 
+def write_table_inventory(file, tables, **registry):
+    with gzip.open(file, "wt") as stream:
+        stream.write(json.dumps({"version": 1, **registry}) + "\n")
+        for name, records in sorted(tables.items()):
+            stream.write(json.dumps(["table", name, ["value"]]) + "\n")
+            for rid in records:
+                stream.write(json.dumps(["row", rid, ["hash"]]) + "\n")
+        stream.write('["end"]\n')
+
+
 def test_business_tables_keep_relations_history_custom_and_empty_tables(tmp_path):
     before, after = tmp_path / "before", tmp_path / "after"
-
-    def write(file, tables):
-        with gzip.open(file, "wt") as stream:
-            stream.write(
-                json.dumps({"version": 1, "transient_tables": ["demo_wizard"]}) + "\n"
-            )
-            for name, records in sorted(tables.items()):
-                stream.write(json.dumps(["table", name, ["value"]]) + "\n")
-                for rid in records:
-                    stream.write(json.dumps(["row", rid, ["hash"]]) + "\n")
-            stream.write('["end"]\n')
-
+    registry = {"transient_tables": ["demo_wizard"]}
     shared = {
         "@sequence/foo": ["sequence"],
         "demo_wizard": ["1"],
@@ -232,8 +231,8 @@ def test_business_tables_keep_relations_history_custom_and_empty_tables(tmp_path
         "res_partner_tag_rel": ["link", "link"],
         "spreadsheet_revision": ["1"],
     }
-    write(before, {**shared, "x_history": []})
-    write(
+    write_table_inventory(before, {**shared, "x_history": []}, **registry)
+    write_table_inventory(
         after,
         {
             **shared,
@@ -242,6 +241,7 @@ def test_business_tables_keep_relations_history_custom_and_empty_tables(tmp_path
             "x_new": [],
             "zz_extra": ["1", "2"],
         },
+        **registry,
     )
     report = acceptance.differences(before, after, business=True)
     tables = report["business_tables"]
@@ -262,6 +262,53 @@ def test_business_tables_keep_relations_history_custom_and_empty_tables(tmp_path
     )
     assert not tables["x_new"]["source_present"] and tables["x_new"]["restored_present"]
     assert "@schema/x_history" in report["changes"]
+
+
+def test_business_summary_keeps_persistent_replacements_and_unknown_source_tables(
+    tmp_path,
+):
+    before, after = tmp_path / "before", tmp_path / "after"
+    names = {
+        "former_wizard",
+        "became_persistent",
+        "persistent_to_transient",
+        "unregistered_to_transient",
+        "custom_table",
+    }
+    write_table_inventory(
+        before,
+        {name: ["1"] for name in names},
+        transient_tables=["former_wizard", "became_persistent"],
+        persistent_tables=["persistent_to_transient"],
+    )
+    write_table_inventory(
+        after,
+        {name: [] for name in names},
+        transient_tables=["persistent_to_transient", "unregistered_to_transient"],
+        persistent_tables=["became_persistent"],
+    )
+    report = acceptance.differences(before, after, business=True)
+    assert set(report["business_tables"]) == names - {"former_wizard"}
+    assert report["changes"] == acceptance.differences(before, after)["changes"]
+    assert report["changes"]["former_wizard/@row"]["count"] == 1
+
+
+@pytest.mark.parametrize("legacy", ["source", "restored", "both"])
+def test_incomplete_registry_keeps_ambiguous_former_wizard(tmp_path, legacy):
+    before, after = tmp_path / "before", tmp_path / "after"
+    tables = {"former_wizard": ["1"]}
+    old = {"transient_tables": ["former_wizard"]}
+    new = {"transient_tables": []}
+    if legacy == "restored":
+        old["persistent_tables"] = []
+    if legacy == "source":
+        new["persistent_tables"] = []
+    write_table_inventory(before, tables, **old)
+    write_table_inventory(after, tables, **new)
+    assert (
+        "former_wizard"
+        in acceptance.differences(before, after, business=True)["business_tables"]
+    )
 
 
 def test_missing_upgrade_provenance_blocks_reuse_while_old_metadata_can_be_repaired(

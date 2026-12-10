@@ -445,9 +445,20 @@ class BusinessTables:
         self,
         source: dict[str, list[str]],
         restored: dict[str, list[str]],
-        source_transient: set[str],
-        restored_transient: set[str],
+        source_header: dict[str, Any],
+        restored_header: dict[str, Any],
     ) -> dict[str, Any]:
+        source_transient = set(source_header.get("transient_tables", ()))
+        restored_transient = set(restored_header.get("transient_tables", ()))
+        if (
+            "persistent_tables" in source_header
+            and "persistent_tables" in restored_header
+        ):
+            # An old wizard can leave a physical table behind after its model is removed.
+            # A source table of unknown purpose still belongs in the business report.
+            restored_transient.update(
+                source_transient.difference(restored_header["persistent_tables"])
+            )
         result = {}
         for name in sorted(source.keys() | restored.keys()):
             if (
@@ -580,8 +591,8 @@ def differences(
         tables = summary.finish(
             source_schema,
             restored_schema,
-            set(header(before).get("transient_tables", ())),
-            set(header(after).get("transient_tables", ())),
+            header(before),
+            header(after),
         )
         report["business_tables"] = tables
         report["business_summary"] = {

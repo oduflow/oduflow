@@ -148,12 +148,19 @@ def inventory(conn: Any, db: str, output: Any, root: Path) -> None:
                 raise ValueError("Ambiguous inventory table name: " + label)
             if field:
                 stored[3].append(field)
-        transient_tables = []
+        model_tables: dict[str, list[str]] = {"transient_tables": []}
         if "ir_model" in relations and {"model", "transient"}.issubset(
             relations["ir_model"][3]
         ):
-            cr.execute("SELECT model FROM ir_model WHERE transient ORDER BY model")
-            transient_tables = [model.replace(".", "_") for (model,) in cr]
+            model_tables["persistent_tables"] = []
+            # A persistent model takes precedence if model names map to the same table.
+            cr.execute("""
+                SELECT replace(model, '.', '_'), bool_and(transient IS TRUE)
+                FROM ir_model WHERE model IS NOT NULL GROUP BY 1 ORDER BY 1
+            """)
+            for name, transient in cr:
+                kind = "transient_tables" if transient else "persistent_tables"
+                model_tables[kind].append(name)
         flags = {}
         for table, options in FLAGS.items():
             columns = [
@@ -174,7 +181,7 @@ def inventory(conn: Any, db: str, output: Any, root: Path) -> None:
                 "pending": pending,
                 "settings": flags,
                 "foreign_tables": sorted(set(external)),
-                "transient_tables": transient_tables,
+                **model_tables,
             }
         )
     relations["@large_objects"] = ("", "", "L", [])
