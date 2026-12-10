@@ -10703,8 +10703,11 @@ For example, request `section="columns", table="ir_attachment"` to see populated
 values on either side, the schema change and the number of retained IDs whose value
 changed. Zero and false count as populated. The summary includes attachments,
 messages, revisions, relations and unknown custom tables. It filters known transient
-models, framework metadata and PostgreSQL storage objects. All tables still take
-part in the underlying acceptance comparison.
+models, framework metadata and PostgreSQL storage objects. When both inventories
+include the model registry, the summary also omits a former wizard whose table
+survives without a registered model. A wizard that becomes a persistent model
+stays in the summary. Older inventories keep ambiguous tables in the summary.
+All tables take part in the underlying acceptance comparison.
 
 On a 19→20 release, `oasis_checks` compares the original stored values with records
 in the independently restored Odoo registry. Each rule reports its target paths,
