@@ -145,6 +145,20 @@ def test_version_scoped_guide():
     assert "ir.rule → ir.access" not in upgrades.guide(18, 19, "ir.access")
 
 
+def test_19_to_20_guide_covers_field_moves_and_payload_archives():
+    guide = upgrades.guide(19, 20)
+    for heading in (
+        "### Journal-entry review state",
+        "### Bank names and BICs",
+        "### Peppol routing pairs",
+        "## Filestore payloads retired by cleanup",
+    ):
+        assert heading in guide
+    assert "Filestore payloads retired by cleanup" not in upgrades.guide(18, 19)
+    # The general technique is shared by every version pair.
+    assert "File-backed history retired by cleanup" in upgrades.guide(18, 19)
+
+
 def test_mappings_accumulate_across_projects_with_evidence(project):
     team, path = project
     run_id = "f" * 16

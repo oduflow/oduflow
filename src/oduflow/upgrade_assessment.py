@@ -234,6 +234,12 @@ def assessment(
             topics.add("Reconcile work intervals and validate the duration constraint")
         if before.get("payment"):
             topics.add("Verify disabled payment providers after migration")
+        if before.get("account_review", {}).get("checked"):
+            topics.add("Map checked journal entries to review states")
+        if before.get("partner_bank"):
+            topics.add("Copy bank names and BICs onto bank accounts")
+        if before.get("peppol_routing"):
+            topics.add("Preserve Peppol routing pairs")
     rule_ids = {
         f["rule"]
         for s in scans.values()
@@ -270,7 +276,7 @@ def assessment(
         issues=issues,
         installed=inventory,
         checkouts=checkouts,
-        source_data=before,
+        source_data=upgrade_data.summary(before),
         task_topics=sorted(topics),
     )
     filename = upgrades.PREFLIGHT

@@ -160,6 +160,13 @@ def test_assessment_port_report_preserves_revisions_and_groups_access(
     values = {
         upgrade_data.MODULES: {"base": "19.0.1.0", "missing_module": "19.0.1.0"},
         upgrade_data.ODISHA: {"states": [4], "new": None},
+        upgrade_data.COLUMNS: {
+            "account_move": ["checked", "id"],
+            "res_bank": ["bic", "id", "name"],
+            "res_partner_bank": ["bank_id", "id"],
+        },
+        upgrade_data.REVIEW_SOURCE: {"checked": [7], "unchecked": [8]},
+        upgrade_data.BANK_SOURCE: {"5": ["name-digest", None]},
     }
     monkeypatch.setattr(
         assessment, "template_query", lambda settings, team, template, sql: values[sql]
@@ -179,6 +186,18 @@ def test_assessment_port_report_preserves_revisions_and_groups_access(
         "Port legacy_v16 (V20-IR-ACCESS)"
     }
     assert payload["comparison"] and payload["rules"]["V20-IR-ACCESS"]["evidence"]
+    assert {
+        "Map checked journal entries to review states",
+        "Copy bank names and BICs onto bank accounts",
+    } <= set(result["task_topics"])
+    # The preflight report carries counts, never the per-record baseline.
+    assert payload["source_data"]["account_review"] == {
+        "checked": 1,
+        "unchecked": 1,
+        "supervised": 0,
+    }
+    assert payload["source_data"]["partner_bank"] == {"accounts": 1, "without_bic": 1}
+    assert "name-digest" not in json.dumps(payload)
 
 
 def test_preflight_summary_moves_findings_into_module_files(tmp_path):
