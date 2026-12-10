@@ -15,6 +15,56 @@ from oduflow.errors import ConflictError
 from oduflow.settings import Settings, TeamSettings
 
 
+@pytest.mark.parametrize(
+    ("stored", "inline_size", "digest"),
+    [
+        (None, None, None),
+        (None, 0, hashlib.sha256(b"").hexdigest()),
+        ("aa/" + "a" * 40, 4, "hash"),
+    ],
+)
+def test_cloud_payload_remains_unverified_with_or_without_a_local_copy(
+    tmp_path, stored, inline_size, digest
+):
+    row = (
+        "1",
+        [],
+        stored,
+        None,
+        "cloud_storage",
+        inline_size or 0,
+        inline_size,
+        "cloud-object",
+    )
+    marker = upgrade_inventory.attachment_content(None, tmp_path, row, digest)
+    assert marker == "!unverified cloud storage"
+    before, after = tmp_path / "before.gz", tmp_path / "after.gz"
+    for file in (before, after):
+        inventory(file, 19, [], [("1", "same", marker)])
+    assert acceptance.differences(before, after)["unreadable_attachments"] == {
+        "source: unverified cloud storage": 1,
+        "restored: unverified cloud storage": 1,
+    }
+
+
+def test_odoo_sh_generation_binds_manifest_provenance(tmp_path):
+    file = tmp_path / "metadata.json"
+    base = {
+        "source": "odoo.sh",
+        "source_revision": "a" * 40,
+        "odoo_version": "19.0",
+        "source_repository": "repo",
+        "backup_datetime_utc": "2026-12-02",
+    }
+    file.write_text(json.dumps(base))
+    expected = acceptance.generation(tmp_path)
+    for key in base:
+        file.write_text(json.dumps({**base, key: "changed"}))
+        assert acceptance.generation(tmp_path) != expected
+    file.write_text(json.dumps({**base, "filestore_size_mb": 999}))
+    assert acceptance.generation(tmp_path) == expected
+
+
 def inventory(file, major, orders, attachments=(), pending=None):
     with gzip.open(file, "wt") as stream:
 

@@ -30,6 +30,13 @@ from oduflow.naming import get_template_db_name, get_template_owner_role
 from oduflow.settings import Settings, TeamSettings
 
 
+def _validate_commit(sha: str) -> None:
+    if not isinstance(sha, str) or not re.fullmatch(
+        r"[a-fA-F0-9]{40}|[a-fA-F0-9]{64}", sha
+    ):
+        raise ValueError("Invalid source revision in template")
+
+
 def checkout_scan(
     team: TeamSettings,
     metadata: dict[str, Any],
@@ -39,12 +46,15 @@ def checkout_scan(
     target: int,
     commit: str = "",
 ) -> dict[str, Any]:
-    extra_addons.validate_branch_name(branch)
+    if branch:
+        extra_addons.validate_branch_name(branch)
+    elif not commit:
+        raise ValueError("A branch or captured commit is required")
+    if commit:
+        _validate_commit(commit)
     git_ops.validate_repo_url(remote)
 
     def detach(checkout: Path, sha: str) -> None:
-        if not re.fullmatch(r"[a-fA-F0-9]{40}|[a-fA-F0-9]{64}", sha):
-            raise ValueError("Invalid source revision in template")
         subprocess.run(
             ["git", "-C", str(checkout), "checkout", "--detach", sha],
             check=True,
@@ -52,12 +62,14 @@ def checkout_scan(
             timeout=60,
             env=git_ops.base_git_env(),
         )
+        if git_ops.rev_parse(str(checkout)) != sha.lower():
+            raise ValueError("Checkout does not match the captured commit")
 
     with tempfile.TemporaryDirectory(dir=team.data_dir) as temporary:
         root = Path(temporary) / "repo"
         env_ops._clone_repo(
             remote,
-            branch,
+            branch or None,
             str(root),
             team,
             git_user=metadata.get("git_user", ""),
@@ -80,6 +92,7 @@ def checkout_scan(
             if captured and checkout["revision"] != captured:
                 # The shared checkout always follows the current branch tip.
                 # Read the saved revision without changing anyone else's checkout.
+                _validate_commit(captured)
                 extra = Path(temporary) / "extra" / name
                 extra.parent.mkdir(exist_ok=True)
                 subprocess.run(
@@ -162,7 +175,18 @@ def assessment(
         else {}
     )
     issues: list[str] = []
-    if not metadata.get("source_commit"):
+    cloud_attachments = query(upgrade_inventory.CLOUD_ATTACHMENTS)
+    if cloud_attachments["count"]:
+        issues.append(
+            f"{cloud_attachments['count']} cloud_storage attachments require external content verification"
+        )
+    imported = metadata.get("source") == "odoo.sh"
+    source_commit = (
+        metadata.get("source_commit")
+        or (metadata.get("source_revision") if imported else "")
+        or ""
+    )
+    if not source_commit:
         issues.append("Template has no captured source repository commit")
     scans: dict[str, Any] = {}
     raw_extras = metadata.get("extra_addons") or {}
@@ -180,20 +204,31 @@ def assessment(
             "revisions": {},
         }
         try:
-            if not ref:
-                raise ValueError("missing branch")
+            commit = source_commit if side == "source" else ""
+            remote = metadata.get("repo_url", "")
+            if side == "target":
+                remote = repo_url or remote
+            elif imported and commit:
+                # Odoo.sh records the Odoo series, not the customer's Git branch.
+                # The configured mirror can prove the SHA even if branch names differ.
+                remote = remote or repo_url
             scans[side] = checkout_scan(
                 team,
                 metadata,
-                (repo_url if side == "target" else "") or metadata.get("repo_url", ""),
+                remote,
                 ref,
                 side_extras,
                 target,
-                metadata.get("source_commit", "") if side == "source" else "",
+                commit,
             )
         except (ValueError, FlowError, subprocess.SubprocessError, OSError) as exc:
             scans[side] = empty
-            issues.append(f"{side}: checkout unavailable ({type(exc).__name__})")
+            if side == "source" and imported and source_commit:
+                issues.append(
+                    f"source: Odoo.sh source checkout could not be verified ({type(exc).__name__})"
+                )
+            else:
+                issues.append(f"{side}: checkout unavailable ({type(exc).__name__})")
         issues.extend(f"{side}: {issue}" for issue in scans[side]["issues"])
     for name in source_extras:
         expected = (metadata.get("extra_addon_revisions") or {}).get(name)
@@ -336,6 +371,7 @@ def assessment(
         issues=issues,
         installed=inventory,
         pending=pending,
+        cloud_attachments=cloud_attachments,
         source_generation=upgrade_acceptance.generation(
             Path(team.get_template_dir(project["template"]))
         ),
@@ -353,6 +389,7 @@ def assessment(
         "coverage": report["coverage"],
         "issues": issues,
         "installed": len(inventory),
+        "cloud_attachments": cloud_attachments,
         "findings": {
             side: sum(len(m["findings"]) for m in scan["modules"].values())
             for side, scan in scans.items()

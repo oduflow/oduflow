@@ -3700,6 +3700,16 @@ large objects, inline attachments and filestore contents with the restored resul
 External binary storage and foreign tables require materializing the data before release.
 URL attachments preserve their references. A private team project holds the evidence.
 
+For Odoo.sh imports, the assessment checks out the backup manifest's full Git revision
+in the configured repository and records the actual commit. An unavailable revision
+leaves coverage incomplete. The manifest's repository and backup timestamp contribute
+to the source snapshot identity.
+
+The assessment returns `cloud_attachments.count` and `cloud_attachments.declared_bytes`
+before migration. Odoo's `cloud_storage` attachments require the external payload
+even when the database contains a local placeholder. Unverified cloud content on
+either side keeps acceptance in `needs_review`.
+
 `business_tables` shows totals on each copy, added and removed IDs, and retained IDs
 with changed values. A relation without an ID uses a fingerprint of the entire row
 and counts duplicate occurrences. Each table includes up to five examples per kind.

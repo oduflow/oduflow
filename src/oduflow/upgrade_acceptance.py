@@ -193,27 +193,30 @@ def generation(directory: Path) -> str:
         values = json.loads(metadata.read_text())
         # Listing a template may recompute display sizes. Only its inputs and
         # provenance identify the generation that must be replayed.
-        stamp.append(
-            {
-                k: values[k]
-                for k in (
-                    "snapshot_at",
-                    "sync_snapshot",
-                    "source_branch",
-                    "source_commit",
-                    "source_production",
-                    "stopped_source",
-                    "repo_url",
-                    "git_user",
-                    "odoo_image",
-                    "env_vars",
-                    "extra_addons",
-                    "extra_addon_revisions",
-                    ORIGIN,
-                )
-                if k in values
-            }
+        keys: tuple[str, ...] = (
+            "snapshot_at",
+            "sync_snapshot",
+            "source_branch",
+            "source_commit",
+            "source_production",
+            "stopped_source",
+            "repo_url",
+            "git_user",
+            "odoo_image",
+            "env_vars",
+            "extra_addons",
+            "extra_addon_revisions",
+            ORIGIN,
         )
+        if values.get("source") == "odoo.sh":
+            keys += (
+                "source",
+                "source_revision",
+                "source_repository",
+                "odoo_version",
+                "backup_datetime_utc",
+            )
+        stamp.append({k: values[k] for k in keys if k in values})
     for name in (
         "filestore",
         "dump.pgdump",

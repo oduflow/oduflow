@@ -76,7 +76,7 @@ def test_source_extra_scan_uses_the_captured_commit_after_the_branch_moves(
         assessment.env_ops,
         "_clone_repo",
         lambda url, ref, dest, *args, **kwargs: git(
-            "clone", "-qb", ref, str(repo), dest
+            "clone", "-q", *(["-b", ref] if ref else []), str(repo), dest
         ),
     )
     monkeypatch.setattr(
@@ -103,6 +103,20 @@ def test_source_extra_scan_uses_the_captured_commit_after_the_branch_moves(
     assert result["revisions"] == {"main": captured, "extra/custom": captured}
     assert result["extra_contents"] == "captured"
     assert marker.read_text() == "new tip"
+    # Odoo.sh supplies a commit without the customer's branch. The current
+    # default branch points at a different commit and must never stand in for it.
+    imported = assessment.checkout_scan(
+        team, {}, "https://192.0.2.1/repo.git", "", {"custom": "19.0"}, 20, captured
+    )
+    assert imported["revisions"]["main"] == captured
+    with pytest.raises(subprocess.CalledProcessError):
+        assessment.checkout_scan(
+            team, {}, "https://192.0.2.1/repo.git", "", {}, 20, "f" * 40
+        )
+    with pytest.raises(ValueError, match="Invalid source revision"):
+        assessment.checkout_scan(
+            team, {}, "https://192.0.2.1/repo.git", "", {}, 20, captured[:8]
+        )
 
 
 def test_verify_detects_new_ids_changed_hours_and_enabled_payments():
@@ -201,8 +215,9 @@ def test_tasks_recover_previous_issues(tmp_path, monkeypatch):
     assert len(issues) == 1
 
 
+@pytest.mark.parametrize("imported", [False, True])
 def test_assessment_port_report_preserves_revisions_and_groups_access(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, imported
 ):
     from oduflow import upgrade_assessment as assessment
 
@@ -214,8 +229,16 @@ def test_assessment_port_report_preserves_revisions_and_groups_access(
         json.dumps(
             {
                 "repo_url": "https://example.test/team/module",
-                "source_branch": "19.0",
-                "source_commit": "a" * 40,
+                **(
+                    {
+                        "source": "odoo.sh",
+                        "source_revision": "a" * 40,
+                        "odoo_version": "19.0",
+                        "source_repository": "https://ignored.invalid/imported-manifest",
+                    }
+                    if imported
+                    else {"source_branch": "19.0", "source_commit": "a" * 40}
+                ),
             }
         )
     )
@@ -226,13 +249,15 @@ def test_assessment_port_report_preserves_revisions_and_groups_access(
     fixture = Path(__file__).parent / "fixtures" / "upgrade_scan"
 
     def checkout(team, meta, remote, branch, extras, target, commit):
-        assert commit == ("a" * 40 if branch == "19.0" else "")
+        assert commit == ("" if branch == "20.0" else "a" * 40)
+        assert remote == "https://example.test/team/module"
         result = upgrade_scan.scan({"main": fixture}, target)
         return {**result, "branch": branch, "revisions": {"main": commit or "b" * 40}}
 
     monkeypatch.setattr(assessment, "checkout_scan", checkout)
     values = {
         upgrade_inventory.PENDING: {"missing_module": "to remove"},
+        upgrade_inventory.CLOUD_ATTACHMENTS: {"count": 2, "declared_bytes": 100},
         upgrade_data.MODULES: {"base": "19.0.1.0", "missing_module": "19.0.1.0"},
         upgrade_data.ODISHA: {"states": [4], "new": None},
     }
@@ -251,6 +276,13 @@ def test_assessment_port_report_preserves_revisions_and_groups_access(
     )
     assert result["coverage"] == "incomplete"
     assert payload["pending"] == {"missing_module": "to remove"}
+    assert (
+        result["cloud_attachments"]
+        == payload["cloud_attachments"]
+        == {"count": 2, "declared_bytes": 100}
+    )
+    assert any("2 cloud_storage" in issue for issue in result["issues"])
+    assert payload["checkouts"]["source"]["revisions"] == {"main": "a" * 40}
     assert payload["checkouts"]["target"]["revisions"] == {"main": "b" * 40}
     assert not payload["installed"]["missing_module"]["available"]
     assert {t for t in result["task_topics"] if "IR-ACCESS" in t} == {

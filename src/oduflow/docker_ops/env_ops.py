@@ -2604,7 +2604,7 @@ def _init_empty_database(
 
 def _clone_repo(
     repo_url: str,
-    branch: str,
+    branch: str | None,
     repo_path: str,
     team: TeamSettings,
     *,
@@ -2633,7 +2633,9 @@ def _clone_repo(
         "Invalid username or password",
     )
 
-    cmd = ["git", "clone", "--branch", branch]
+    cmd = ["git", "clone"]
+    if branch is not None:
+        cmd += ["--branch", branch]
     if depth > 0:
         cmd += ["--depth", str(depth)]
     # "--" so neither positional can be read as an option. The URL is

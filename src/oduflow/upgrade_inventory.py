@@ -16,6 +16,9 @@ PENDING = """SELECT coalesce(json_object_agg(name, state), '{}')
              FROM ir_module_module WHERE state IN ('to remove','to install','to upgrade')"""
 MODULES = """SELECT coalesce(json_object_agg(name, latest_version), '{}')
              FROM ir_module_module WHERE state IN ('installed','to upgrade','to remove')"""
+CLOUD_ATTACHMENTS = """SELECT json_build_object('count', count(*),
+                       'declared_bytes', coalesce(sum(file_size), 0))
+                       FROM ir_attachment WHERE type = 'cloud_storage'"""
 FLAGS = {
     "payment_acquirer": ("state", "is_published"),
     "payment_provider": ("state", "active", "is_live", "is_published"),
@@ -78,6 +81,30 @@ def inline_checksum(conn: Any, rid: str, size: int) -> str:
             )
             checksum.update(cr.fetchone()[0])
     return checksum.hexdigest()
+
+
+def attachment_content(
+    conn: Any, root: Path, record: tuple[Any, ...], inline_digest: str | None
+) -> str:
+    rid, _, stored, checksum, storage_type, size, inline_size, url = record
+    if storage_type == "cloud_storage":
+        # Odoo reads the remote object even when db_datas holds a local placeholder.
+        return "!unverified cloud storage"
+    if stored:
+        return attachment(root, stored, checksum, size)
+    if storage_type == "url":
+        return "url-reference"
+    if url and inline_size is None:
+        return "!external binary storage"
+    if inline_digest is None:
+        if size or checksum not in (None, "", hashlib.sha1(b"").hexdigest()):
+            return "!missing bytes"
+        return hashlib.sha256(b"").hexdigest()
+    if size is not None and size != inline_size:
+        return "!inline content mismatch"
+    if checksum and inline_checksum(conn, rid, inline_size) != checksum:
+        return "!inline checksum mismatch"
+    return inline_digest
 
 
 def inventory(conn: Any, db: str, output: Any, root: Path) -> None:
@@ -217,32 +244,11 @@ def inventory(conn: Any, db: str, output: Any, root: Path) -> None:
             for record in rows:
                 values = record[1]
                 if is_attachment:
-                    stored, checksum, storage_type, size, inline_size, url = record[2:]
-                    if stored:
-                        content = attachment(root, stored, checksum, size)
-                    elif storage_type == "url":
-                        content = "url-reference"
-                    elif url and inline_size is None:
-                        content = "!external binary storage"
-                    else:
-                        content = values[fields.index("db_datas")]
-                        if content is None:
-                            content = (
-                                "!missing bytes"
-                                if size
-                                or checksum
-                                not in (None, "", hashlib.sha1(b"").hexdigest())
-                                else hashlib.sha256(b"").hexdigest()
-                            )
-                        elif size is not None and size != inline_size:
-                            content = "!inline content mismatch"
-                        elif (
-                            checksum
-                            and inline_checksum(conn, record[0], inline_size)
-                            != checksum
-                        ):
-                            content = "!inline checksum mismatch"
-                    values.append(content)
+                    values.append(
+                        attachment_content(
+                            conn, root, record, values[fields.index("db_datas")]
+                        )
+                    )
                 emit(["row", record[0], values])
     emit(["end"])
 
