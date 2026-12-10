@@ -341,6 +341,7 @@ def guide(source: int, target: int, module: str = "") -> str:
                 if not module or module in (old, new):
                     text += f"- {kind}: {old} → {new}\n"
         text += f"\nMapping source: {data['upstream']}\nMigration sources: {data['scripts']}\n"
+        text += _data_mappings(data, module)
     else:
         text += (
             f"\nNo upstream mapping inventory is bundled for {source} to {target}.\n"
@@ -350,6 +351,42 @@ def guide(source: int, target: int, module: str = "") -> str:
             text,
             (GUIDES / "historical-patterns.md").read_text(),
             (GUIDES / "library-techniques.md").read_text(),
+        )
+    )
+
+
+def _data_mappings(data: dict[str, Any], module: str) -> str:
+    """Stock records whose identity, model or parent changes between the pair."""
+
+    def owners(*names: str) -> set[str]:
+        return {name.split(".", 1)[0] for name in names}
+
+    lines = []
+    for old, new in data.get("moved_xmlids", {}).items():
+        if not module or module in owners(old, new):
+            lines.append(f"- moved_xmlids: {old} → {new}")
+    for xmlid, change in data.get("changed_xmlid_models", {}).items():
+        if not module or module in owners(xmlid):
+            lines.append(
+                f"- changed_xmlid_models: {xmlid}: {change['from']} → {change['to']}"
+            )
+    for xmlid, parent in data.get("detached_views", {}).items():
+        if not module or module in owners(xmlid, parent):
+            lines.append(f"- detached_views: {xmlid} no longer extends {parent}")
+    for old, new in data.get("replaced_views", {}).items():
+        if not module or module in owners(old, new):
+            lines.append(f"- replaced_views: {old} → {new}")
+    if not lines:
+        return ""
+    sources = data.get("data_files", {})
+    return (
+        "\nStock data changes:\n"
+        + "\n".join(lines)
+        + "\n"
+        + (
+            f"Data file sources: {sources['source']} → {sources['target']}\n"
+            if sources
+            else ""
         )
     )
 

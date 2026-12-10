@@ -9,6 +9,7 @@ from oduflow import (
     upgrade_data,
     upgrade_runs,
     upgrade_scan,
+    upgrade_target_data,
     upgrades,
 )
 from oduflow.errors import NotFoundError
@@ -157,16 +158,41 @@ def test_assessment_port_report_preserves_revisions_and_groups_access(
         return {**result, "branch": branch, "revisions": {"main": commit or "b" * 40}}
 
     monkeypatch.setattr(assessment, "checkout_scan", checkout)
+    action = "sale.action_accrued_revenue_entry_sale_order_line"
     values = {
-        upgrade_data.MODULES: {"base": "19.0.1.0", "missing_module": "19.0.1.0"},
+        upgrade_data.MODULES: {
+            "base": "19.0.1.0",
+            "sale": "19.0.1.2",
+            "missing_module": "19.0.1.0",
+        },
         upgrade_data.ODISHA: {"states": [4], "new": None},
+        upgrade_target_data.VIEW_FOREIGN_KEYS: [],
+        upgrade_target_data.XMLIDS: {action: "ir.actions.act_window"},
+        upgrade_target_data.HAS_ACTION_PATHS: True,
+        upgrade_target_data.ACTION_PATHS: [],
+        upgrade_target_data.INHERITED_VIEWS: [],
     }
     monkeypatch.setattr(
         assessment, "template_query", lambda settings, team, template, sql: values[sql]
     )
+    target_data = {
+        "modules": ["base", "sale"],
+        "records": {action: "ir.actions.server"},
+        "views": {},
+        "paths": {},
+        "issues": [],
+    }
+
+    def run(image, command, **options):
+        assert options["network_disabled"] and options["read_only"]
+        if command[1] == assessment.TARGET_DATA_SCRIPT:
+            assert command[2:] == ["base", "sale"]
+            return json.dumps(target_data).encode()
+        return b'["base", "sale"]'
+
     client = Mock()
     client.images.get.return_value.id = "stock20"
-    client.containers.run.return_value = b'["base"]'
+    client.containers.run.side_effect = run
     monkeypatch.setattr(assessment, "get_client", lambda: client)
     result = assessment.assessment(settings, team, tmp_path, "20.0", "", {}, False)
     payload = json.loads(
@@ -179,6 +205,29 @@ def test_assessment_port_report_preserves_revisions_and_groups_access(
         "Port legacy_v16 (V20-IR-ACCESS)"
     }
     assert payload["comparison"] and payload["rules"]["V20-IR-ACCESS"]["evidence"]
+    # The model change is visible before any target data is loaded.
+    assert payload["data_conflicts"]["model_changes"] == [
+        {
+            "xmlid": action,
+            "target_xmlid": action,
+            "source_model": "ir.actions.act_window",
+            "target_model": "ir.actions.server",
+        }
+    ]
+    assert result["data_conflicts"] == {
+        "model_changes": 1,
+        "path_collisions": 0,
+        "stale_parents": 0,
+        "removed_views": 0,
+    }
+    assert "Migrate records whose XML ID changes model in sale" in result["task_topics"]
+
+    # A failed comparison leaves the rest of the report and marks coverage.
+    target_data = {"modules": []}
+    result = assessment.assessment(settings, team, tmp_path, "20.0", "", {}, False)
+    payload = json.loads(upgrades.artifact(tmp_path, result["artifact"]))
+    assert "Target data comparison unavailable (KeyError)" in payload["issues"]
+    assert payload["data_conflicts"] == {} and payload["comparison"]
 
 
 def test_preflight_summary_moves_findings_into_module_files(tmp_path):

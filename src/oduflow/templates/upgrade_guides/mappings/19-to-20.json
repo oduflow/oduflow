@@ -69,5 +69,45 @@
     "ir.rule": "ir.access",
     "res.bank": "res.partner.bank",
     "stock.scrap": "stock.move"
+  },
+  "data_files": {
+    "source": "https://github.com/odoo/odoo/tree/01898d7f73df59e1fbf553087468e462c163a4c5",
+    "target": "https://github.com/odoo/odoo/tree/53a4ad5cc9e74f7df72b99691311ab510a72210c"
+  },
+  "moved_xmlids": {
+    "website_sale_comparison.menu_attribute_category_action": "website_sale.menu_attribute_category_action",
+    "website_sale_comparison.product_attribute_category_action": "website_sale.product_attribute_category_action",
+    "website_sale_comparison.product_attribute_category_tree_view": "website_sale.product_attribute_category_tree_view"
+  },
+  "changed_xmlid_models": {
+    "mass_mailing.mailing_list_merge_action": {
+      "from": "ir.actions.act_window",
+      "to": "ir.actions.server"
+    },
+    "sale.action_accrued_revenue_entry_sale_order_line": {
+      "from": "ir.actions.act_window",
+      "to": "ir.actions.server"
+    }
+  },
+  "detached_views": {
+    "website_sale.suggested_products_list": "website_sale.cart_lines"
+  },
+  "replaced_views": {
+    "payment_aps.redirect_form": "payment.generic_redirect_form",
+    "payment_asiapay.redirect_form": "payment.generic_redirect_form",
+    "payment_buckaroo.redirect_form": "payment.generic_redirect_form",
+    "payment_custom.redirect_form": "payment.generic_redirect_form",
+    "payment_dpo.redirect_form": "payment.generic_redirect_form",
+    "payment_ecpay.redirect_form": "payment.generic_redirect_form",
+    "payment_flutterwave.redirect_form": "payment.generic_redirect_form",
+    "payment_iyzico.redirect_form": "payment.generic_redirect_form",
+    "payment_mercado_pago.redirect_form": "payment.generic_redirect_form",
+    "payment_mollie.redirect_form": "payment.generic_redirect_form",
+    "payment_nuvei.redirect_form": "payment.generic_redirect_form",
+    "payment_paymob.redirect_form": "payment.generic_redirect_form",
+    "payment_payu.redirect_form": "payment.generic_redirect_form",
+    "payment_redsys.redirect_form": "payment.generic_redirect_form",
+    "payment_worldline.redirect_form": "payment.generic_redirect_form",
+    "payment_xendit.redirect_form": "payment.generic_redirect_form"
   }
 }
