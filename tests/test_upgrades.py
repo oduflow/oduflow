@@ -1,4 +1,5 @@
 import json
+import shutil
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
@@ -8,6 +9,7 @@ import pytest
 from starlette.applications import Starlette
 from starlette.testclient import TestClient
 
+import docker
 from oduflow import upgrade_runs, upgrades
 from oduflow.errors import ConflictError, NotFoundError
 from oduflow.locking import LockManager
@@ -271,3 +273,113 @@ def test_dashboard_creates_project_with_target_code(project, monkeypatch):
     assert calls == [
         ("source", 20, "20.0-ported", "", {"extra": "20.0-ported"}),
     ]
+
+
+def test_dashboard_delete_upgrade(project, monkeypatch):
+    team, path = project
+    settings = Settings(base_data_dir=team.data_dir, teams={"1": team})
+    run_id = "a" * 16
+    name = "upg-" + run_id
+    run = path / "runs" / run_id
+    run.mkdir()
+    (run / "attempt.json").write_text(
+        json.dumps(
+            {"id": run_id, "env_name": name, "container": "runner", "state": "failed"}
+        )
+    )
+    workspace = Path(team.workspaces_dir, name)
+    workspace.mkdir(parents=True)
+    candidate = Path(team.get_template_dir("candidate"))
+    candidate.mkdir()
+    marker = {"project": path.name, "attempt": run_id, "candidate": True}
+    (candidate / "metadata.json").write_text(json.dumps({"upgrade_origin": marker}))
+    (candidate / ".upgrade-origin.json").write_text(json.dumps(marker))
+    check_id = "b" * 16
+    check_name = "upg-check-" + check_id
+    check = Path(team.workspaces_dir, check_name)
+    check.mkdir()
+    upgrades.record(path, "restore_planned", attempt=run_id, restored=check_name)
+    (check / ".upgrade-owner.json").write_text(
+        json.dumps({"project": path.name, "attempt": check_id})
+    )
+    client_mock = MagicMock()
+    client_mock.containers.get.side_effect = docker.errors.NotFound("removed")
+    runner = SimpleNamespace(
+        name=upgrade_runs.get_resource_name(
+            name, "odoo", settings.prefix, team.team_id
+        ),
+        id="runner",
+        labels={settings.branch_label: name, "oduflow.upgrade_attempt": run_id},
+    )
+    client_mock.containers.list.return_value = [runner]
+    monkeypatch.setattr(upgrade_runs, "get_client", lambda: client_mock)
+    app = Starlette()
+    mount_web_ui(app, lambda: settings, LockManager())
+    url = f"/api/upgrades/{path.name}"
+    attempts = []
+
+    def delete_env(settings, team, env_name, **kwargs):
+        attempts.append(env_name)
+        assert kwargs["upgrade_cleanup"]
+        if len(attempts) == 1:
+            client_mock.containers.list.return_value = []
+            raise ConflictError("Database cleanup interrupted")
+        shutil.rmtree(Path(team.workspaces_dir, env_name))
+
+    monkeypatch.setattr(upgrade_runs.env_ops, "delete_environment", delete_env)
+
+    def delete_template(settings, team, template_name):
+        assert template_name == "candidate"
+        shutil.rmtree(candidate)
+
+    monkeypatch.setattr(upgrade_runs.system_ops, "delete_template", delete_template)
+    with TestClient(app) as client:
+        client.post("/login", data={"password": team.ui_password})
+        preview = client.get(url + "?preview=delete").json()["cleanup"]
+        assert preview["environments"] == [name, check_name]
+        assert preview["templates"] == ["candidate"]
+        headers = {"If-Match": preview["revision"]}
+        other = upgrades.create(team, "candidate", 20, source=19)
+        response = client.delete(url, headers=headers)
+        assert response.status_code == 400
+        assert other["id"] in response.json()["error"]
+        shutil.rmtree(upgrades.directory(team, other["id"]))
+        protected = workspace / ".protected"
+        protected.touch()
+        assert client.delete(url, headers=headers).status_code == 400
+        protected.unlink()
+        from oduflow import production_registry
+
+        production_registry.create_production(
+            team, "erp", {"upgrade_project": path.name}
+        )
+        assert "Production erp" in client.delete(url, headers=headers).json()["error"]
+        production_registry.delete_production(team, "erp")
+        runner.id = "replacement"
+        assert client.delete(url, headers=headers).status_code == 400
+        runner.id = "runner"
+        assert not attempts
+        assert client.delete(url, headers={"If-Match": "stale"}).status_code == 400
+        assert client.delete(url).status_code == 400
+        assert client.delete(url, headers=headers).status_code == 400
+        assert path.is_dir() and candidate.is_dir()
+        assert client.delete(url, headers=headers).status_code == 200
+        assert attempts == [name, name, check_name]
+        assert client.get(url).status_code == 404
+        assert not candidate.exists()
+        assert Path(team.get_template_metadata_path("source")).is_file()
+
+
+def test_delete_empty_upgrade_without_beads_or_docker(project, monkeypatch):
+    team, path = project
+    settings = Settings(base_data_dir=team.data_dir, teams={"1": team})
+    locks = LockManager()
+    monkeypatch.setattr(upgrades, "_bd", MagicMock(side_effect=AssertionError))
+    monkeypatch.setattr(
+        upgrade_runs, "get_client", MagicMock(side_effect=AssertionError)
+    )
+    plan = upgrade_runs.delete_project(settings, team, path, locks)
+    assert plan["environments"] == plan["templates"] == []
+    upgrade_runs.delete_project(settings, team, path, locks, plan["revision"])
+    assert not path.exists()
+    assert Path(team.get_template_dir("source")).is_dir()

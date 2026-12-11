@@ -43,8 +43,14 @@ def directory(team: TeamSettings, upgrade_id: str) -> Path:
 
 @contextmanager
 def locked(path: Path) -> Iterator[None]:
-    with (path / ".lock").open("a") as stream:
+    try:
+        lock_file = (path / ".lock").open("a")
+    except FileNotFoundError as exc:
+        raise NotFoundError(f"Unknown upgrade {path.name}") from exc
+    with lock_file as stream:
         fcntl.flock(stream, fcntl.LOCK_EX)
+        if os.fstat(stream.fileno()).st_nlink == 0:
+            raise NotFoundError(f"Unknown upgrade {path.name}")
         yield
 
 

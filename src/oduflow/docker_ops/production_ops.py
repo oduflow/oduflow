@@ -1840,25 +1840,41 @@ def create_production(
         pass
 
     # Reserve the name in the registry (authoritative record).
-    record = production_registry.create_production(
-        team,
-        name,
-        {
-            "domain": domain,
-            "extra_domains": extra_domains,
-            "repo_url": sanitize_repo_url(repo_url),
-            "branch": branch,
-            "odoo_image": odoo_image,
-            "git_user": git_user,
-            "extra_addons": extra_addons or {},
-            "env_vars": env_vars,
-            "auto_update": bool(auto_update),
-            "allow_copy_to_dev_mcp": bool(allow_copy_to_dev_mcp),
-            "server_mode": server_mode,
-            "meta": {"stack": stack_metadata} if stack_metadata else {},
-            "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-        },
-    )
+    upgrade_source = {}
+    reservation_guard: ContextManager[Any] = nullcontext()
+    if accepted and template_name:
+        from oduflow import upgrades
+
+        origin = upgrade_acceptance.template_origin(team, template_name)
+        if not origin:
+            raise ConflictError("Upgrade candidate changed before production creation.")
+        upgrade_path = upgrades.directory(team, origin["project"])
+        reservation_guard = upgrades.locked(upgrade_path)
+        upgrade_source = {
+            "upgrade_candidate": template_name,
+            "upgrade_project": upgrade_path.name,
+        }
+    with reservation_guard:
+        record = production_registry.create_production(
+            team,
+            name,
+            {
+                "domain": domain,
+                "extra_domains": extra_domains,
+                "repo_url": sanitize_repo_url(repo_url),
+                "branch": branch,
+                "odoo_image": odoo_image,
+                "git_user": git_user,
+                "extra_addons": extra_addons or {},
+                "env_vars": env_vars,
+                "auto_update": bool(auto_update),
+                "allow_copy_to_dev_mcp": bool(allow_copy_to_dev_mcp),
+                "server_mode": server_mode,
+                **upgrade_source,
+                "meta": {"stack": stack_metadata} if stack_metadata else {},
+                "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            },
+        )
 
     db_created = False
     upgrade_launch_started = False

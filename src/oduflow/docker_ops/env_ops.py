@@ -65,7 +65,11 @@ from oduflow.docker_ops.system_ops import (
     template_snapshot_lock,
 )
 from oduflow.domains import env_hostname
-from oduflow.env_credentials import create_credentials, load_credentials
+from oduflow.env_credentials import (
+    create_credentials,
+    generate_pg_username,
+    load_credentials,
+)
 from oduflow.env_tokens import invalidate_cache
 from oduflow.errors import (
     BusyError,
@@ -3641,6 +3645,12 @@ def _create_environment_impl(
     )
 
     os.makedirs(workspace_path, exist_ok=True)
+    if upgrade_copy:
+        from oduflow.upgrade_acceptance import record_workspace_owner
+
+        record_workspace_owner(
+            Path(workspace_path), upgrade_copy.project, upgrade_attempt
+        )
 
     branch_created = False
     if local_mount:
@@ -5068,6 +5078,7 @@ def delete_environment(
     *,
     preserve_access: bool = False,
     delete_branch: bool = False,
+    upgrade_cleanup: bool = False,
 ) -> list[str]:
     """Tear the environment down.
 
@@ -5180,13 +5191,27 @@ def delete_environment(
         logger.warning(msg, extra={"env_name": env_name})
         warnings.append(msg)
 
-    creds = load_credentials(env_name, team.workspaces_dir, settings.db_user)
+    # Upgrade cleanup also handles interrupted provisioning, including a DB
+    # without a credentials file. Its scoped role is derived from the verified
+    # attempt name, and a retry must never select some other workspace's role.
+    role = (
+        generate_pg_username(env_name, team.team_id)
+        if upgrade_cleanup
+        else load_credentials(env_name, team.workspaces_dir, settings.db_user)[
+            "pg_user"
+        ]
+    )
+
     try:
-        _drop_pg_role(client, settings, creds["pg_user"])
+        _drop_pg_role(client, settings, role)
     except Exception as exc:
-        msg = f'Failed to drop PG role "{creds["pg_user"]}": {exc}'
+        msg = f'Failed to drop PG role "{role}": {exc}'
         logger.warning(msg, extra={"env_name": env_name})
         warnings.append(msg)
+
+    if warnings and upgrade_cleanup:
+        # Keep the scoped credentials and ownership marker for the next cleanup.
+        raise ConflictError("; ".join(warnings))
 
     if delete_branch:
         # Deliberately late: every step that can still abort the teardown

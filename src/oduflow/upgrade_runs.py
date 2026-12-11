@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import logging
+import os
 import re
 import shutil
 import tarfile
@@ -26,6 +27,7 @@ from oduflow import (
 )
 from oduflow.docker_ops import env_ops, system_ops
 from oduflow.docker_ops.client import get_client
+from oduflow.env_credentials import generate_pg_username
 from oduflow.errors import (
     BusyError,
     ConflictError,
@@ -35,7 +37,12 @@ from oduflow.errors import (
 )
 from oduflow.fsutil import atomic_write_private_json, copy_tenant_tree
 from oduflow.locking import LockManager
-from oduflow.naming import get_resource_name, normalize_env_vars
+from oduflow.naming import (
+    get_db_name,
+    get_resource_name,
+    get_template_db_name,
+    normalize_env_vars,
+)
 from oduflow.settings import Settings, TeamSettings
 
 logger = logging.getLogger(__name__)
@@ -350,7 +357,9 @@ def _prepare_locked(
             # prepare_failed attempts are never finalized and the reaper skips
             # upgrade copies, so release the environment here.
             try:
-                env_ops.delete_environment(settings, team, env_name)
+                env_ops.delete_environment(
+                    settings, team, env_name, upgrade_cleanup=True
+                )
             except Exception:
                 logger.exception("Could not release upgrade copy %s", env_name)
         reason = (
@@ -767,3 +776,244 @@ def finalize(
     if not preview:
         upgrades.record(path, "final_cleanup", **result)
     return result
+
+
+def _cleanup_templates(team: TeamSettings, path: Path, source: str) -> list[str]:
+    """Visit template namespaces, without descending into database filestores."""
+    from oduflow.template_sync import require_unconfigured
+
+    root = Path(team.data_dir, "templates")
+    owned: list[str] = []
+    names = {source}
+    for directory, children, files in os.walk(root):
+        folder = Path(directory)
+        if "metadata.json" not in files and upgrade_acceptance.ORIGIN_FILE not in files:
+            continue
+        children[:] = [name for name in children if name != "filestore"]
+        name = str(folder.relative_to(root))
+        names.add(name)
+        if name == source:
+            continue
+        metadata = folder / "metadata.json"
+        marker = folder / upgrade_acceptance.ORIGIN_FILE
+        stored = json.loads(metadata.read_text()) if metadata.is_file() else {}
+        origin = stored.get(upgrade_acceptance.ORIGIN, {})
+        if origin.get("project") != path.name:
+            if (
+                not marker.is_file()
+                or marker.is_symlink()
+                or json.loads(marker.read_text()).get("project") != path.name
+            ):
+                continue
+        origin = upgrade_acceptance.template_origin(team, name)
+        if not origin.get("candidate"):
+            raise ConflictError(
+                f"Template {name} is a separate copy derived from this upgrade. Remove it first."
+            )
+        rid = upgrades.identifier(origin["attempt"])
+        if not (path / "runs" / rid / "attempt.json").is_file():
+            raise ConflictError(
+                f"Cannot verify the original attempt for template {name}."
+            )
+        require_unconfigured(team, name)
+        owned.append(name)
+    for name in owned:
+        for other in names:
+            if other != name and (
+                other.startswith(name + "/")
+                or get_template_db_name(other, team.team_id)[:63]
+                == get_template_db_name(name, team.team_id)[:63]
+            ):
+                raise ConflictError(f"Template {name} overlaps with template {other}.")
+    return sorted(owned)
+
+
+def _cleanup_plan(settings: Settings, team: TeamSettings, path: Path) -> dict[str, Any]:
+    from oduflow.template_generations import require_no_recovery
+
+    project = json.loads((path / "project.json").read_text())
+    templates = _cleanup_templates(team, path, project["template"])
+    for other in upgrades.projects(team):
+        if other["template"] in templates:
+            raise ConflictError(
+                f"Upgrade {other['id']} uses template {other['template']}."
+            )
+    for name, prod in production_registry.list_productions(team).items():
+        if (
+            prod.get("upgrade_project") == path.name
+            or prod.get("upgrade_candidate") in templates
+        ):
+            raise ConflictError(f"Production {name} uses the result of this upgrade.")
+
+    expected: dict[str, str] = {}
+    containers = {}
+    for file in (path / "runs").glob("*/attempt.json"):
+        info = json.loads(file.read_text())
+        rid = upgrades.identifier(file.parent.name)
+        name = "upg-" + rid
+        if info["id"] != rid or info["env_name"] != name:
+            raise ConflictError(f"Attempt {rid} has inconsistent environment metadata.")
+        if info["state"] in {"preparing", "running", "launching"}:
+            raise ConflictError(f"Attempt {rid} is {info['state']}.")
+        expected[name] = rid
+        containers[name] = info.get("container")
+    journal = path / "events.jsonl"
+    for line in journal.read_text().splitlines() if journal.exists() else []:
+        event = json.loads(line)
+        if event["event"] in {"restore_planned", "accepted"} and event.get("restored"):
+            name = event["restored"]
+            rid = upgrades.identifier(name.removeprefix("upg-check-"))
+            if name == "upg-check-" + rid:
+                expected[name] = rid
+
+    if not expected and not templates:
+        return {"project": path.name, "environments": [], "templates": []}
+
+    live = {}
+    client = get_client()
+    for c in client.containers.list(
+        all=True,
+        filters={
+            "label": [
+                f"{settings.managed_label}=true",
+                f"{settings.team_label}={team.team_id}",
+            ]
+        },
+    ):
+        labels = c.labels
+        name = labels.get(settings.branch_label, "")
+        if not name:
+            continue
+        if c.name == get_resource_name(name, "odoo", settings.prefix, team.team_id):
+            live[name] = c
+            origin = json.loads(labels.get(upgrade_acceptance.LABEL, "{}"))
+            rid = labels.get("oduflow.upgrade_attempt")
+            if (
+                rid
+                and name == "upg-check-" + rid
+                and origin.get("project") == path.name
+                and origin.get("attempt") == rid
+            ):
+                expected[name] = upgrades.identifier(rid)
+        if labels.get("oduflow.template") in templates and name not in expected:
+            raise ConflictError(
+                f"Environment {name} uses template {labels['oduflow.template']}."
+            )
+
+    environments = []
+    for name, rid in sorted(expected.items()):
+        workspace = Path(team.workspaces_dir, name)
+        container = live.get(name)
+        if container is None and workspace.exists():
+            # A same-name foreign or unlabelled container is absent from the team listing.
+            try:
+                client.containers.get(
+                    get_resource_name(name, "odoo", settings.prefix, team.team_id)
+                )
+            except docker.errors.NotFound:
+                pass
+            else:
+                raise ConflictError(f"Environment {name} has changed ownership.")
+        if workspace.is_symlink():
+            raise ConflictError(f"Workspace for {name} is a symbolic link.")
+        if container is None and not workspace.exists():
+            # Old teardowns could remove the workspace despite a failed PostgreSQL
+            # cleanup. Names alone cannot establish ownership of a remaining DB.
+            database = get_db_name(name, team.team_id)
+            role = generate_pg_username(name, team.team_id)
+            if (
+                system_ops._db_exists(client, settings, database)
+                or system_ops._exec_sql(
+                    client, settings, f"SELECT 1 FROM pg_roles WHERE rolname='{role}';"
+                )
+                == "1"
+            ):
+                raise ConflictError(
+                    f"Verify leftover PostgreSQL resources for {name} before deleting this upgrade."
+                )
+            continue
+        if container is not None:
+            labels = container.labels
+            origin = json.loads(labels.get(upgrade_acceptance.LABEL, "{}"))
+            if (
+                labels.get("oduflow.upgrade_attempt") != rid
+                or (origin and origin.get("project") != path.name)
+                or (containers.get(name) and containers[name] != container.id)
+            ):
+                raise ConflictError(f"Environment {name} has changed ownership.")
+        else:
+            marker = workspace / upgrade_acceptance.WORKSPACE_OWNER
+            if (
+                not marker.is_file()
+                or marker.is_symlink()
+                or json.loads(marker.read_text())
+                != {"project": path.name, "attempt": rid}
+            ):
+                raise ConflictError(
+                    f"Cannot verify ownership of leftover workspace {name}."
+                )
+        if any(
+            other != name
+            and get_db_name(other, team.team_id) == get_db_name(name, team.team_id)
+            for other in live
+        ):
+            raise ConflictError(f"Another environment uses the database for {name}.")
+        if env_ops.is_protected(settings, team, name):
+            raise ConflictError(f"Environment {name} is protected.")
+        require_no_recovery(team, name)
+        environments.append(name)
+    return {"project": path.name, "environments": environments, "templates": templates}
+
+
+def delete_project(
+    settings: Settings,
+    team: TeamSettings,
+    path: Path,
+    locks: LockManager,
+    confirmed: str | None = None,
+) -> dict[str, Any]:
+    """Preview or execute exactly the confirmed set under the team's lifecycle lock."""
+    with locks.team_lock(team.team_id, operation="delete upgrade"):
+        if path.is_symlink() or not (path / "project.json").is_file():
+            raise NotFoundError("Upgrade no longer exists.")
+        for file in (path / "runs").glob("*/attempt.json"):
+            if json.loads(file.read_text())["state"] in {
+                "preparing",
+                "launching",
+                "running",
+            }:
+                inspect(path, file.parent.name)
+        with upgrades.locked(path):
+            plan = _cleanup_plan(settings, team, path)
+            revision = hashlib.sha256(
+                json.dumps(plan, sort_keys=True).encode()
+            ).hexdigest()
+            if confirmed is None:
+                return {**plan, "revision": revision}
+            if confirmed != revision:
+                raise ConflictError(
+                    "Upgrade resources changed. Review the deletion again."
+                )
+            for name in plan["environments"]:
+                workspace = Path(team.workspaces_dir, name)
+                workspace.mkdir(exist_ok=True)
+                # Legacy workspaces need proof after their container is removed.
+                upgrade_acceptance.record_workspace_owner(
+                    workspace, path.name, name.rsplit("-", 1)[1]
+                )
+                env_ops.delete_environment(settings, team, name, upgrade_cleanup=True)
+            for template in plan["templates"]:
+                system_ops.delete_template(settings, team, template)
+            # Keep the project discoverable if removing a report, archive or
+            # checkout fails. The UI can retry even if Beads is already gone.
+            for entry in path.iterdir():
+                if entry.name in {"project.json", ".lock"}:
+                    continue
+                if entry.is_dir() and not entry.is_symlink():
+                    shutil.rmtree(entry)
+                else:
+                    entry.unlink()
+            (path / "project.json").unlink()
+            (path / ".lock").unlink()
+            path.rmdir()
+            return plan

@@ -43,6 +43,22 @@ APPROVALS = "checks/changes.json"
 ORIGIN_FILE = ".upgrade-origin.json"
 
 
+WORKSPACE_OWNER = ".upgrade-owner.json"
+
+
+def record_workspace_owner(workspace: Path, project: str, attempt: str) -> None:
+    # Old workspaces can already contain user files. Create a private, unique
+    # temporary file, then replace the marker without following an existing link.
+    with tempfile.NamedTemporaryFile(dir=workspace, mode="w", delete=False) as tmp:
+        try:
+            json.dump({"project": project, "attempt": attempt}, tmp)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+            os.replace(tmp.name, workspace / WORKSPACE_OWNER)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
+
+
 def template_origin(team: TeamSettings, name: str) -> dict[str, Any]:
     folder = Path(team.get_template_dir(name))
     marker = folder / ORIGIN_FILE
@@ -1143,6 +1159,7 @@ def accept(
     # A new verification container has no trigger and accepts no client writes through HTTP.
     restore_id = uuid.uuid4().hex[:16]
     env = "upg-check-" + restore_id
+    upgrades.record(path, "restore_planned", attempt=rid, restored=env)
     target = run / "restored.jsonl.gz"
     spec = Copy(
         path.name,
@@ -1388,7 +1405,9 @@ def accept(
             )
         return {"status": "verified", **receipt}
     finally:
-        env_ops.delete_environment(settings, team, env, delete_branch=False)
+        env_ops.delete_environment(
+            settings, team, env, delete_branch=False, upgrade_cleanup=True
+        )
 
 
 def _save_report(run: Path, report: dict[str, Any]) -> None:

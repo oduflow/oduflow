@@ -1354,6 +1354,8 @@
   #upgrade-projects { min-width: 0; width: auto; font-family: var(--font-mono); }
   #upgrade-detail { overflow-wrap: anywhere; }
   .upgrade-section { border-top: 1px solid var(--border); margin-top: 14px; padding-top: 12px; }
+  .upgrade-row .danger { margin-left: auto; }
+  #confirm-message { white-space: pre-line; }
   .upgrade-section h4 { margin-bottom: 6px; }
   .upgrade-row { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 10px; margin-block: 4px; }
   .upgrade-meta { color: var(--text-dim); font-size: var(--text-sm); }
@@ -5776,6 +5778,30 @@ function renderUpgradeAttempt(parent, projectId, run) {
   };
   page.onclick = () => readLog(true);
 }
+function upgradeDeleteButton(parent, id, label) {
+  const button = upgradeElement(parent, 'button', 'Delete upgrade', 'btn danger');
+  button.onclick = () => deleteUpgrade(id, label, button);
+}
+async function deleteUpgrade(id, label, button) {
+  button.disabled = true;
+  const url = '/api/upgrades/' + id;
+  try {
+    const {cleanup} = await upgradeRequest(url + '?preview=delete');
+    if (selectedUpgrade !== id) return;
+    const message = [
+      label,
+      'Permanently delete the project, tasks, scripts, reports and logs.',
+      'Environments (including databases and filestores): ' + (cleanup.environments.join(', ') || 'None'),
+      'Templates: ' + (cleanup.templates.join(', ') || 'None'),
+    ].join('\n\n');
+    if (!(await confirmDialog({title: 'Delete upgrade?', message, confirmLabel: 'Delete upgrade', danger: true}))) return;
+    await upgradeRequest(url, {method: 'DELETE', headers: {'If-Match': '"' + cleanup.revision + '"'}});
+    if (selectedUpgrade === id) selectedUpgrade = '';
+    await loadUpgrades();
+    showToast('Upgrade deleted');
+  } catch (error) { showToast(error.message, true); }
+  finally { button.disabled = false; }
+}
 async function showUpgrade(id) {
   selectedUpgrade = id;
   const detail = document.getElementById('upgrade-detail');
@@ -5792,6 +5818,7 @@ async function showUpgrade(id) {
     const header = upgradeElement(detail, 'div', '', 'upgrade-row');
     upgradeElement(header, 'h3', project.template + ' → Odoo ' + project.target + '.0');
     setUpgradeBadge(upgradeElement(header, 'span', ''), project.state);
+    upgradeDeleteButton(header, id, project.template + ' → Odoo ' + project.target + '.0 · ' + id);
     const code = project.code || {};
     const extras = Object.entries(code.extra_addons || {}).map(([name, ref]) => name + ':' + ref).join(', ');
     upgradeElement(detail, 'p', 'Target branch · ' + (code.branch || project.target + '.0') +
@@ -5819,7 +5846,12 @@ async function showUpgrade(id) {
       upgradeElement(row, 'time', event.time, 'upgrade-meta');
       upgradeElement(row, 'span', [event.event, event.attempt, event.name, event.task, event.actor, event.text, event.reason].filter(Boolean).join(' · '));
     }
-  } catch (error) { if (selectedUpgrade === id) detail.textContent = error.message; }
+  } catch (error) {
+    if (selectedUpgrade !== id) return;
+    detail.textContent = error.message;
+    const selected = document.getElementById('upgrade-projects').selectedOptions[0];
+    if (selected && selected.value === id) upgradeDeleteButton(detail, id, selected.textContent);
+  }
 }
 function updateUpgradeLanguage() {
   const custom = document.getElementById('upgrade-language').value === 'custom';

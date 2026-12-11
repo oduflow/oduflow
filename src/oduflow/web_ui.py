@@ -3016,6 +3016,26 @@ def _build_routes(
                 return JSONResponse({"ok": True, "project": project}, status_code=201)
             if "upgrade_id" in request.path_params:
                 path = upgrades.directory(team, request.path_params["upgrade_id"])
+                if request.method == "DELETE" or (
+                    "attempt_id" not in request.path_params
+                    and request.query_params.get("preview") == "delete"
+                ):
+                    revision = None
+                    if request.method == "DELETE":
+                        revision = request.headers.get("If-Match", "").strip('"')
+                        if not revision:
+                            raise ValueError(
+                                "Preview the upgrade cleanup before deleting."
+                            )
+                    plan = await _offload(
+                        upgrade_runs.delete_project,
+                        get_settings(),
+                        team,
+                        path,
+                        locks,
+                        revision,
+                    )
+                    return JSONResponse({"ok": True, "cleanup": plan})
                 if "attempt_id" in request.path_params:
                     offset = request.query_params.get("offset")
                     attempt = await _offload(
@@ -7863,7 +7883,7 @@ def _build_routes(
         Route("/api/license/checkout", api_license_checkout, methods=["POST"]),
         Route("/api/feedback/link", api_feedback_link, methods=["POST"]),
         Route("/api/upgrades", api_upgrades, methods=["GET", "POST"]),
-        Route("/api/upgrades/{upgrade_id}", api_upgrades, methods=["GET"]),
+        Route("/api/upgrades/{upgrade_id}", api_upgrades, methods=["GET", "DELETE"]),
         Route(
             "/api/upgrades/{upgrade_id}/runs/{attempt_id}/report",
             api_upgrade_report,
