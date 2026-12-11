@@ -636,7 +636,72 @@ def _archived_output(
     }
 
 
-def inspect(path: Path, run_id: str, log_offset: int | None = None) -> dict[str, Any]:
+def _rule_progress(container: Any, folder: str, mode: str) -> dict[str, Any]:
+    try:
+        result = container.exec_run(
+            ["head", "-c", "1024", folder + "/" + upgrade_preservation.PROGRESS_FILE],
+            user="odoo",
+        )
+        if result.exit_code == 0:
+            item = json.loads(result.output)
+            if (
+                isinstance(item, dict)
+                and item.get("mode") == mode
+                and isinstance(item.get("rule"), str)
+                and item["rule"] in ("", *upgrade_preservation.SOURCES)
+                and item.get("state")
+                in (
+                    "in_progress",
+                    "rule_complete",
+                    "failed",
+                    "committed" if mode == "repair" else "checked",
+                )
+                and all(
+                    type(item.get(k)) is int and item[k] >= 0
+                    for k in ("elapsed_seconds", "processed")
+                )
+            ):
+                return {
+                    "preservation_progress": {
+                        k: item[k]
+                        for k in (
+                            "mode",
+                            "rule",
+                            "state",
+                            "processed",
+                            "elapsed_seconds",
+                        )
+                    }
+                }
+    except (ValueError, docker.errors.DockerException):
+        pass
+    return {}
+
+
+def _restore_progress(run: Path) -> dict[str, Any]:
+    try:
+        with (run / ".checking-preservation").open() as marker:
+            try:
+                fcntl.flock(marker, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                cid = marker.read(65)
+                if re.fullmatch(r"[a-f0-9]{64}", cid):
+                    return {
+                        "checking_preservation": True,
+                        **_rule_progress(
+                            get_client().containers.get(cid),
+                            upgrade_preservation.RESTORE_FOLDER,
+                            "verify",
+                        ),
+                    }
+    except (FileNotFoundError, PrerequisiteNotMetError, docker.errors.DockerException):
+        pass
+    return {}
+
+
+def inspect(
+    path: Path, run_id: str, log_offset: int | None = None, *, status_only: bool = False
+) -> dict[str, Any]:
     if log_offset is not None and log_offset < 0:
         raise ValueError("Log offset must be a nonnegative byte position.")
     with upgrades.locked(path):
@@ -663,7 +728,12 @@ def inspect(path: Path, run_id: str, log_offset: int | None = None) -> dict[str,
             "prepare_failed",
             "preparing",
         }:
-            return _archived_output(run, info, log_offset)
+            if info["state"] == "succeeded":
+                verification = _restore_progress(run)
+                if verification:
+                    info.pop("preservation_progress", None)
+                    info.update(verification)
+            return info if status_only else _archived_output(run, info, log_offset)
         try:
             container = _container(info)
         except NotFoundError:
@@ -678,7 +748,11 @@ def inspect(path: Path, run_id: str, log_offset: int | None = None) -> dict[str,
             )
             upgrade_report.refresh(path, run_id)
             return {**info, "log": ""}
-        tail = container.logs(tail=80).decode(errors="replace")[-20000:]
+        tail = (
+            ""
+            if status_only
+            else container.logs(tail=80).decode(errors="replace")[-20000:]
+        )
         state = info["state"]
         if state in {"running", "launching"}:
             exit_code: int | None = None
@@ -700,6 +774,13 @@ def inspect(path: Path, run_id: str, log_offset: int | None = None) -> dict[str,
                 or container.attrs["State"]["StartedAt"] != info["boot"]
             ):
                 state = "interrupted"
+            if (
+                container.status == "running"
+                and info.get("preservation_reader")
+                and state != "interrupted"
+                and "all" in info.get("modules", ())
+            ):
+                info.update(_rule_progress(container, env_ops._UPGRADE_ROOT, "repair"))
         if state != info["state"]:
             if state == "succeeded" and info.get("release"):
                 try:
@@ -730,8 +811,8 @@ def inspect(path: Path, run_id: str, log_offset: int | None = None) -> dict[str,
                 path, state, attempt=run_id, exit_code=info.get("exit_code")
             )
             upgrade_report.refresh(path, run_id)
-            return _archived_output(run, info, log_offset)
-    return {**info, "log": tail}
+            return info if status_only else _archived_output(run, info, log_offset)
+    return info if status_only else {**info, "log": tail}
 
 
 def finalize(

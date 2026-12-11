@@ -1,3 +1,4 @@
+import fcntl
 import json
 import shutil
 from concurrent.futures import ThreadPoolExecutor
@@ -195,6 +196,72 @@ def test_dashboard_reads_team_project(project, monkeypatch):
             ).status_code
             == 201
         )
+
+
+def test_dashboard_polls_native_repair_and_current_independent_restore(
+    project, monkeypatch
+):
+    team, path = project
+    rid = "c" * 16
+    run = path / "runs" / rid
+    run.mkdir()
+    info = {
+        "id": rid,
+        "state": "running",
+        "boot": "boot",
+        "container": "runner",
+        "preservation_reader": "frozen",
+        "modules": ["all"],
+    }
+    (run / "attempt.json").write_text(json.dumps(info))
+    progress = {
+        "mode": "repair",
+        "rule": "asset_models",
+        "state": "in_progress",
+        "processed": 16,
+        "elapsed_seconds": 18,
+    }
+    container = MagicMock(status="running")
+    container.attrs = {"State": {"StartedAt": "boot"}}
+    container.labels = {"oduflow.upgrade_attempt": rid}
+
+    def execute(command, **kwargs):
+        if command[0] == "head":
+            return SimpleNamespace(exit_code=0, output=json.dumps(progress).encode())
+        return SimpleNamespace(exit_code=1, output=b"")
+
+    container.exec_run.side_effect = execute
+    docker = MagicMock()
+    docker.containers.get.return_value = container
+    monkeypatch.setattr(upgrade_runs, "get_client", lambda: docker)
+    app = Starlette()
+    mount_web_ui(app, lambda: Settings(teams={"1": team}), LockManager())
+    with TestClient(app) as client:
+        client.post("/login", data={"password": team.ui_password})
+        url = f"/api/upgrades/{path.name}/runs/{rid}?view=status"
+
+        def status():
+            return client.get(url).json()["attempt"]
+
+        assert status() == {"state": "running", "preservation_progress": progress}
+        assert not container.logs.called
+        progress["processed"] = -1
+        assert status() == {"state": "running"}
+        (run / "attempt.json").write_text(json.dumps({**info, "state": "succeeded"}))
+        guard = run / ".checking-preservation"
+        progress.update(mode="verify", processed=32)
+        with guard.open("w") as marker:
+            fcntl.flock(marker, fcntl.LOCK_EX)
+            marker.write("a" * 64)
+            marker.flush()
+            assert status() == {
+                "state": "succeeded",
+                "checking_preservation": True,
+                "preservation_progress": progress,
+            }
+        # A server killed before unlinking the marker is no longer checking.
+        assert status() == {"state": "succeeded"}
+        assert not container.logs.called
 
 
 def test_version_scoped_guide():

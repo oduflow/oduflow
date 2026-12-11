@@ -3690,7 +3690,7 @@ with their dependencies installed. Select it with `assess_upgrade(target_image=�
 | `get_upgrade_acceptance_report` | Page through `changes` (default), `business_tables`, `evidence_tables`, `columns`, `oasis_checks` or `preservation_checks` with `section`, `offset` and `limit`. For columns, also pass `table`. The report identifies the two inventories compared, unresolved modules and unreadable content. |
 | `finalize_upgrade` | Preview or release older archived attempts after acceptance. The accepted attempt and the two newest live copies are retained. |
 | `run_upgrade` | Snapshot scripts and start one detached Odoo update on the prepared attempt. Defaults to all installed modules. |
-| `get_upgrade_run` | Read the attempt status, log tail, image, commit and input hashes. Reconnect using the original attempt ID. |
+| `get_upgrade_run` | Read the attempt status, native preservation progress, log tail, image, commit and input hashes. Reconnect using the original attempt ID. |
 
 Use `run_db_query` with the prepared environment name to inspect source records.
 Save preparation in `pre.py`, module steps in `migrations/<module>/<target-module-version>/`
@@ -3811,7 +3811,13 @@ reaches `log_size`. Earlier artifact content is available through
 
 After a finished attempt, follow `get_upgrade_guide` to save
 `decisions/upgrade-experience.json` through `upgrade_artifact`. Saving validates
-the archived evidence and returns the revision. Empty reports stay local.
+the archived evidence and returns the revision, the migration `outcome` and
+`acceptance_status` observed for that attempt. The local revision retains both
+under `outcomes` and keeps the acceptance comparison by SHA-256. Cite
+`acceptance-report.json` for evidence from the primary attempt. After an
+acceptance retry, save again to capture the new result. A missing comparison
+is `not_recorded`. The current verified candidate receipt governs cutover.
+Empty reports stay local.
 Delivery is on by default; an agent still submits each saved revision
 explicitly. To turn it off, set `[server] share_upgrade_experience = false`
 in the server configuration and restart Oduflow. Under white label the tool
@@ -3827,6 +3833,10 @@ get the link. Retry the same revision after a lost response. Inspect
 error. Finalization and environment cleanup work offline.
 
 ### Download the handoff report
+
+During native 19→20 repairs and the independent restore checks, the Upgrades tab
+updates the active rule, elapsed time and completed source records. Each rule
+starts its own counter. Repair counts become durable when the transaction commits.
 
 Open **Dashboard → Upgrades**, select the project, then **Download HTML report**
 next to the latest or a historical attempt. Oduflow writes a standalone report

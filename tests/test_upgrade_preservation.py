@@ -1,5 +1,6 @@
 import gzip
 import json
+import threading
 from io import StringIO
 from unittest.mock import MagicMock, Mock
 
@@ -32,6 +33,88 @@ def test_source_stream_requires_the_complete_named_population():
     ):
         with pytest.raises(ValueError):
             list(preservation.source_rows(stream(*rows, *trailer), "leave"))
+
+
+@pytest.mark.parametrize(
+    ("apply", "commit_failure", "final"),
+    [
+        (True, False, "committed"),
+        (True, True, "failed"),
+        (False, False, "checked"),
+    ],
+)
+def test_native_rule_progress_reports_completed_batches_before_transaction_outcome(
+    tmp_path, monkeypatch, capsys, apply, commit_failure, final
+):
+    rows = [{"id": i} for i in range(37)]
+    with gzip.open(tmp_path / preservation.BASELINE, "wt") as f:
+        f.write(
+            stream(
+                {
+                    "version": 1,
+                    "preservation": preservation.FORMAT,
+                    "groups": ["asset_models"],
+                },
+                *rows,
+                {"end": "asset_models", "count": len(rows)},
+                {"complete": True},
+            ).read()
+        )
+    env = MagicMock()
+    bound = env.return_value
+    bound.cr.fetchall.return_value = [
+        ("base", "20.0"),
+        (preservation.SOURCES["asset_models"][0], "20.0"),
+    ]
+    cr = env.registry.cursor.return_value.__enter__.return_value
+    if commit_failure:
+        cr.commit.side_effect = RuntimeError("commit failed")
+    heartbeat = threading.Event()
+    emit = preservation.RuleProgress._emit
+
+    def observe(self, state):
+        emit(self, state)
+        if self.processed == 16 and state == "in_progress":
+            heartbeat.set()
+
+    monkeypatch.setattr(preservation.RuleProgress, "_emit", observe)
+    monkeypatch.setattr(preservation, "PROGRESS_INTERVAL", 0.02)
+    sizes = []
+
+    def batch(env, name, chunk, apply, result):
+        sizes.append(len(chunk))
+        if len(sizes) == 2:
+            assert heartbeat.wait(2)
+        for row in chunk:
+            result.record(row["id"])
+            result.record(row["id"])  # Two checks from one source observation.
+
+    monkeypatch.setattr(preservation, "reconcile_batch", batch)
+    if commit_failure:
+        with pytest.raises(RuntimeError, match="commit failed"):
+            preservation.run_target(env, tmp_path, apply)
+    else:
+        assert (
+            preservation.run_target(env, tmp_path, apply)["asset_models"]["checked"]
+            == 74
+        )
+    assert sizes == [16, 16, 5]
+    assert cr.commit.call_count == int(apply)
+    progress = [
+        json.loads(s.removeprefix(preservation.PROGRESS_MARKER))
+        for s in capsys.readouterr().out.splitlines()
+        if s.startswith(preservation.PROGRESS_MARKER)
+    ]
+    assert progress[0]["processed"] == 0 and progress[-1]["processed"] == 37
+    assert all(
+        p["rule"] == "asset_models" and p["elapsed_seconds"] >= 0 for p in progress
+    )
+    assert progress[-1]["state"] == final
+    assert all(p["state"] in {"in_progress", "rule_complete"} for p in progress[:-1])
+    assert (
+        json.loads((tmp_path / preservation.PROGRESS_FILE).read_text()) == progress[-1]
+    )
+    assert (tmp_path / "preservation-result.json").exists() is (not commit_failure)
 
 
 def test_source_and_restore_reject_missing_bytes_and_unsafe_filestore_keys(tmp_path):
@@ -160,7 +243,7 @@ def test_independent_results_match_frozen_groups_and_counts(tmp_path, monkeypatc
     ):
         checked.return_value = (preservation.MARKER + json.dumps(result)).encode()
         with pytest.raises(ConflictError):
-            acceptance.verify_preservation(None, tmp_path, "restored")
+            acceptance.verify_preservation(Mock(id="a" * 64), tmp_path, "restored")
 
 
 def test_only_policy_decisions_can_use_a_fingerprinted_executable_review():

@@ -13,6 +13,8 @@ import json
 import os
 import re
 import sys
+import threading
+import time
 from configparser import ConfigParser
 from pathlib import Path
 from typing import Any, Iterator
@@ -20,6 +22,10 @@ from typing import Any, Iterator
 SCRIPT = "oduflow_preservation.py"
 BASELINE = "source-preservation.jsonl.gz"
 MARKER = "ODUFLOW_PRESERVATION_RESULT "
+PROGRESS_FILE = "preservation-progress.json"
+PROGRESS_MARKER = "ODUFLOW_PRESERVATION_PROGRESS "
+RESTORE_FOLDER = "/tmp/oduflow-preservation"
+PROGRESS_INTERVAL = 15
 FORMAT = 1
 
 SOCIAL = tuple(
@@ -1263,7 +1269,73 @@ def reconcile_batch(
         result.extend(measured)
 
 
-def reconcile(env: Any, stream: Any, apply: bool = False) -> dict[str, Any]:
+class RuleProgress:
+    """Observe completed source batches without using the Odoo cursor from another thread."""
+
+    def __init__(self, folder: Path, apply: bool):
+        self.folder = folder
+        self.mode = "repair" if apply else "verify"
+        self.rule = ""
+        self.processed = 0
+        self.started = time.monotonic()
+        self.active = False
+        self.lock = threading.Lock()
+        self.stop = threading.Event()
+        self.thread = threading.Thread(target=self._heartbeat, daemon=True)
+        self.thread.start()
+
+    def _emit(self, state: str) -> None:
+        message = json.dumps(
+            {
+                "mode": self.mode,
+                "rule": self.rule,
+                "state": state,
+                "processed": self.processed,
+                "elapsed_seconds": int(time.monotonic() - self.started),
+            }
+        )
+        # A diagnostic write must never decide whether the repair transaction commits.
+        try:
+            temp = self.folder / (PROGRESS_FILE + ".tmp")
+            temp.write_text(message)
+            temp.replace(self.folder / PROGRESS_FILE)
+        except OSError:
+            pass
+        try:
+            print(PROGRESS_MARKER + message, flush=True)
+        except OSError:
+            pass
+
+    def _heartbeat(self) -> None:
+        while not self.stop.wait(PROGRESS_INTERVAL):
+            with self.lock:
+                if self.active:
+                    self._emit("in_progress")
+
+    def begin(self, name: str) -> None:
+        with self.lock:
+            self.rule, self.processed, self.started = name, 0, time.monotonic()
+            self.active = True
+            self._emit("in_progress")
+
+    def advance(self, count: int) -> None:
+        with self.lock:
+            self.processed += count
+
+    def end_rule(self) -> None:
+        with self.lock:
+            self.active = False
+            self._emit("rule_complete")
+
+    def finish(self, state: str) -> None:
+        self.stop.set()
+        self.thread.join()
+        self._emit(state)
+
+
+def reconcile(
+    env: Any, stream: Any, apply: bool = False, *, progress: RuleProgress | None = None
+) -> dict[str, Any]:
     header = json.loads(stream.readline())
     groups = header.get("groups", [])
     if (
@@ -1292,27 +1364,41 @@ def reconcile(env: Any, stream: Any, apply: bool = False) -> dict[str, Any]:
     results = {}
     for name in groups:
         result = Check()
+        if progress:
+            progress.begin(name)
         rows = source_rows(stream, name)
-        while chunk := list(itertools.islice(rows, 256)):
+        # Creating company-scoped depreciation models can take seconds per source row.
+        batch_size = 16 if name == "asset_models" else 256
+        while chunk := list(itertools.islice(rows, batch_size)):
             if SOURCES[name][0] not in installed:
                 unavailable(name, chunk, result, "target_module_unavailable")
             else:
                 reconcile_batch(env, name, chunk, apply, result)
             env.invalidate_all(flush=apply)
+            if progress:
+                progress.advance(len(chunk))
         results[name] = result.report()
+        if progress:
+            progress.end_rule()
     if json.loads(stream.readline()) != {"complete": True} or stream.read(1):
         raise ValueError("Incomplete preservation source.")
     return results
 
 
 def run_target(env: Any, folder: Path, apply: bool = False) -> dict[str, Any]:
-    with env.registry.cursor() as cr, gzip.open(folder / BASELINE, "rt") as source:
-        if not apply:
-            cr.execute("SET TRANSACTION READ ONLY")
-        cr.execute("SET LOCAL row_security=off")
-        result = reconcile(env(cr=cr), source, apply)
-        if apply:
-            cr.commit()
+    progress = RuleProgress(folder, apply)
+    try:
+        with env.registry.cursor() as cr, gzip.open(folder / BASELINE, "rt") as source:
+            if not apply:
+                cr.execute("SET TRANSACTION READ ONLY")
+            cr.execute("SET LOCAL row_security=off")
+            result = reconcile(env(cr=cr), source, apply, progress=progress)
+            if apply:
+                cr.commit()
+    except BaseException:
+        progress.finish("failed")
+        raise
+    progress.finish("committed" if apply else "checked")
     # Project assertions can consume the measurements. Acceptance always repeats
     # them on the independent restore using the sealed source baseline.
     temp = folder / "preservation-result.tmp"

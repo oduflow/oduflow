@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import fcntl
 import gzip
 import hashlib
 import json
@@ -931,7 +932,7 @@ def verify_oasis(container: Any, run: Path, database: str) -> dict[str, Any]:
 
 
 def verify_preservation(container: Any, run: Path, database: str) -> dict[str, Any]:
-    folder = "/tmp/oduflow-preservation"
+    folder = upgrade_preservation.RESTORE_FOLDER
     _checked(container, ["mkdir", "-p", folder])
     source = run / upgrade_preservation.BASELINE
     reader = run / "inputs" / upgrade_preservation.SCRIPT
@@ -941,17 +942,27 @@ def verify_preservation(container: Any, run: Path, database: str) -> dict[str, A
         f"from pathlib import Path; import runpy; p=Path('{folder}'); "
         f"runpy.run_path(str(p/'{upgrade_preservation.SCRIPT}'))['run_target'](env,p)"
     )
-    output = _checked(
-        container,
-        [
-            "sh",
-            "-ec",
-            'printf "%s\\n" "$2" | /entrypoint.sh odoo shell -d "$1" --no-http --max-cron-threads=0',
-            "preservation",
-            database,
-            command,
-        ],
-    )
+    guard = run / ".checking-preservation"
+    # A reader can follow this independent restore while the migration attempt is terminal.
+    # The OS releases the lock even if the accepting server is killed.
+    with guard.open("w") as marker:
+        fcntl.flock(marker, fcntl.LOCK_EX)
+        try:
+            marker.write(container.id)
+            marker.flush()
+            output = _checked(
+                container,
+                [
+                    "sh",
+                    "-ec",
+                    'printf "%s\\n" "$2" | /entrypoint.sh odoo shell -d "$1" --no-http --max-cron-threads=0',
+                    "preservation",
+                    database,
+                    command,
+                ],
+            )
+        finally:
+            guard.unlink(missing_ok=True)
     prefix = upgrade_preservation.MARKER.encode()
     lines = [
         line[len(prefix) :] for line in output.splitlines() if line.startswith(prefix)

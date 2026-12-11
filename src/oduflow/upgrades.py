@@ -301,9 +301,11 @@ def detail(path: Path) -> dict[str, Any]:
     runs = []
     for attempt in (path / "runs").glob("*/attempt.json"):
         run = json.loads(attempt.read_text())
-        if run["state"] in {"preparing", "launching", "running"}:
-            run = upgrade_runs.inspect(path, run["id"])
-            run.pop("log", None)
+        if (
+            run["state"] in {"preparing", "launching", "running"}
+            or (attempt.parent / ".checking-preservation").exists()
+        ):
+            run = upgrade_runs.inspect(path, run["id"], status_only=True)
         runs.append(run)
     runs.sort(key=lambda run: run["created"])
     with locked(path):

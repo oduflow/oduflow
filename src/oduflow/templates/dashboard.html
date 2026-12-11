@@ -5732,7 +5732,8 @@ function setUpgradeBadge(badge, state) {
   badge.textContent = state.replaceAll('_', ' ');
   badge.className = 'badge badge-' + (tones[state] || 'neutral');
 }
-function renderUpgradeAttempt(parent, projectId, run) {
+function renderUpgradeAttempt(parent, projectId, run, latest = false) {
+  const url = '/api/upgrades/' + encodeURIComponent(projectId) + '/runs/' + encodeURIComponent(run.id);
   const row = upgradeElement(parent, 'div', '', 'upgrade-row');
   upgradeElement(row, 'code', run.env_name);
   const badge = upgradeElement(row, 'span', '');
@@ -5740,28 +5741,64 @@ function renderUpgradeAttempt(parent, projectId, run) {
   upgradeElement(row, 'span', run.finished || run.created, 'upgrade-meta');
   const toggle = upgradeElement(row, 'button', 'View log', 'btn');
   const report = upgradeElement(row, 'a', 'Download HTML report', 'btn');
-  report.href = '/api/upgrades/' + encodeURIComponent(projectId) + '/runs/' + encodeURIComponent(run.id) + '/report';
+  report.href = url + '/report';
   report.download = '';
   const reason = upgradeElement(parent, 'p', '');
+  const progress = upgradeElement(parent, 'p', '', 'upgrade-meta');
+  progress.setAttribute('role', 'status');
   const panel = upgradeElement(parent, 'div', '');
   panel.hidden = true;
   const output = upgradeElement(panel, 'pre', '', 'upgrade-log');
   const page = upgradeElement(panel, 'button', 'Read log from start', 'btn');
   page.hidden = true;
   let offset = 0;
-  function showReason(attempt) {
+  function showStatus(attempt) {
+    setUpgradeBadge(badge, attempt.state);
     report.hidden = !['succeeded', 'failed', 'prepare_failed', 'interrupted'].includes(attempt.state);
     reason.textContent = attempt.reason || (attempt.exit_code ? 'Exit code ' + attempt.exit_code : '');
+    const p = attempt.preservation_progress;
+    progress.hidden = !p && !attempt.checking_preservation;
+    if (!p) {
+      progress.textContent = attempt.checking_preservation ? 'Starting checks on the independent restore…' : '';
+      return;
+    }
+    const phase = p.mode === 'verify' ? 'Independent restore' : 'Working-copy repairs';
+    const states = {in_progress: p.mode === 'repair' ? 'in progress, pending commit' : 'checking',
+      rule_complete: p.mode === 'repair' ? 'rule complete, pending commit' : 'rule complete',
+      committed: 'repairs committed', checked: 'checks finished', failed: 'checks failed'};
+    const elapsed = Math.floor(p.elapsed_seconds / 60) + 'm ' + p.elapsed_seconds % 60 + 's';
+    const state = ['failed', 'interrupted'].includes(attempt.state) && ['in_progress','rule_complete'].includes(p.state)
+      ? 'last observed before the attempt stopped' : states[p.state];
+    progress.textContent = [phase, p.rule.replaceAll('_', ' '), p.processed.toLocaleString() + ' source records',
+      elapsed, state].filter(Boolean).join(' · ');
   }
-  showReason(run);
+  showStatus(run);
+  function shouldPoll(attempt) {
+    return ['preparing', 'prepared', 'launching', 'running'].includes(attempt.state) ||
+      attempt.checking_preservation || (latest && run.release && run.preservation_reader && attempt.state === 'succeeded');
+  }
+  async function poll() {
+    if (!row.isConnected || selectedUpgrade !== projectId || !document.getElementById('tab-upgrades').classList.contains('active')) return;
+    let active = true;
+    if (!document.hidden) {
+      try {
+        const {attempt} = await upgradeRequest(url + '?view=status');
+        showStatus(attempt);
+        active = shouldPoll(attempt);
+      } catch {
+        progress.textContent = 'Progress update unavailable. Retrying…';
+        progress.hidden = false;
+      }
+    }
+    if (active && row.isConnected) setTimeout(poll, 10000);
+  }
+  if (shouldPoll(run)) setTimeout(poll, 10000);
   async function readLog(fromStart) {
     const button = fromStart ? page : toggle;
     button.disabled = true;
     try {
-      const url = '/api/upgrades/' + projectId + '/runs/' + run.id;
       const {attempt} = await upgradeRequest(url + (fromStart ? '?offset=' + offset : ''));
-      setUpgradeBadge(badge, attempt.state);
-      showReason(attempt);
+      showStatus(attempt);
       output.textContent = attempt.log || 'No output yet.';
       offset = fromStart ? attempt.next_offset : 0;
       page.hidden = !(offset < attempt.log_size);
@@ -5825,7 +5862,7 @@ async function showUpgrade(id) {
       (extras ? ' · Extra addons · ' + extras : ''), 'upgrade-meta');
     const latest = section('Latest attempt');
     const runs = project.runs.slice().reverse();
-    if (runs.length) renderUpgradeAttempt(latest, id, runs.shift());
+    if (runs.length) renderUpgradeAttempt(latest, id, runs.shift(), true);
     else upgradeElement(latest, 'p', 'No attempts yet.', 'upgrade-meta');
     const tasks = section('Tasks');
     if (!project.tasks.length) upgradeElement(tasks, 'p', 'No tasks yet.', 'upgrade-meta');

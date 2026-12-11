@@ -3038,12 +3038,26 @@ def _build_routes(
                     return JSONResponse({"ok": True, "cleanup": plan})
                 if "attempt_id" in request.path_params:
                     offset = request.query_params.get("offset")
+                    status_only = request.query_params.get("view") == "status"
                     attempt = await _offload(
                         upgrade_runs.inspect,
                         path,
                         request.path_params["attempt_id"],
                         int(offset) if offset is not None else None,
+                        status_only=status_only,
                     )
+                    if status_only:
+                        attempt = {
+                            k: attempt[k]
+                            for k in (
+                                "state",
+                                "reason",
+                                "exit_code",
+                                "preservation_progress",
+                                "checking_preservation",
+                            )
+                            if k in attempt
+                        }
                     return JSONResponse({"ok": True, "attempt": attempt})
                 project = await _offload(upgrades.detail, path)
                 return JSONResponse({"ok": True, "project": project})
