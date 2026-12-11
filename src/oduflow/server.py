@@ -2354,7 +2354,7 @@ def get_upgrade_acceptance_report(
     section: str = "changes",
     table: str = "",
 ) -> str:
-    """Page changes, business_tables, columns (supply table), or 19→20 oasis_checks on the restore."""
+    """Page changes, business_tables, columns (supply table), oasis_checks or preservation_checks on the restore."""
     return json.dumps(
         upgrade_acceptance.read_report(
             upgrades.directory(_resolve_team(ctx), upgrade_id),

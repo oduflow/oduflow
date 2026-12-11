@@ -114,6 +114,7 @@ precursors).
 | [0091](0091-upgrade-experience-delivery.md) | 2026-12-08 | Evidence-backed upgrade reports and explicit per-revision delivery (on by default) |
 | [0092](0092-upgrade-acceptance.md) | 2026-12-10 | Independently restored upgrade candidates and side-by-side production cutover |
 | [0093](0093-upgrade-handoff-reports.md) | 2026-12-11 | Private, localized handoff reports for individual upgrade attempts |
+| [0094](0094-source-bound-upgrade-repairs.md) | 2026-12-11 | Source-bound repair and verification of active business values |
 
 ## Design docs
 

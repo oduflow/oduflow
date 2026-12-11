@@ -10674,7 +10674,7 @@ with their dependencies installed. Select it with `assess_upgrade(target_image=�
 | `submit_upgrade_experience` | Send a saved experience report revision to the Oduflow review queue. Requires the server opt-in. Returns delivery status and the receipt on acceptance. |
 | `prepare_upgrade` | Prepare a fresh attempt. Set `release=true` for a full replay of the assessed source and exact target revisions. |
 | `accept_upgrade` | Publish a succeeded release under a fresh `template_name`, restore the archive into another database and run the comparison and business checks. Reuse the name to review the same candidate. |
-| `get_upgrade_acceptance_report` | Page through `changes` (default), `business_tables`, `columns` or `oasis_checks` with `section`, `offset` and `limit`. For columns, also pass `table`. The report identifies the two inventories compared, unresolved modules and unreadable content. |
+| `get_upgrade_acceptance_report` | Page through `changes` (default), `business_tables`, `columns`, `oasis_checks` or `preservation_checks` with `section`, `offset` and `limit`. For columns, also pass `table`. The report identifies the two inventories compared, unresolved modules and unreadable content. |
 | `finalize_upgrade` | Preview or release older archived attempts after acceptance. The accepted attempt and the two newest live copies are retained. |
 | `run_upgrade` | Snapshot scripts and start one detached Odoo update on the prepared attempt. Defaults to all installed modules. |
 | `get_upgrade_run` | Read the attempt status, log tail, image, commit and input hashes. Reconnect using the original attempt ID. |
@@ -10721,6 +10721,18 @@ with no non-null values is `no_data`. A `diagnostic` compares a possible
 replacement and leaves the business decision open. Older reports expose
 `available=false` for sections they did not capture. Prepare a fresh 19→20 release
 to obtain the source evidence, including for a candidate verified with older checks.
+
+On a full 19→20 run, `preservation_checks` uses evidence captured before the first
+target boot. The runner can repair unambiguous differences such as a missing
+carryover limit or a signed document whose original bytes and signers can be
+proved. Acceptance repeats the checks in a read-only transaction on the restored
+database. The HTML report distinguishes runner repairs from restored matches
+and shows failure reasons and example source IDs. A cloud attachment with a
+local copy still needs independent verification of its remote content.
+An unresolved business policy appears in `changes` under
+`@preservation/<rule>/<reason>` and uses the same fingerprint and executed
+assertion as other reviewed changes. Missing bytes and mismatched historical
+values keep acceptance open.
 
 Record module decisions in `checks/module-plan.json` before the final replay.
 `pending` maps each module to its source `state`, intended `outcome` (`installed`

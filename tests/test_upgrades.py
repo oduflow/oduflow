@@ -10,7 +10,7 @@ from starlette.applications import Starlette
 from starlette.testclient import TestClient
 
 import docker
-from oduflow import upgrade_runs, upgrades
+from oduflow import upgrade_acceptance, upgrade_preservation, upgrade_runs, upgrades
 from oduflow.errors import ConflictError, NotFoundError
 from oduflow.locking import LockManager
 from oduflow.settings import Settings, TeamSettings
@@ -54,6 +54,60 @@ def test_persistent_project_artifacts_and_isolation(project, tmp_path):
     assert (path / "revisions" / result["events"][-2]["sha256"]).read_text() == "first"
     assert upgrades.artifact(path, "AGENTS.md") == "Project decision"
     assert upgrades.projects(other) == []
+
+
+@pytest.mark.parametrize(
+    "modules,tamper", [("all", False), ("all", True), ("base", False)]
+)
+def test_full_launch_delivers_sealed_source_evidence(
+    project, monkeypatch, modules, tamper
+):
+    _, path = project
+    run = path / "runs" / ("b" * 16)
+    run.mkdir()
+    reader = run / upgrade_preservation.SCRIPT
+    baseline = run / upgrade_preservation.BASELINE
+    reader.write_text("# prepared reader")
+    baseline.write_bytes(b"prepared evidence")
+    info = {
+        "id": run.name,
+        "created": upgrades.now(),
+        "state": "prepared",
+        "container": "runner",
+        "preservation_reader": upgrade_acceptance.digest(reader),
+        "preservation_baseline": upgrade_acceptance.digest(baseline),
+    }
+    (run / "attempt.json").write_text(json.dumps(info))
+    if tamper:
+        baseline.write_bytes(b"changed evidence")
+    container = MagicMock(status="running")
+    container.labels = {"oduflow.upgrade_attempt": run.name}
+    container.attrs = {"State": {"StartedAt": "boot"}}
+    container.exec_run.side_effect = lambda cmd, **kwargs: SimpleNamespace(
+        exit_code=int(cmd[0] == "test")
+    )
+    monkeypatch.setattr(upgrade_runs, "_container", lambda *args: container)
+    upload = MagicMock()
+    monkeypatch.setattr(upgrade_runs.system_ops, "_copy_file_to_container", upload)
+    if tamper:
+        with pytest.raises(ConflictError, match="Source preservation evidence changed"):
+            upgrade_runs.start(path, run.name, modules)
+        container.put_archive.assert_not_called()
+        upload.assert_not_called()
+        return
+    result = upgrade_runs.start(path, run.name, modules)
+    options = json.loads((run / "inputs/options.json").read_text())
+    assert options["preservation"] == (modules == "all")
+    if modules == "all":
+        assert (
+            result["inputs"][upgrade_preservation.SCRIPT] == info["preservation_reader"]
+        )
+        upload.assert_called_once_with(
+            container, str(baseline), "/tmp/oduflow-upgrade", mode=0o644
+        )
+    else:
+        assert upgrade_preservation.SCRIPT not in result["inputs"]
+        upload.assert_not_called()
 
 
 @pytest.mark.parametrize("exit_code,expected", [(0, "succeeded"), (255, "failed")])

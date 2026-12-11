@@ -22,6 +22,7 @@ from oduflow import (
     production_registry,
     upgrade_inventory,
     upgrade_oasis,
+    upgrade_preservation,
     upgrade_report,
     upgrades,
 )
@@ -302,6 +303,7 @@ class Copy:
     check_pair: bool = False
     reader: Path | None = None
     oasis_reader: Path | None = None
+    preservation_reader: Path | None = None
 
 
 def isolated_network(client: Any, settings: Settings, team: TeamSettings) -> str:
@@ -784,6 +786,7 @@ def verify_business(
 import sys
 _checked_lines = set()
 _database_calls = 0
+env = env(context={{**env.context, "oduflow_independent_restore": True}})
 _cursor = env.cr
 _cursor_type = type(_cursor)
 _execute = _cursor_type.execute
@@ -884,10 +887,83 @@ def verify_oasis(container: Any, run: Path, database: str) -> dict[str, Any]:
     return checks
 
 
+def verify_preservation(container: Any, run: Path, database: str) -> dict[str, Any]:
+    folder = "/tmp/oduflow-preservation"
+    _checked(container, ["mkdir", "-p", folder])
+    source = run / upgrade_preservation.BASELINE
+    reader = run / "inputs" / upgrade_preservation.SCRIPT
+    for file in (source, reader, run / "inputs/options.json"):
+        system_ops._copy_file_to_container(container, str(file), folder, mode=0o644)
+    command = (
+        f"from pathlib import Path; import runpy; p=Path('{folder}'); "
+        f"runpy.run_path(str(p/'{upgrade_preservation.SCRIPT}'))['run_target'](env,p)"
+    )
+    output = _checked(
+        container,
+        [
+            "sh",
+            "-ec",
+            'printf "%s\\n" "$2" | /entrypoint.sh odoo shell -d "$1" --no-http --max-cron-threads=0',
+            "preservation",
+            database,
+            command,
+        ],
+    )
+    prefix = upgrade_preservation.MARKER.encode()
+    lines = [
+        line[len(prefix) :] for line in output.splitlines() if line.startswith(prefix)
+    ]
+    if len(lines) != 1:
+        raise ConflictError(
+            "Preservation checks did not finish on the independent restore."
+        )
+    checks = json.loads(lines[0])
+    if not isinstance(checks, dict) or set(checks) != set(header(source)["groups"]):
+        raise ConflictError("Incomplete independent preservation results.")
+    for check in checks.values():
+        if not isinstance(check, dict) or not isinstance(check.get("failures"), dict):
+            raise ConflictError("Incomplete independent preservation counts.")
+        failures = check["failures"]
+        if (
+            any(
+                type(n) is not int or n < 0
+                for n in (check.get("checked"), check.get("matched"))
+            )
+            or any(type(n) is not int or n < 1 for n in failures.values())
+            or check.get("repaired") != 0
+            or check["checked"] != check["matched"] + sum(failures.values())
+            or not isinstance(check.get("examples"), dict)
+            or set(check["examples"]) != set(failures)
+            or any(
+                not isinstance(ids, list)
+                or not 1 <= len(ids) <= min(8, failures[reason])
+                or any(type(i) is not int for i in ids)
+                for reason, ids in check["examples"].items()
+            )
+            or check.get("status")
+            != (
+                "needs_review"
+                if failures
+                else "passed"
+                if check["checked"]
+                else "no_data"
+            )
+        ):
+            raise ConflictError("Inconsistent independent preservation counts.")
+    return checks
+
+
 def verified_removals(report: dict[str, Any]) -> dict[str, list[str]]:
     """Only retire a physical column whose entire non-null population has an active receiver."""
     verified: dict[str, list[str]] = {}
-    for name, check in report["oasis_checks"].items():
+    checks = [(name, name, check) for name, check in report["oasis_checks"].items()]
+    for rule, column_path in (
+        ("timesheet_billing", "account.analytic.line/timesheet_invoice_type"),
+        ("leave_carryover", "hr.leave.accrual.level/postpone_max_days"),
+    ):
+        if check := report.get("preservation_checks", {}).get(rule):
+            checks.append((column_path, rule, check))
+    for name, rule, check in checks:
         model, field = name.split("/")
         table = model.replace(".", "_")
         summary = report["business_tables"].get(table, {})
@@ -898,7 +974,7 @@ def verified_removals(report: dict[str, Any]) -> dict[str, list[str]]:
             and column.get("schema") == "removed"
             and column["source_filled"] == check["matched"] == check["checked"] > 0
         ):
-            verified[f"{table}/{field}"] = [name]
+            verified.setdefault(f"{table}/{field}", []).append(rule)
     for table, summary in report["business_tables"].items():
         dropped = {
             f"{table}/{f}": c
@@ -915,6 +991,46 @@ def verified_removals(report: dict[str, Any]) -> dict[str, list[str]]:
     return verified
 
 
+def preservation_decisions(
+    report: dict[str, Any], baseline: str, restored: str
+) -> list[str]:
+    """Only business choices can use the existing fingerprint and executed-assertion review."""
+    policies = {
+        "tax_closing": {
+            "payable_invalid_account",
+            "receivable_invalid_account",
+            "payable_ambiguous_return_or_accounts",
+            "receivable_ambiguous_return_or_accounts",
+            "payable_account_differs",
+            "receivable_account_differs",
+        },
+        "asset_accounts": {
+            "purchase_validation_policy_changed",
+            "creation_cannot_be_disabled",
+        },
+        "indian_payroll_tds": {"withholding_calculation_needs_approval"},
+        "website_links": {
+            field + "_website_scope_changed" for field in upgrade_preservation.SOCIAL
+        },
+    }
+    hard_failures = []
+    for name, check in report["preservation_checks"].items():
+        for reason, count in check["failures"].items():
+            if reason not in policies.get(name, set()):
+                if name not in hard_failures:
+                    hard_failures.append(name)
+                continue
+            key = f"@preservation/{name}/{reason}"
+            report["changes"][key] = {
+                "count": count,
+                "examples": check["examples"][reason],
+                "sha256": hashlib.sha256(
+                    json.dumps([key, baseline, restored, count]).encode()
+                ).hexdigest(),
+            }
+    return hard_failures
+
+
 def current(path: Path) -> dict[str, Any] | None:
     receipt = path / "accepted.json"
     if not receipt.is_file():
@@ -927,7 +1043,15 @@ def current(path: Path) -> dict[str, Any] | None:
         not matches_project(project, data)
         or (
             (project.get("source"), project.get("target")) == (19, 20)
-            and not (data.get("oasis_baseline") and data.get("oasis_reader"))
+            and not all(
+                data.get(k)
+                for k in (
+                    "oasis_baseline",
+                    "oasis_reader",
+                    "preservation_baseline",
+                    "preservation_reader",
+                )
+            )
         )
         or script_inputs(path / "work") != data["scripts"]
         or (digest(reviews) if reviews.exists() else "") != data["reviews"]
@@ -986,12 +1110,20 @@ def read_report(
     report = json.loads(report_file.read_text())
     sections = {
         k: report.pop(k)
-        for k in ("changes", "business_tables", "oasis_checks")
+        for k in ("changes", "business_tables", "oasis_checks", "preservation_checks")
         if k in report
     }
     unexplained = set(report.pop("unexplained"))
-    if section not in {"changes", "business_tables", "columns", "oasis_checks"}:
-        raise ValueError("Choose changes, business_tables, columns or oasis_checks.")
+    if section not in {
+        "changes",
+        "business_tables",
+        "columns",
+        "oasis_checks",
+        "preservation_checks",
+    }:
+        raise ValueError(
+            "Choose changes, business_tables, columns, oasis_checks or preservation_checks."
+        )
     if bool(table) != (section == "columns"):
         raise ValueError("Supply the business table name only with section=columns.")
     available = ("business_tables" if section == "columns" else section) in sections
@@ -1010,7 +1142,7 @@ def read_report(
                 not data[k]["added_rows"],
             )
         )
-    if section == "oasis_checks":
+    if section in {"oasis_checks", "preservation_checks"}:
         keys.sort(key=lambda k: data[k]["status"] != "needs_review")
     page = {k: data[k] for k in keys[offset : offset + limit]}
     if section == "changes":
@@ -1111,6 +1243,17 @@ def accept(
     ):
         raise ConflictError(
             "Missing or changed OASIS source evidence. Prepare a fresh 19 to 20 release."
+        )
+    if oasis_pair and (
+        not info.get("preservation_reader")
+        or info["inputs"].get(upgrade_preservation.SCRIPT)
+        != info["preservation_reader"]
+        or not (run / upgrade_preservation.BASELINE).is_file()
+        or digest(run / upgrade_preservation.BASELINE)
+        != info.get("preservation_baseline")
+    ):
+        raise ConflictError(
+            "Missing or changed preservation evidence. Prepare a fresh 19 to 20 release."
         )
     if (
         scripts != script_inputs(path / "work")
@@ -1244,11 +1387,18 @@ def accept(
         )
         verified = {}
         oasis_failures = []
+        preservation_failures = []
         if oasis_pair:
             counts = report.pop("oasis_source_counts")
             try:
                 report["oasis_checks"] = verify_oasis(
                     container, run, result["database"]
+                )
+                report["preservation_checks"] = verify_preservation(
+                    container, run, result["database"]
+                )
+                preservation_failures = preservation_decisions(
+                    report, info["preservation_baseline"], restored_hash
                 )
             except Exception:
                 report.update(
@@ -1316,6 +1466,7 @@ def accept(
             or foreign
             or integrations
             or oasis_failures
+            or preservation_failures
         )
         report["status"] = "needs_review" if blocked else "needs_business_verification"
         _save_report(run, report)
@@ -1331,6 +1482,7 @@ def accept(
                 "foreign_tables": foreign,
                 "integration_mismatches": integrations,
                 "oasis_failures": oasis_failures,
+                "preservation_failures": preservation_failures,
             }
         if info.get("pair_checks"):
             system_ops._copy_file_to_container(
@@ -1382,6 +1534,8 @@ def accept(
             restored_inventory=restored_hash,
             oasis_baseline=info.get("oasis_baseline"),
             oasis_reader=info.get("oasis_reader"),
+            preservation_baseline=info.get("preservation_baseline"),
+            preservation_reader=info.get("preservation_reader"),
             production=info.get("production", {}),
             accepted=upgrades.now(),
         )

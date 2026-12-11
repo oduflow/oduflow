@@ -321,3 +321,26 @@ def test_private_download_resolves_only_the_authenticated_team(attempt, tmp_path
         put(run / "attempt.json", {"id": RID, "state": "running"})
         blocked = client.get(url)
         assert blocked.status_code == 400 and "finishes" in blocked.json()["error"]
+
+
+def test_preservation_measurements_survive_a_later_failed_project_assertion(attempt):
+    project, run = attempt
+    reports.configure(project, "ru")
+    reports.freeze(project, run)
+    result = {
+        "tax_closing": {
+            "checked": 4,
+            "matched": 2,
+            "repaired": 2,
+            "failures": {"receivable_invalid_account": 2},
+            "examples": {"receivable_invalid_account": [5, 7]},
+        }
+    }
+    (run / "execution.log").write_text(
+        "ODUFLOW_PRESERVATION_RESULT "
+        + json.dumps(result)
+        + "\nAssertionError: project check\n"
+    )
+    html = reports.ensure(project, RID).read_text()
+    assert "receivable_invalid_account" in html and "5, 7" in html
+    assert "корневой компании" in html and "миграционной копии" in html

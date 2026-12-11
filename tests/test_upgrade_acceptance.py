@@ -10,6 +10,7 @@ import pytest
 from oduflow import upgrade_acceptance as acceptance
 from oduflow import upgrade_inventory, upgrade_runs, upgrades
 from oduflow import upgrade_oasis as oasis
+from oduflow import upgrade_preservation as preservation
 from oduflow.docker_ops import production_ops
 from oduflow.errors import ConflictError
 from oduflow.settings import Settings, TeamSettings
@@ -557,6 +558,16 @@ def test_19_to_20_needs_frozen_oasis_evidence_and_all_active_receivers(
     info["oasis_reader"] = info["inputs"][oasis.SCRIPT] = acceptance.digest(
         run / "inputs" / oasis.SCRIPT
     )
+    with pytest.raises(ConflictError, match="preservation evidence"):
+        acceptance.accept(*args)
+    (run / preservation.BASELINE).write_bytes(b"synthetic-preservation")
+    (run / "inputs" / preservation.SCRIPT).write_text("# frozen preservation rule")
+    info["preservation_baseline"] = acceptance.digest(run / preservation.BASELINE)
+    info["preservation_reader"] = info["inputs"][preservation.SCRIPT] = (
+        acceptance.digest(run / "inputs" / preservation.SCRIPT)
+    )
+    independent_checks = Mock(return_value={})
+    monkeypatch.setattr(acceptance, "verify_preservation", independent_checks)
     (run / "source-data.json").write_text("{}")
     info["pair_baseline"] = acceptance.digest(run / "source-data.json")
     restore = acceptance.env_ops.create_environment

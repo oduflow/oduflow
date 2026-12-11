@@ -154,5 +154,21 @@
   "error_type": "Recorded error",
   "status_reason": "Recorded reason",
   "change_register": "Change decisions and fingerprints",
-  "fingerprint": "SHA-256 fingerprint"
+  "fingerprint": "SHA-256 fingerprint",
+  "preservation_restore": "Preservation on the independent restore",
+  "preservation_copy": "Preservation on the migration copy",
+  "repaired": "Repaired during migration",
+  "preserve_leave_carryover": "Compare the leave plan, unit and positive carryover cap. Recalculate the next accrual and the first accrual past the annual boundary.",
+  "preserve_timesheet_billing": "Check the project, employee and sales line. Recompute the native billing category and compare project totals.",
+  "preserve_contract_timezone": "Check the employee’s calendar and effective timezone on this contract version in winter and summer.",
+  "preserve_tax_closing": "Identify the applicable return for the root company. Choose an eligible non-trade payable or receivable account and verify the corresponding closing entry.",
+  "preserve_asset_models": "Reconcile the source depreciation model, journal, company, calculation method, duration and residual percentage.",
+  "preserve_asset_accounts": "Compare the account and company with the source model. Test an eligible purchase and confirm whether it creates, validates or suppresses an asset.",
+  "preserve_asset_variants": "Check the live main variant, its company, journal, method, book value and original depreciation moves. Confirm the next scheduled depreciation.",
+  "preserve_attendance_hours": "Compare worked, expected and approved overtime by employee and attendance. Validate deficit rules and historical payroll before accepting changes.",
+  "preserve_signed_documents": "Open each completed working document under an authorised user. Match the request, document, completed signers and digest of the original bytes.",
+  "preserve_website_links": "Check every website belonging to the company before sharing a link. Confirm the intended public profile on each site.",
+  "preserve_mailing_favourites": "Match the design, translations, owner and attachments of the source mailing to a reusable template. Preview the template offline.",
+  "preserve_indian_payroll_tds": "Ask Indian payroll to confirm the applicable structure and TDS calculation. Compare projected withholding on source payslips for the same employee.",
+  "preserve_cloud_mirrors": "Retrieve each missing object from external storage. Compare the original bytes and object identity, and test the live retrieval path."
 }

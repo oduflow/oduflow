@@ -1858,9 +1858,21 @@ def _prepare_upgrade_container(
         mode=_CONTAINER_CONF_MODE,
     )
     if spec:
-        from oduflow import upgrade_acceptance, upgrade_data, upgrade_oasis
+        from oduflow import (
+            upgrade_acceptance,
+            upgrade_data,
+            upgrade_oasis,
+            upgrade_preservation,
+        )
 
         upgrade_acceptance.capture(container, env_db, spec.inventory, spec.reader)
+        if spec.preservation_reader:
+            upgrade_acceptance.capture(
+                container,
+                env_db,
+                spec.inventory.parent / upgrade_preservation.BASELINE,
+                spec.preservation_reader,
+            )
         if spec.oasis_reader:
             upgrade_acceptance.capture(
                 container,

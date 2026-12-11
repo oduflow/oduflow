@@ -22,6 +22,7 @@ from oduflow import (
     upgrade_acceptance,
     upgrade_inventory,
     upgrade_oasis,
+    upgrade_preservation,
     upgrade_report,
     upgrades,
 )
@@ -92,6 +93,18 @@ if not started.exists():
     # Migration may create or re-enable records; verify.py runs ORM code.
     if code == 0:
         code = neutralize()
+    if code == 0 and options.get("preservation"):
+        phase("after")
+        command = ("from pathlib import Path; import runpy; "
+                   "p=Path('/tmp/oduflow-upgrade'); "
+                   "runpy.run_path(str(p/'oduflow_preservation.py'))['run_target'](env,p,apply=True)")
+        if options.get("release"):
+            command += ("; runpy.run_path(str(p/'oduflow_oasis.py'))['run_restored']"
+                        "(env,p,p/'checks'/'module-plan.json')")
+        code = subprocess.run(["/entrypoint.sh", "odoo", "shell", "-d", db,
+                               "--no-http", "--max-cron-threads=0"], input=command, text=True).returncode
+        if not (root / "preservation-result.json").is_file() or (options.get("release") and not (root / "oasis-result.json").is_file()):
+            code = code or 1
     check = root / "checks" / "verify.py"
     if code == 0 and check.is_file():
         phase("business")
@@ -279,6 +292,9 @@ def _prepare_locked(
         oasis = run / upgrade_oasis.SCRIPT if release and pair else None
         if oasis:
             shutil.copyfile(upgrade_oasis.__file__, oasis)
+        preservation = run / upgrade_preservation.SCRIPT if pair else None
+        if preservation:
+            shutil.copyfile(upgrade_preservation.__file__, preservation)
         if release:
             # Only the isolated release copy inherits a managed production's
             # recorded references. A normal development template can be sanitized.
@@ -308,6 +324,7 @@ def _prepare_locked(
                 check_pair=pair,
                 reader=reader,
                 oasis_reader=oasis,
+                preservation_reader=preservation,
             ),
         )
         created = True
@@ -316,6 +333,11 @@ def _prepare_locked(
                 run / upgrade_oasis.BASELINE
             )
             info["oasis_reader"] = upgrade_acceptance.digest(oasis)
+        if preservation:
+            info["preservation_reader"] = upgrade_acceptance.digest(preservation)
+            info["preservation_baseline"] = upgrade_acceptance.digest(
+                run / upgrade_preservation.BASELINE
+            )
         commit = git_ops.rev_parse(str(Path(result["workspace"], "repo")))
         before = upgrade_acceptance.header(run / "source.jsonl.gz")
         if (
@@ -467,6 +489,14 @@ def start(path: Path, run_id: str, modules: str) -> dict[str, Any]:
             copy_tenant_tree(str(path / "work"), str(bundle))
             if any(p.is_symlink() for p in bundle.rglob("*")):
                 raise ConflictError("Upgrade inputs must be regular files.")
+            preservation = bool(info.get("preservation_reader") and "all" in names)
+            if preservation:
+                frozen = run / upgrade_preservation.SCRIPT
+                if upgrade_acceptance.digest(frozen) != info["preservation_reader"]:
+                    raise ConflictError(
+                        "The frozen preservation rules changed. Prepare a fresh attempt."
+                    )
+                shutil.copyfile(frozen, bundle / upgrade_preservation.SCRIPT)
             if info.get("release"):
                 shutil.copyfile(run / "inventory.py", bundle / "oduflow_inventory.py")
                 if info.get("oasis_reader"):
@@ -500,7 +530,15 @@ def start(path: Path, run_id: str, modules: str) -> dict[str, Any]:
                 )
             atomic_write_private_json(
                 str(bundle / "options.json"),
-                {"modules": ",".join(names), "release": info.get("release", False)},
+                {
+                    "modules": ",".join(names),
+                    "release": info.get("release", False),
+                    "preservation": preservation,
+                    "source_dump": (info.get("source_seal") or {}).get("dump"),
+                    "target_commit": info.get("commit"),
+                    "target_addons": info.get("extra_addon_revisions"),
+                    "target_image_id": info.get("image_id"),
+                },
             )
             info.update(
                 state="launching",
@@ -526,6 +564,24 @@ def start(path: Path, run_id: str, modules: str) -> dict[str, Any]:
             raise ConflictError("Could not inspect migration start marker.")
         already = probe.exit_code == 0
         if not already:
+            if upgrade_preservation.SCRIPT in info["inputs"]:
+                source = run / upgrade_preservation.BASELINE
+                if upgrade_acceptance.digest(source) != info["preservation_baseline"]:
+                    raise ConflictError(
+                        "Source preservation evidence changed. Prepare a fresh attempt."
+                    )
+                system_ops._copy_file_to_container(
+                    container, str(source), root, mode=0o644
+                )
+                if info.get("release"):
+                    baseline = run / upgrade_oasis.BASELINE
+                    if upgrade_acceptance.digest(baseline) != info["oasis_baseline"]:
+                        raise ConflictError(
+                            "OASIS evidence changed. Prepare a fresh release."
+                        )
+                    system_ops._copy_file_to_container(
+                        container, str(baseline), root, mode=0o644
+                    )
             data = io.BytesIO()
             with tarfile.open(fileobj=data, mode="w") as archive:
                 for p in sorted((run / "inputs").rglob("*")):

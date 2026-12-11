@@ -49,9 +49,14 @@ RULES = {
     "hr.version": {
         "contract_type_id": Rule(("employee_type_id",), "contract_type"),
         "employee_type": Rule(("employee_type_id",), "employee_type"),
+        "is_flexible": Rule(("resource_calendar_id.calendar_type",), "fixed_schedule"),
+        "is_fully_flexible": Rule(
+            ("resource_calendar_id.calendar_type",), "fixed_schedule"
+        ),
     },
     "resource.calendar": {
         "schedule_type": Rule(("calendar_type",), "schedule"),
+        "flexible_hours": Rule(("calendar_type",), "fixed_schedule"),
         "tz": Rule(("company_id.tz",), "candidate"),
     },
     "hr.leave": {
@@ -66,6 +71,24 @@ RULES = {
     },
     "hr.applicant": {"user_id": Rule(("recruiter_id.user_id",))},
     "hr.job": {"user_id": Rule(("recruiter_id.user_id",))},
+    "account.return.check.template": {"cycle": Rule(("cycle_id.code",))},
+    "hr.payslip.run": {
+        "schedule_pay": Rule(("structure_id.type_id.default_schedule_pay",))
+    },
+    "hr.work.entry.type": {"is_leave": Rule(("count_as",), "leave_class")},
+    "website": {
+        f"social_{network}": Rule((f"company_id.social_{network}",))
+        for network in (
+            "facebook",
+            "github",
+            "discord",
+            "tiktok",
+            "youtube",
+            "twitter",
+            "linkedin",
+            "instagram",
+        )
+    },
 }
 RELATIONS = {
     "online_account_id": "account.online.account",
@@ -80,6 +103,10 @@ RELATIONS = {
     "user_id": "res.users",
     "company_id": "res.company",
     "currency_id": "res.currency",
+    "resource_calendar_id": "resource.calendar",
+    "cycle_id": "account.return.audit.cycle",
+    "structure_id": "hr.payroll.structure",
+    "type_id": "hr.payroll.structure.type",
 }
 CROSSWALKS = {"contract_type", "employee_type", "leave_type"}
 BASELINE = "source-oasis.jsonl.gz"
@@ -244,6 +271,8 @@ def read_path(records: Any, path: str) -> dict[int, Any]:
                 "text",
             }:
                 return {}
+            if name.startswith("social_") and field.type == "char":
+                return {key: rec[name] or "" for key, rec in roots.items()}
             if (
                 field.type in {"float", "monetary", "integer"}
                 and field.store
@@ -299,6 +328,14 @@ def compare(
         expected = fingerprint(schedule)
     if not values:
         return "missing_receiver"
+    if kind == "fixed_schedule":
+        if expected != fingerprint(False) or values[0] != "fixed":
+            return "schedule_requires_verification"
+        return "matched"
+    if kind == "leave_class":
+        if values[0] not in {"absence", "working_time"}:
+            return "unknown_target_class"
+        values = [values[0] == "absence"]
     if kind == "percent":
         value = values[0]
         if not isinstance(value, (int, float, Decimal)) or isinstance(value, bool):
@@ -412,8 +449,8 @@ def main(db: str) -> None:
             capture_source(conn, out)
 
 
-def run_restored(env: Any, folder: Path) -> None:
-    plan = folder / "module-plan.json"
+def run_restored(env: Any, folder: Path, plan: Path | None = None) -> None:
+    plan = plan or folder / "module-plan.json"
     raw = (
         json.loads(plan.read_text()).get("oasis_crosswalks", {})
         if plan.exists()
@@ -423,6 +460,9 @@ def run_restored(env: Any, folder: Path) -> None:
         cr.execute("SET TRANSACTION READ ONLY")
         cr.execute("SET LOCAL row_security=off")
         result = verify(env(cr=cr), source, crosswalks(raw))
+    temp = folder / "oasis-result.tmp"
+    temp.write_text(json.dumps(result))
+    temp.replace(folder / "oasis-result.json")
     print(MARKER + json.dumps(result))
 
 

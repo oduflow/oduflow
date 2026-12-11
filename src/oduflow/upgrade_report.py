@@ -136,7 +136,11 @@ def _logs(file: Path) -> Iterator[tuple[str, dict[str, Any]]]:
                     yield "phase", {"phase": "business"}
             if marker == "ODUFLOW_UPGRADE_PHASE":
                 yield "phase", {"phase": payload}
-            if marker in {"OASIS46_PRESERVATION_REVIEW", "ODUFLOW_UPGRADE_FINDING"}:
+            if marker in {
+                "OASIS46_PRESERVATION_REVIEW",
+                "ODUFLOW_UPGRADE_FINDING",
+                "ODUFLOW_PRESERVATION_RESULT",
+            }:
                 try:
                     record = json.loads(payload)
                 except ValueError:
@@ -152,6 +156,7 @@ def _findings(
     log: Path,
     language: str,
     t: dict[str, str],
+    runtime_checks: dict[str, Any],
 ) -> tuple[list[Finding], str, str]:
     findings: list[Finding] = []
     occurrences: Counter[str] = Counter()
@@ -200,6 +205,20 @@ def _findings(
         )
 
     for marker, item in _logs(log):
+        if marker == "ODUFLOW_PRESERVATION_RESULT":
+            runtime_checks.update(
+                {
+                    name: check
+                    for name, check in item.items()
+                    if isinstance(check, dict)
+                    and isinstance(check.get("failures"), dict)
+                    and isinstance(check.get("examples", {}), dict)
+                    and all(
+                        type(n) is int and n > 0 for n in check["failures"].values()
+                    )
+                }
+            )
+            continue
         if marker == "error":
             error = item["type"]
             continue
@@ -224,6 +243,14 @@ def _findings(
         }.get(owner, "verify_mapping")
         if category in {"missing_ids", "lower"}:
             action = "verify_rows"
+        guidance = item if item.get("language", "") == language else {}
+        translations = item.get("instructions")
+        if isinstance(translations, dict):
+            translated = translations.get(language) or translations.get(
+                language.split("-")[0].lower()
+            )
+            if isinstance(translated, dict):
+                guidance = translated
         add(
             marker + kind,
             subject,
@@ -233,7 +260,7 @@ def _findings(
             "proof_file" if owner == "files" else "proof_mapping",
             item.get("count", item.get("source_nonnull", item.get("rows"))),
             item.get("ids"),
-            item if item.get("language", "") == language else {},
+            guidance,
         )
     if info["state"] != "succeeded":
         add(
@@ -308,6 +335,32 @@ def _findings(
                 "proof_mapping",
                 sum(check.get("failures", {}).values()) or None,
                 check.get("examples"),
+            )
+    for name, check in report.get("preservation_checks", runtime_checks).items():
+        owner = {
+            "cloud_mirrors": "files",
+            "signed_documents": "files",
+            "timesheet_billing": "hr",
+            "contract_timezone": "hr",
+            "leave_carryover": "hr",
+            "attendance_hours": "hr",
+            "indian_payroll_tds": "hr",
+            "work_entries": "hr",
+            "payslip_lines": "hr",
+            "website_links": "sales",
+            "mailing_favourites": "sales",
+        }.get(name, "finance")
+        for reason, count in check.get("failures", {}).items():
+            action = "preserve_" + name
+            add(
+                "preservation",
+                name + " / " + reason,
+                "business",
+                owner,
+                action if action in t else "verify_mapping",
+                "proof_file" if owner == "files" else "proof_mapping",
+                count,
+                check.get("examples", {}).get(reason),
             )
     if report.get("status") == "restore_mismatch":
         add(
@@ -441,8 +494,9 @@ def _render(
         return _str(number)
 
     preflight = _json(preflight_file)
+    runtime_checks: dict[str, Any] = {}
     findings, phase, error = _findings(
-        info, report, preflight, run / "execution.log", language, t
+        info, report, preflight, run / "execution.log", language, t, runtime_checks
     )
     if not verified:
         findings.append(
@@ -606,6 +660,38 @@ def _render(
         if checks is not None
         else f"<p>{label('missing')}</p>"
     )
+    preservation = report.get("preservation_checks", runtime_checks)
+    if preservation:
+        title = (
+            "preservation_restore"
+            if "preservation_checks" in report
+            else "preservation_copy"
+        )
+        records = (
+            [
+                "<code>" + _str(name) + "</code>",
+                value(check.get("checked")),
+                value(check.get("matched")),
+                value(runtime_checks.get(name, {}).get("repaired")),
+                _str(_examples(check.get("examples", {}))) or "—",
+            ]
+            for name, check in preservation.items()
+        )
+        rules += (
+            "<h3>"
+            + _str(t.get(title, t["checks"]))
+            + "</h3>"
+            + _table(
+                [
+                    label("subject"),
+                    label("checked"),
+                    label("matched"),
+                    _str(t.get("repaired", t["changed"])),
+                    label("ids"),
+                ],
+                records,
+            )
+        )
 
     def card(f: Finding) -> str:
         details = []
