@@ -90,8 +90,17 @@ def _bd(path: Path, *args: str, actor: str = "oduflow") -> str:
 
 
 def create(
-    team: TeamSettings, template: str, target: int, *, source: int | None = None
+    team: TeamSettings,
+    template: str,
+    target: int,
+    *,
+    source: int | None = None,
+    report_language: str = "en",
+    report_messages: dict[str, str] | None = None,
 ) -> dict[str, Any]:
+    from oduflow import upgrade_report
+
+    selected = upgrade_report.locale(report_language, report_messages)
     meta = Path(team.get_template_metadata_path(template))
     if not meta.is_file():
         raise NotFoundError(f"Unknown template {template}")
@@ -128,11 +137,12 @@ def create(
             "created": now(),
         }
         record(path, "created", template=template, target=target)
+        atomic_write_private_json(str(path / upgrade_report.LOCALE), selected)
         atomic_write_private_json(str(path / "project.json"), info)
     except Exception:
         shutil.rmtree(path)
         raise
-    return info
+    return {**info, "report_language": report_language}
 
 
 def target_code(
@@ -279,7 +289,7 @@ def assessment_tasks(path: Path, topics: list[str]) -> dict[str, str]:
 
 
 def detail(path: Path) -> dict[str, Any]:
-    from oduflow import upgrade_runs
+    from oduflow import upgrade_report, upgrade_runs
 
     info = json.loads((path / "project.json").read_text())
     runs = []
@@ -313,6 +323,7 @@ def detail(path: Path) -> dict[str, Any]:
         state = "verified"
     return {
         **info,
+        "report_language": upgrade_report.project_locale(path)["language"],
         "state": state,
         "accepted": accepted,
         "artifacts": ["AGENTS.md"]

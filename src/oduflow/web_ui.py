@@ -31,6 +31,7 @@ from starlette.datastructures import Headers
 from starlette.exceptions import HTTPException
 from starlette.requests import ClientDisconnect, HTTPConnection, Request
 from starlette.responses import (
+    FileResponse,
     HTMLResponse,
     JSONResponse,
     RedirectResponse,
@@ -3007,6 +3008,11 @@ def _build_routes(
                     body.get("branch", "").strip(),
                     "",
                     _parse_extra_addons(extras_raw) if extras_raw else {},
+                    **{
+                        k: body[k]
+                        for k in ("report_language", "report_messages")
+                        if k in body
+                    },
                 )
                 return JSONResponse({"ok": True, "project": project}, status_code=201)
             if "upgrade_id" in request.path_params:
@@ -3034,6 +3040,29 @@ def _build_routes(
             return JSONResponse(
                 {"ok": False, "error": "Internal server error."}, status_code=500
             )
+
+    async def api_upgrade_report(request: Request) -> Response:
+        from oduflow import upgrade_report, upgrades
+
+        try:
+            path = upgrades.directory(
+                _get_ui_team(request), request.path_params["upgrade_id"]
+            )
+            attempt = request.path_params["attempt_id"]
+            file = await _offload(upgrade_report.ensure, path, attempt)
+            return FileResponse(
+                file,
+                media_type="text/html; charset=utf-8",
+                filename=f"oduflow-upgrade-{path.name}-{attempt}.html",
+                headers={
+                    "Cache-Control": "private, no-store",
+                    "X-Content-Type-Options": "nosniff",
+                },
+            )
+        except ValueError as exc:
+            return _error_text_response(exc)
+        except FlowError as exc:
+            return _error_response(exc)
 
     def api_templates(request: Request) -> JSONResponse:
         # Read-only: no lock, so listing templates never bounces off (or delays)
@@ -7832,6 +7861,11 @@ def _build_routes(
         Route("/api/feedback/link", api_feedback_link, methods=["POST"]),
         Route("/api/upgrades", api_upgrades, methods=["GET", "POST"]),
         Route("/api/upgrades/{upgrade_id}", api_upgrades, methods=["GET"]),
+        Route(
+            "/api/upgrades/{upgrade_id}/runs/{attempt_id}/report",
+            api_upgrade_report,
+            methods=["GET"],
+        ),
         Route(
             "/api/upgrades/{upgrade_id}/runs/{attempt_id}",
             api_upgrades,

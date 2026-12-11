@@ -215,7 +215,13 @@ def test_page_navigation_returns_to_the_shared_workspace(app, path, method):
 
 def test_team_surfaces_are_denied(app):
     client = _visitor(app, _share_url(app))
-    for path in ("/api/templates", "/api/services", "/api/volumes", "/api/stats"):
+    for path in (
+        "/api/templates",
+        "/api/services",
+        "/api/volumes",
+        "/api/stats",
+        "/api/upgrades/0123456789abcdef/runs/fedcba9876543210/report",
+    ):
         resp = client.get(path, headers={"accept": "text/html"})
         assert resp.status_code == 403, path
         assert resp.json()["error"] == "Not available for a shared link."

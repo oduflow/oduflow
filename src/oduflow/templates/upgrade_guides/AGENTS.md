@@ -56,3 +56,22 @@ Save decisions/upgrade-experience.json with upgrade_artifact. The outer object c
 Use preflight, pre, load, post, end, verification or restore for phase. Choose guide, mapping, preflight_rule or regression_test for the proposal. Each observation needs 1–20 references, including the primary attempt. Use execution.log or an exact input name from get_upgrade_run. Keep each text field within 1,200 characters and the public JSON within 64 KiB. Write every text field in English, even when you talk to the user in another language: the report becomes a public issue read by the Oduflow maintainers. Write only general technical facts. Use custom for private modules. Keep people, business values, credentials, raw logs, repository names and paths out of all prose. The local refs carry the evidence.
 
 The save result contains the SHA-256 revision. Finish the normal acceptance and cleanup workflow independently. When submit_upgrade_experience is available and the report has findings, call it with upgrade_id and that revision. The report is published as a public GitHub issue, so it must hold technical findings only. A published result carries issue_url: give that link to the user so they can review the issue. For queued, GitHub was unavailable; call again later with the same revision to get the link (no second issue is created). After a connection failure or invalid_response, retry the same revision. For rate_limited, wait until retry_at (Unix time). For rejected, read the error code (for example issue_too_large) before preparing a corrected report. Repeating a published revision returns its saved receipt and link. Maintainers review proposals before they enter the distributed guides.
+## Handoff language and evidence
+
+Pass the language of your conversation with the upgrade owner as `report_language`
+when calling create_upgrade. When you resume an existing project or the dialogue
+changes language, call configure_upgrade_report before prepare_upgrade. English
+and Russian are bundled. For any other language, call configure_upgrade_report
+without arguments, translate every value in its messages object into the owner's
+language, and supply that object at creation or configuration. Keep technical
+identifiers intact. The run freezes the selection before detaching.
+
+The HTML download in Dashboard → Upgrades is available for every finished
+attempt, including failures. To carry a customer-specific decision into it,
+checks/verify.py can print a line beginning with `ODUFLOW_UPGRADE_FINDING `
+followed by a JSON object with subject, kind, count, ids, language and localized
+owner, action and proof. Include a verification criterion the owner can execute.
+Emit the finding before the assertion that may stop the migration. Keep passwords,
+personal record contents and connection strings out of the finding. Notes written
+into a downloaded copy are for handoff. Bind the actual decisions to the project
+and repeat accept_upgrade on the independently restored candidate.

@@ -3677,6 +3677,7 @@ with their dependencies installed. Select it with `assess_upgrade(target_image=�
 |---|---|
 | `create_upgrade` | Select a named template and target major. The target must be the next major after the template's (one major per project; chain projects through a template saved from the verified copy). Scan the source and target checkouts and create Beads tasks before allocating an environment. `branch` is the git branch with the target-version code (default `<major>.0`); pass the branch where the custom modules are already ported, or let the agent port them in its own branch. `repo_url` defaults to the template's repository; `extra_addons` is `name:branch,…`. The project remembers this target code. The dashboard form has the same optional Target branch and Extra addons fields. |
 | `list_upgrades` | Find project IDs for the current team. |
+| `configure_upgrade_report` | Without arguments, read the translation catalog. With `upgrade_id`, `language` and optional translated `messages`, select the language of the upgrade conversation. New attempts freeze this setting during preparation. |
 | `get_upgrade` | Read project status, tasks, environment IDs, saved artifacts and events. |
 | `get_upgrade_guide` | Look up historical model and module mappings by source/target pair. Optionally supply a module or model name to filter mappings. |
 | `upgrade_task` | Create tasks, record dependencies, claim, heartbeat, reclaim expired claims, comment, block and close tasks in Beads. Reclaim releases the expired assignment. Claim it with your own actor name. |
@@ -3804,3 +3805,32 @@ unavailable the result is `queued`: call again with the same revision later to
 get the link. Retry the same revision after a lost response. Inspect
 `experience_delivery` events in `get_upgrade` for the receipt or delivery
 error. Finalization and environment cleanup work offline.
+
+### Download the handoff report
+
+Open **Dashboard → Upgrades**, select the project, then **Download HTML report**
+next to the latest or a historical attempt. Oduflow writes a standalone report
+when preparation fails or migration finishes or is interrupted. The server also
+reconciles detached runs after a restart. Independent acceptance updates the same
+download. The named source and target of each comparison distinguish an archive
+restore check from a business-data comparison against the original. Unchecked
+counts stay marked as unknown. The report contains the available business-table
+and column differences, preservation checks, owners, verification criteria and a
+cutover and rollback procedure.
+
+The chat agent supplies the dialogue language through `create_upgrade(report_language=…)`.
+English and Russian are built in. For another language the agent translates the
+messages from `configure_upgrade_report()` and passes them in `report_messages`.
+When the conversation switches languages, configure the project before preparing
+the next attempt. The dashboard creation form accepts the same selection and a
+translated JSON catalog. Older attempts that predate language capture use the
+project selection, with English as the fallback.
+
+Project checks can print `ODUFLOW_UPGRADE_FINDING ` followed by one JSON object
+per finding with `subject`, `kind`, `count`, `ids`, `language`, `owner`, `action`
+and `proof`. The last three fields are guidance in the indicated language.
+The report also reads legacy OASIS preservation records from that attempt's log.
+Open the file offline to filter findings, record decisions and owners, then
+choose **Save HTML with decisions** to hand the filled copy to a colleague.
+Printing includes the whole register. Local annotations leave the server's
+evidence and formal acceptance receipt intact.

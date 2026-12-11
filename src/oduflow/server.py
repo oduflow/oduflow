@@ -53,6 +53,7 @@ from oduflow import (
     upgrade_acceptance,
     upgrade_assessment,
     upgrade_experience,
+    upgrade_report,
     upgrade_runs,
     upgrades,
 )
@@ -2083,6 +2084,8 @@ def create_upgrade(
     branch: str = "",
     repo_url: str = "",
     extra_addons: str = "",
+    report_language: str = "en",
+    report_messages: dict[str, str] | None = None,
 ) -> str:
     """Create a team upgrade project from a named template. target_version must be the
     template's Odoo major + 1; upgrade further majors in follow-up projects.
@@ -2091,7 +2094,10 @@ def create_upgrade(
     "<target>.0"). If the user already ported the custom modules, pass that
     branch. repo_url defaults to the template's repository; extra_addons is
     "name:branch,…". The project remembers these values: assess_upgrade and
-    prepare_upgrade use them unless you pass new ones, which replace them."""
+    prepare_upgrade use them unless you pass new ones, which replace them.
+    Always pass the language of the upgrade conversation as report_language.
+    For other languages than en/ru translate the catalog from configure_upgrade_report
+    and pass it as report_messages before the run."""
     return json.dumps(
         upgrade_assessment.create_project(
             _get_settings(),
@@ -2102,6 +2108,29 @@ def create_upgrade(
             branch,
             repo_url,
             _parse_extra_addons(extra_addons) if extra_addons else {},
+            report_language=report_language,
+            report_messages=report_messages,
+        )
+    )
+
+
+@mcp.tool()
+@handle_errors
+def configure_upgrade_report(
+    upgrade_id: str = "",
+    language: str = "",
+    messages: dict[str, str] | None = None,
+    ctx: Context | None = None,
+) -> str:
+    """Without arguments get the report translation catalog. To set the conversation
+    language for a project, pass upgrade_id, a BCP 47 language and, for languages
+    other than en/ru, all translated messages. New attempts freeze this selection."""
+    team = _resolve_team(ctx)
+    if not upgrade_id and not language and messages is None:
+        return json.dumps(upgrade_report.language_spec(), ensure_ascii=False)
+    return json.dumps(
+        upgrade_report.configure(
+            upgrades.directory(team, upgrade_id), language, messages
         )
     )
 
@@ -2247,11 +2276,14 @@ def prepare_upgrade(
     extra_addons: str = "",
     ctx: Context | None = None,
     release: bool = False,
+    report_language: str = "",
+    report_messages: dict[str, str] | None = None,
 ) -> str:
     """Create a fresh copy and inventory source data before migration. Rehearsals
     disable mail and payments. release=True preserves integration settings on an
     internal network for a full run and independent acceptance. Omitted checkout
-    arguments use the project's target code."""
+    arguments use the project's target code. When the conversation language changes,
+    pass report_language and any required translated report_messages before this attempt."""
     team = _resolve_team(ctx)
     path = upgrades.directory(team, upgrade_id)
     template = json.loads((path / "project.json").read_text())["template"]
@@ -2267,6 +2299,8 @@ def prepare_upgrade(
             _check_unsanitized_production_copy(
                 team, metadata["source_production"], template
             )
+        if report_language or report_messages is not None:
+            upgrade_report.configure(path, report_language, report_messages)
         return json.dumps(
             upgrade_runs.prepare(
                 _get_settings(),
@@ -9702,6 +9736,7 @@ def _start_stdio() -> None:
 
     settings = _get_settings()
     _warn_local_path_security(settings)
+    upgrade_report.start_monitor(_get_settings)
     reaper.start_reaper(_get_settings, _locks)
     start_backup_scheduler(_get_settings, _locks)
     branding.start_grace_renewal(_get_settings)
@@ -9799,6 +9834,7 @@ def _start_http() -> None:
 
     mcp.add_middleware(ProductionAccessMiddleware(_get_settings))
 
+    upgrade_report.start_monitor(_get_settings)
     reaper.start_reaper(_get_settings, _locks)
 
     from oduflow.backup_scheduler import start_backup_scheduler

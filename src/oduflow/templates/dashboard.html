@@ -1628,6 +1628,14 @@
         <select id="upgrade-template" name="template" required></select></div>
       <div class="form-group"><label for="upgrade-target">Target Odoo version</label>
         <input id="upgrade-target" name="target" type="number" min="15" max="20" value="20" required></div>
+      <div class="form-group"><label for="upgrade-language">Language of the upgrade conversation</label>
+        <select id="upgrade-language" name="report_language"><option value="en">English</option><option value="ru">Русский</option><option value="custom">Other language…</option></select></div>
+      <div id="upgrade-translation" hidden>
+        <div class="form-group"><label for="upgrade-language-tag">Language tag</label>
+          <input id="upgrade-language-tag" name="language_tag" placeholder="pt-BR"></div>
+        <div class="form-group"><label for="upgrade-messages">Translated message catalog from configure_upgrade_report (JSON)</label>
+          <input id="upgrade-messages" name="messages" type="file" accept=".json,application/json"></div>
+      </div>
       <details><summary>Target code options</summary>
         <div class="form-group"><label for="upgrade-branch">Target branch</label>
           <input id="upgrade-branch" name="branch" pattern="[A-Za-z0-9_.\/\-]+" placeholder="Defaults to the target version, e.g. 20.0" autocomplete="off"></div>
@@ -5691,7 +5699,7 @@ async function loadUpgrades() {
   const detail = document.getElementById('upgrade-detail');
   try {
     const [data, templates] = await Promise.all([upgradeRequest('/api/upgrades'), upgradeRequest('/api/templates')]);
-    const select = document.querySelector('#upgrade-form select');
+    const select = document.getElementById('upgrade-template');
     const previous = select.value;
     select.replaceChildren(...templates.templates.map(t => new Option(t.template_name, t.template_name)));
     if (Array.from(select.options).some(o => o.value === previous)) select.value = previous;
@@ -5729,6 +5737,9 @@ function renderUpgradeAttempt(parent, projectId, run) {
   setUpgradeBadge(badge, run.state);
   upgradeElement(row, 'span', run.finished || run.created, 'upgrade-meta');
   const toggle = upgradeElement(row, 'button', 'View log', 'btn');
+  const report = upgradeElement(row, 'a', 'Download HTML report', 'btn');
+  report.href = '/api/upgrades/' + encodeURIComponent(projectId) + '/runs/' + encodeURIComponent(run.id) + '/report';
+  report.download = '';
   const reason = upgradeElement(parent, 'p', '');
   const panel = upgradeElement(parent, 'div', '');
   panel.hidden = true;
@@ -5737,6 +5748,7 @@ function renderUpgradeAttempt(parent, projectId, run) {
   page.hidden = true;
   let offset = 0;
   function showReason(attempt) {
+    report.hidden = !['succeeded', 'failed', 'prepare_failed', 'interrupted'].includes(attempt.state);
     reason.textContent = attempt.reason || (attempt.exit_code ? 'Exit code ' + attempt.exit_code : '');
   }
   showReason(run);
@@ -5809,6 +5821,13 @@ async function showUpgrade(id) {
     }
   } catch (error) { if (selectedUpgrade === id) detail.textContent = error.message; }
 }
+function updateUpgradeLanguage() {
+  const custom = document.getElementById('upgrade-language').value === 'custom';
+  document.getElementById('upgrade-translation').hidden = !custom;
+  document.getElementById('upgrade-language-tag').required = custom;
+  document.getElementById('upgrade-messages').required = custom;
+}
+document.getElementById('upgrade-language').addEventListener('change', updateUpgradeLanguage);
 document.getElementById('upgrade-form').addEventListener('submit', async event => {
   event.preventDefault();
   const form = event.target;
@@ -5817,12 +5836,19 @@ document.getElementById('upgrade-form').addEventListener('submit', async event =
   errorMessage.textContent = '';
   button.disabled = true;
   try {
+    const body = {template: form.elements.template.value, target: Number(form.elements.target.value),
+      branch: form.elements.branch.value.trim(), extra_addons: form.elements.extra_addons.value.trim(),
+      report_language: form.elements.report_language.value};
+    if (body.report_language === 'custom') {
+      body.report_language = form.elements.language_tag.value.trim();
+      body.report_messages = JSON.parse(await form.elements.messages.files[0].text());
+    }
     const {project} = await upgradeRequest('/api/upgrades', {method: 'POST', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({template: form.elements.template.value, target: Number(form.elements.target.value),
-        branch: form.elements.branch.value.trim(), extra_addons: form.elements.extra_addons.value.trim()})});
+      body: JSON.stringify(body)});
     selectedUpgrade = project.id;
     form.closest('dialog').close();
     form.reset();
+    updateUpgradeLanguage();
     await loadUpgrades();
   } catch (error) { errorMessage.textContent = error.message; }
   finally { button.disabled = false; }

@@ -21,6 +21,7 @@ from oduflow import (
     upgrade_acceptance,
     upgrade_inventory,
     upgrade_oasis,
+    upgrade_report,
     upgrades,
 )
 from oduflow.docker_ops import env_ops, system_ops
@@ -69,22 +70,29 @@ if not started.exists():
         if options.get("release") or not neutral.is_file():
             return 0
         return subprocess.run([sys.executable, str(neutral), db]).returncode
+    def phase(name):
+        print("ODUFLOW_UPGRADE_PHASE " + name, flush=True)
+    phase("before")
     code = neutralize()
     if code == 0 and check_data.is_file() and not (root / "source-data.json").exists():
         code = data_check("before")
     if code == 0:
+        phase("update")
         code = subprocess.run(args).returncode
     if code == 0 and check_data.is_file():
+        phase("after")
         code = data_check("after")
     # Migration may create or re-enable records; verify.py runs ORM code.
     if code == 0:
         code = neutralize()
     check = root / "checks" / "verify.py"
     if code == 0 and check.is_file():
+        phase("business")
         with check.open() as script:
             code = subprocess.run(["/entrypoint.sh", "odoo", "shell", "-d", db,
                                    "--no-http"], stdin=script).returncode
     if code == 0 and options.get("release"):
+        phase("inventory")
         snapshot = root / "migrated.jsonl.gz.tmp"
         with snapshot.open("wb") as stream:
             code = subprocess.run([sys.executable, str(root / "oduflow_inventory.py"), db], stdout=stream).returncode
@@ -226,6 +234,7 @@ def _prepare_locked(
     pair = (project["source"], project["target"]) == (19, 20)
     info: dict[str, Any] = {
         "id": run_id,
+        "report_language": upgrade_report.freeze(path, run),
         "release": release,
         "source_generation": identity,
         "code": code,
@@ -356,6 +365,7 @@ def _prepare_locked(
             error=type(exc).__name__,
             reason=reason,
         )
+        upgrade_report.refresh(path, run_id)
         raise
     atomic_write_private_json(str(run / "attempt.json"), info)
     upgrades.record(
@@ -572,6 +582,7 @@ def inspect(path: Path, run_id: str, log_offset: int | None = None) -> dict[str,
             upgrades.record_locked(
                 path, "prepare_failed", attempt=run_id, reason=info["reason"]
             )
+            upgrade_report.refresh(path, run_id)
         if info["state"] in {
             "failed",
             "succeeded",
@@ -592,6 +603,7 @@ def inspect(path: Path, run_id: str, log_offset: int | None = None) -> dict[str,
             upgrades.record_locked(
                 path, "interrupted", attempt=run_id, reason=info["reason"]
             )
+            upgrade_report.refresh(path, run_id)
             return {**info, "log": ""}
         tail = container.logs(tail=80).decode(errors="replace")[-20000:]
         state = info["state"]
@@ -644,6 +656,7 @@ def inspect(path: Path, run_id: str, log_offset: int | None = None) -> dict[str,
             upgrades.record_locked(
                 path, state, attempt=run_id, exit_code=info.get("exit_code")
             )
+            upgrade_report.refresh(path, run_id)
             return _archived_output(run, info, log_offset)
     return {**info, "log": tail}
 

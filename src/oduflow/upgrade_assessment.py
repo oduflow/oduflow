@@ -487,6 +487,8 @@ def create_project(
     branch: str = "",
     repo_url: str = "",
     extras: dict[str, str] | None = None,
+    report_language: str = "en",
+    report_messages: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     # Reject a bad branch or repository before a project exists for it.
     if branch:
@@ -514,7 +516,14 @@ def create_project(
             raise ValueError(
                 "The template database has no installed base module with a recognizable major."
             )
-        project = upgrades.create(team, template, target, source=int(match.group(1)))
+        project = upgrades.create(
+            team,
+            template,
+            target,
+            source=int(match.group(1)),
+            report_language=report_language,
+            report_messages=report_messages,
+        )
     path = upgrades.directory(team, project["id"])
     branch, repo_url, extras = upgrades.target_code(path, branch, repo_url, extras)
     project["code"] = {"branch": branch, "repo_url": repo_url, "extra_addons": extras}

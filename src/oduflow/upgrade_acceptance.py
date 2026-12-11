@@ -22,6 +22,7 @@ from oduflow import (
     production_registry,
     upgrade_inventory,
     upgrade_oasis,
+    upgrade_report,
     upgrades,
 )
 from oduflow.docker_ops import env_ops, system_ops
@@ -1184,7 +1185,7 @@ def accept(
                 restored=restored_hash,
                 unexpected_additions=list(differences(target, migrated)["changes"]),
             )
-            atomic_write_private_json(str(run / "acceptance-report.json"), mismatch)
+            _save_report(run, mismatch)
             raise ConflictError(
                 "The restored archive differs from the completed migration. Inspect get_upgrade_acceptance_report."
             )
@@ -1236,7 +1237,7 @@ def accept(
                 report.update(
                     status="oasis_check_failed", unexplained=sorted(report["changes"])
                 )
-                atomic_write_private_json(str(run / "acceptance-report.json"), report)
+                _save_report(run, report)
                 raise
             for name, check in report["oasis_checks"].items():
                 expected = counts[name]
@@ -1295,7 +1296,7 @@ def accept(
             or oasis_failures
         )
         report["status"] = "needs_review" if blocked else "needs_business_verification"
-        atomic_write_private_json(str(run / "acceptance-report.json"), report)
+        _save_report(run, report)
         if blocked:
             return {
                 "status": "needs_review",
@@ -1376,13 +1377,18 @@ def accept(
             atomic_write_private_json(str(run / "accepted.json"), receipt)
             atomic_write_private_json(str(path / "accepted.json"), receipt)
             report["status"] = "verified"
-            atomic_write_private_json(str(run / "acceptance-report.json"), report)
+            _save_report(run, report)
             upgrades.record_locked(
                 path, "accepted", attempt=rid, template=candidate, restored=env
             )
         return {"status": "verified", **receipt}
     finally:
         env_ops.delete_environment(settings, team, env, delete_branch=False)
+
+
+def _save_report(run: Path, report: dict[str, Any]) -> None:
+    atomic_write_private_json(str(run / "acceptance-report.json"), report)
+    upgrade_report.refresh(run.parent.parent, run.name)
 
 
 def _checked(container: Any, args: list[str]) -> bytes:
