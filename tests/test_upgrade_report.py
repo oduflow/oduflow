@@ -77,6 +77,7 @@ def test_failed_attempt_uses_only_frozen_evidence_and_scoped_log_records(attempt
         'OASIS46_PRESERVATION_REVIEW {"table":"dept","kind":"unresolved_source_ids","rows":4}\n'
         'OASIS46_PRESERVATION_REVIEW {"table":"links","kind":"lower_row_count","rows":3}\n'
         'ODUFLOW_UPGRADE_FINDING {"subject":"x</script>","language":"ru","action":"Сверить проводки","ids":[28,31]}\n'
+        'ODUFLOW_UPGRADE_FINDING {"subject":"x</script>","language":"ru","action":"Сверить оплату","ids":[35]}\n'
         "ODUFLOW_UPGRADE_FINDING {incomplete}\n"
         "AssertionError: details which should remain in the private log\n"
     )
@@ -84,7 +85,7 @@ def test_failed_attempt_uses_only_frozen_evidence_and_scoped_log_records(attempt
     html = out.read_text()
     parsed = Contents(html)
     assert parsed.language == "ru" and len(parsed.scripts) == 2
-    assert len(set(parsed.cards)) == len(parsed.cards) == 7
+    assert len(set(parsed.cards)) == len(parsed.cards) == 8
     for value in (
         "701",
         "Сверить проводки",
@@ -249,6 +250,39 @@ def test_monitor_recovers_without_dashboard_and_uses_immutable_preflight(
     put(run / "attempt.json", {**meta, "state": "prepared"})
     with pytest.raises(ConflictError):
         reports.ensure(project, RID)
+
+
+def test_source_seal_failure_keeps_a_downloadable_prepare_result(
+    attempt, tmp_path, monkeypatch
+):
+    project, run = attempt
+    reports.configure(project, "ru")
+    team = TeamSettings(team_id="1", data_dir=str(tmp_path))
+
+    def fail(*args):
+        raise ConflictError("Source snapshot unavailable")
+
+    monkeypatch.setattr(upgrade_acceptance, "source_seal", fail)
+    with pytest.raises(ConflictError, match="Source snapshot unavailable"):
+        upgrade_runs._prepare_locked(
+            Settings(),
+            team,
+            project,
+            {"template": "old", "source": 19, "target": 20},
+            {},
+            run,
+            RID,
+            "20.0",
+            "",
+            "",
+            {},
+            True,
+            {},
+            "generation",
+            "",
+        )
+    assert json.loads((run / "attempt.json").read_text())["state"] == "prepare_failed"
+    assert Contents((run / reports.FILENAME).read_text()).language == "ru"
 
 
 def test_private_download_resolves_only_the_authenticated_team(attempt, tmp_path):

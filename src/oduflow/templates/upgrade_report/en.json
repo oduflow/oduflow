@@ -152,5 +152,7 @@
   "reasons": "Recorded differences",
   "proof_integration": "The service owner has demonstrated the expected settings, delivery and reconciliation with a repeatable isolated test.",
   "error_type": "Recorded error",
-  "status_reason": "Recorded reason"
+  "status_reason": "Recorded reason",
+  "change_register": "Change decisions and fingerprints",
+  "fingerprint": "SHA-256 fingerprint"
 }

@@ -1286,6 +1286,11 @@ def accept(
             or not isinstance(reviewed[name].get("reason"), str)
             or not reviewed[name]["reason"].strip()
         ]
+        for name in manual.difference(report["unexplained"]):
+            report["changes"][name]["review"] = {
+                "reason": reviewed[name]["reason"],
+                "assertion_line": reviewed[name]["assertion_line"],
+            }
         blocked = bool(
             report["unexplained"]
             or report["unreadable_attachments"]

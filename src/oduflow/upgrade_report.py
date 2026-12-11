@@ -8,8 +8,10 @@ import logging
 import re
 import threading
 import time
+from collections import Counter
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from html import escape
 from pathlib import Path
 from typing import Any
@@ -152,6 +154,7 @@ def _findings(
     t: dict[str, str],
 ) -> tuple[list[Finding], str, str]:
     findings: list[Finding] = []
+    occurrences: Counter[str] = Counter()
     phase = "prepare" if info["state"] == "prepare_failed" else ""
     error = ""
 
@@ -170,6 +173,9 @@ def _findings(
         key = hashlib.sha256(
             json.dumps([source, category, subject], ensure_ascii=False).encode()
         ).hexdigest()[:24]
+        occurrences[key] += 1
+        if occurrences[key] > 1:
+            key = f"{key}-{occurrences[key]}"
 
         def phrase(key: str, fallback: str) -> str:
             value = guidance.get(key)
@@ -300,7 +306,7 @@ def _findings(
                 _responsibility(name),
                 "verify_mapping",
                 "proof_mapping",
-                sum(check.get("failures", {}).values()),
+                sum(check.get("failures", {}).values()) or None,
                 check.get("examples"),
             )
     if report.get("status") == "restore_mismatch":
@@ -319,6 +325,19 @@ def _str(value: Any) -> str:
     return escape(str(value), quote=True)
 
 
+def _finished_at(info: dict[str, Any]) -> str | None:
+    timestamp = info.get("finished")
+    if not timestamp:
+        return None
+    try:
+        parsed = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+        if parsed.tzinfo:
+            return parsed.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    except ValueError:
+        pass
+    return str(timestamp)
+
+
 def _table(headers: list[str], rows: Iterator[list[str]] | list[list[str]]) -> str:
     # Headers and cells have already been escaped by the caller.
     head = "".join(f'<th scope="col">{label}</th>' for label in headers)
@@ -326,6 +345,45 @@ def _table(headers: list[str], rows: Iterator[list[str]] | list[list[str]]) -> s
         "<tr>" + "".join(f"<td>{cell}</td>" for cell in row) + "</tr>" for row in rows
     )
     return f'<div class="scroll"><table><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table></div>'
+
+
+def _change_register(report: dict[str, Any], t: dict[str, str]) -> str:
+    changes = report.get("changes", {})
+    if not changes:
+        return ""
+    open_groups = set(report.get("unexplained", ()))
+
+    def rows() -> Iterator[list[str]]:
+        for name, group in sorted(
+            changes.items(), key=lambda pair: (pair[0] not in open_groups, pair[0])
+        ):
+            review = group.get("review", {})
+            evidence = t["needs_fix"] if name in open_groups else t["unknown"]
+            if group.get("verified_by"):
+                evidence = t["passed"] + " · " + ", ".join(group["verified_by"])
+            elif review:
+                evidence = (
+                    f"{review['reason']} · checks/verify.py:{review['assertion_line']}"
+                )
+            yield [
+                f"<code>{_str(name)}</code>",
+                _str(group.get("count", t["unknown"])),
+                _str(_examples(group.get("examples"))) or "—",
+                _str(evidence),
+                f"<code>{_str(group.get('sha256', t['unknown']))}</code>",
+            ]
+
+    return (
+        f"<details><summary>{_str(t['change_register'])} ({len(changes)})</summary>"
+        + _table(
+            [
+                _str(t[key])
+                for key in ("subject", "total", "ids", "evidence", "fingerprint")
+            ],
+            rows(),
+        )
+        + "</details>"
+    )
 
 
 def _render(
@@ -455,8 +513,13 @@ def _render(
                 item[0],
             ),
         ):
+            presence = ""
+            if table.get("source_present") is False:
+                presence = f" <small>{label('column_added')}</small>"
+            elif table.get("restored_present") is False:
+                presence = f" <small>{label('column_removed')}</small>"
             yield [
-                "<code>" + _str(name) + "</code>" + columns(table),
+                "<code>" + _str(name) + "</code>" + presence + columns(table),
                 *[
                     value(table.get(k))
                     for k in (
@@ -563,7 +626,7 @@ def _render(
         ("project", _str(project.get("template") or path.name)),
         ("attempt", _str(run.name)),
         ("mode", label("release" if info.get("release") else "rehearsal")),
-        ("finished", value(info.get("finished"))),
+        ("finished", value(_finished_at(info))),
     ]
     if info.get("commit"):
         meta.append(("commit", _str(info["commit"])))
@@ -594,8 +657,10 @@ def _render(
         ("cloud", value(cloud.get("count"))),
         ("bytes", value(cloud.get("declared_bytes"))),
     ]
-    if error and info["state"] == "failed":
-        run_facts.append(("error_type", _str(error)))
+    if info["state"] in {"failed", "prepare_failed"} and (
+        error or info.get("error_type")
+    ):
+        run_facts.append(("error_type", _str(error or info["error_type"])))
     version = (
         f"Odoo {_str(project.get('source', '?'))} → {_str(project.get('target', '?'))}"
     )
@@ -618,6 +683,7 @@ def _render(
         else "",
         "rules": rules,
         "tables_html": tables_html,
+        "change_register": _change_register(report, t),
         "cards": "".join(map(card, findings)) or f"<p>{label('no_findings')}</p>",
         "options": "".join(
             f"<option>{_str(owner)}</option>"
@@ -629,6 +695,12 @@ def _render(
         ),
         "identity": _str(path.name + "-" + run.name),
         "count": str(len(findings)),
+        "breakdown": "".join(
+            f"<li><span>{_str(category)}</span> <b>{value(count)}</b></li>"
+            for category, count in Counter(
+                item.category for item in findings
+            ).most_common()
+        ),
     }
     template = (ASSETS / "report.html").read_text(encoding="utf-8")
     return re.sub(

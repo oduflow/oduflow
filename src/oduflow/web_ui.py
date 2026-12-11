@@ -31,7 +31,6 @@ from starlette.datastructures import Headers
 from starlette.exceptions import HTTPException
 from starlette.requests import ClientDisconnect, HTTPConnection, Request
 from starlette.responses import (
-    FileResponse,
     HTMLResponse,
     JSONResponse,
     RedirectResponse,
@@ -3049,12 +3048,16 @@ def _build_routes(
                 _get_ui_team(request), request.path_params["upgrade_id"]
             )
             attempt = request.path_params["attempt_id"]
-            file = await _offload(upgrade_report.ensure, path, attempt)
-            return FileResponse(
-                file,
-                media_type="text/html; charset=utf-8",
-                filename=f"oduflow-upgrade-{path.name}-{attempt}.html",
+            # Acceptance may replace the file while a download is in flight.
+            # The response body and its length must describe the same revision.
+            body = await _offload(
+                lambda: upgrade_report.ensure(path, attempt).read_bytes()
+            )
+            return Response(
+                body,
+                media_type="text/html",
                 headers={
+                    "Content-Disposition": f'attachment; filename="oduflow-upgrade-{path.name}-{attempt}.html"',
                     "Cache-Control": "private, no-store",
                     "X-Content-Type-Options": "nosniff",
                 },

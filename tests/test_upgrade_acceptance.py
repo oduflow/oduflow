@@ -408,6 +408,7 @@ def candidate(tmp_path, monkeypatch):
         "migrated_inventory": acceptance.inventory_digest(migrated),
         "source_seal": acceptance.source_seal(team, "source"),
     }
+    (run / "attempt.json").write_text(json.dumps(info))
     monkeypatch.setattr(upgrade_runs, "inspect", lambda *args: info)
     monkeypatch.setattr(upgrade_runs, "_container", Mock())
     monkeypatch.setattr(acceptance, "verify_runner_code", Mock())
@@ -460,6 +461,12 @@ def test_receipt_requires_review_and_restore_and_invalidates_on_edits(
     assert acceptance.current(path) is None
     business.side_effect = None
     assert acceptance.accept(*args)["status"] == "verified"
+    evidence = (run / "upgrade-report.html").read_text()
+    assert (
+        change["sha256"] in evidence
+        and reviews["sale_order/amount"]["reason"] in evidence
+    )
+    assert "checks/verify.py:1" in evidence
     assert delete.call_count == 3
     assert acceptance.require_candidate(team, "candidate")["attempt"] == run.name
     (Path(team.get_template_dir("candidate")) / "dump.pgdump").write_bytes(b"altered")

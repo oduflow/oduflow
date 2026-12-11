@@ -239,19 +239,12 @@ def _prepare_locked(
         "source_generation": identity,
         "code": code,
         "pair_checks": pair,
-        "source_seal": upgrade_acceptance.source_seal(team, template)
-        if release
-        else None,
         "production": {
             "name": metadata["source_production"],
             "stopped": metadata.get("stopped_source"),
         }
         if metadata.get("source_production")
         else {},
-        "assessment": upgrade_acceptance.digest(path / "work" / upgrades.PREFLIGHT)
-        if report
-        else "",
-        "module_plan": upgrade_acceptance.module_plan_revision(path),
         "env_name": env_name,
         "branch": branch,
         "task": task_id,
@@ -264,6 +257,16 @@ def _prepare_locked(
     upgrades.record(path, "preparing", attempt=run_id, env_name=env_name)
     created = False
     try:
+        info["assessment"] = (
+            upgrade_acceptance.digest(path / "work" / upgrades.PREFLIGHT)
+            if report
+            else ""
+        )
+        info["module_plan"] = upgrade_acceptance.module_plan_revision(path)
+        info["source_seal"] = (
+            upgrade_acceptance.source_seal(team, template) if release else None
+        )
+        atomic_write_private_json(str(run / "attempt.json"), info)
         reader = run / "inventory.py"
         shutil.copyfile(upgrade_inventory.__file__, reader)
         oasis = run / upgrade_oasis.SCRIPT if release and pair else None
@@ -356,7 +359,12 @@ def _prepare_locked(
             or isinstance(exc, (ConflictError, PrerequisiteNotMetError, BusyError))
             else type(exc).__name__
         )
-        info.update(state="prepare_failed", finished=upgrades.now(), reason=reason)
+        info.update(
+            state="prepare_failed",
+            finished=upgrades.now(),
+            reason=reason,
+            error_type=type(exc).__name__,
+        )
         atomic_write_private_json(str(run / "attempt.json"), info)
         upgrades.record(
             path,
