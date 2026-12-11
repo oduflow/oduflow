@@ -1228,8 +1228,33 @@
     text-overflow: ellipsis;
   }
   .license-details { display: grid; grid-template-columns: auto 1fr; gap: 0.5rem 1rem; margin: 0 0 1rem; }
+  .license-details[hidden] { display: none; }
   .license-details dt { font-weight: 600; }
   .license-details dd { margin: 0; overflow-wrap: anywhere; }
+  .license-purchase {
+    margin-bottom: 16px;
+    padding: 12px 14px;
+    border: 1px solid var(--border);
+    border-inline-start: 3px solid var(--accent);
+    border-radius: var(--radius-sm);
+    background: var(--subtle);
+  }
+  .license-purchase h3 { font-size: var(--text-lg); font-weight: 600; }
+  .license-purchase .modal-note { margin: 4px 0 12px; }
+  .license-purchase-link { display: inline-block; text-decoration: none; }
+  .license-key-actions { text-align: right; }
+  .license-modal-unlicensed .modal { max-height: calc(100dvh - 24px); }
+  .license-modal-unlicensed .form-group { margin-bottom: 8px; }
+  .license-modal-unlicensed .form-actions { position: static; }
+  .license-modal-unlicensed .license-info {
+    margin-top: 16px;
+    padding-top: 10px;
+    border-top: 1px solid var(--border);
+  }
+  .license-modal-unlicensed .license-info .modal-note { margin-bottom: 6px; font-size: var(--text-2xs); }
+  .license-modal-unlicensed .license-info a { color: inherit; text-underline-offset: 2px; }
+  .license-modal-unlicensed .license-info a:hover,
+  .license-modal-unlicensed .license-info a:focus-visible { color: var(--accent); }
   .license-owner {
     position: relative;
     z-index: 1;
@@ -2844,20 +2869,29 @@
 <!--IF-STOCK--><div class="modal-overlay" id="license-modal" onclick="closeLicenseModal(event)">
   <div class="modal modal-sm" role="dialog" aria-modal="true" aria-labelledby="license-modal-title">
     <div class="modal-header">
-      <h2 id="license-modal-title">License details</h2>
-      <button class="modal-close" onclick="closeLicenseModal()">&times;</button>
+      <h2 id="license-modal-title" tabindex="-1">License details</h2>
+      <button class="modal-close" onclick="closeLicenseModal()" aria-label="Close">&times;</button>
     </div>
     <div class="modal-body">
+      <section class="license-purchase" id="license-purchase" aria-labelledby="license-purchase-title" hidden>
+        <h3 id="license-purchase-title">No commercial license</h3>
+        <p class="modal-note">View plans and pricing on oduflow.dev.</p>
+        <a class="btn-create license-purchase-link" href="https://oduflow.dev/pricing" target="_blank" rel="noopener noreferrer">
+          Buy commercial license <span aria-hidden="true">&#8599;</span>
+        </a>
+      </section>
       <dl class="license-details" id="license-details"></dl>
-      <p class="modal-note" id="license-status-note"></p>
-      <p class="modal-note">
-        <a href="https://oduflow.dev/eula" target="_blank" rel="noopener noreferrer">Oduflow Commercial License Agreement</a><br>
-        <a href="https://github.com/oduflow/oduflow/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">Source license: PolyForm Noncommercial 1.0.0</a>
-      </p>
+      <div class="license-info" id="license-info">
+        <p class="modal-note" id="license-status-note"></p>
+        <p class="modal-note">
+          <a href="https://oduflow.dev/eula" target="_blank" rel="noopener noreferrer">Oduflow Commercial License Agreement</a><br>
+          <a href="https://github.com/oduflow/oduflow/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">Source license: PolyForm Noncommercial 1.0.0</a>
+        </p>
+      </div>
       <button class="btn" id="lic-subscribe" onclick="openLicenseCheckout()" style="display:none">Subscribe annually</button>
       <button class="btn" id="lic-refresh" onclick="refreshLicenseStatus()" style="display:none">Update license status</button>
       <p class="modal-note" id="license-refresh-result" role="status"></p>
-      <p class="modal-note">
+      <p class="modal-note" id="license-purchase-hint">
         Paste your license key below. Purchase a key at <a href="https://oduflow.dev/pricing" target="_blank" rel="noopener noreferrer">oduflow.dev</a>
       </p>
       <div class="form-error" id="license-error" role="alert"></div>
@@ -2865,8 +2899,9 @@
         <label for="lic-key">License key</label>
         <textarea id="lic-key" rows="4" placeholder="Paste your license key here..." class="mono-input"></textarea>
       </div>
-      <div class="form-actions">
-        <button class="btn" onclick="closeLicenseModal()">Cancel</button>
+      <div class="license-key-actions" id="license-key-actions" hidden></div>
+      <div class="form-actions" id="license-actions">
+        <button class="btn" id="lic-cancel" onclick="closeLicenseModal()">Cancel</button>
         <button class="btn-create" id="lic-submit" onclick="activateLicense()">Activate</button>
       </div>
     </div>
@@ -8889,11 +8924,34 @@ function openLicenseModal() {
   document.getElementById('lic-submit').disabled = false;
   document.getElementById('lic-submit').textContent = 'Activate';
   showModal('license-modal');
+  document.getElementById('license-modal-title').focus();
 }
 
 function renderLicenseDetails() {
   var lic = currentLicense || {type: 'unlicensed', status: 'unlicensed'};
+  var unlicensed = lic.status === 'unlicensed';
+  document.getElementById('license-modal').classList.toggle('license-modal-unlicensed', unlicensed);
+  document.getElementById('license-purchase').hidden = !unlicensed;
+  document.getElementById('license-purchase-hint').hidden = unlicensed;
+  document.getElementById('lic-key').rows = unlicensed ? 3 : 4;
+  document.getElementById('lic-cancel').textContent = unlicensed ? 'Close' : 'Cancel';
+
+  var keyActions = document.getElementById('license-key-actions');
+  var footer = document.getElementById('license-actions');
+  var activate = document.getElementById('lic-submit');
+  var activateActions = unlicensed ? keyActions : footer;
+  keyActions.hidden = !unlicensed;
+  if (activate.parentElement !== activateActions) activateActions.append(activate);
+  activate.classList.toggle('btn', unlicensed);
+  activate.classList.toggle('btn-create', !unlicensed);
+
+  var info = document.getElementById('license-info');
+  var subscribe = document.getElementById('lic-subscribe');
+  var afterInfo = unlicensed ? footer : subscribe;
+  if (info.nextElementSibling !== afterInfo) afterInfo.before(info);
+
   var details = document.getElementById('license-details');
+  details.hidden = unlicensed;
   details.replaceChildren();
   function row(title, value) {
     var dt = document.createElement('dt'); dt.textContent = title;
@@ -8911,7 +8969,7 @@ function renderLicenseDetails() {
   document.getElementById('lic-refresh').style.display = lic.can_refresh ? '' : 'none';
   // Shown only after the license server said a new subscription is needed;
   // how payments work is the license server's business.
-  document.getElementById('lic-subscribe').style.display = lic.subscription_required ? '' : 'none';
+  subscribe.style.display = lic.subscription_required ? '' : 'none';
   document.getElementById('license-status-note').textContent = lic.status === 'expired'
     ? 'Your commercial license has expired. All features remain available. Update the status after payment to install the renewed license.'
     : 'License status does not restrict product features. Subscription checks run only when you request them.';
