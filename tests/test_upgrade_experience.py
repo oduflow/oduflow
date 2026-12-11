@@ -317,6 +317,76 @@ def test_empty_local_report_and_revision_binding(project, report, monkeypatch):
         reports.submit(project, rev, "1", ())
 
 
+def test_experience_freezes_both_outcomes_across_acceptance_retries(project, report):
+    run = project / "runs" / PRIMARY
+    metadata = run / "attempt.json"
+    metadata.write_text(
+        json.dumps({**json.loads(metadata.read_text()), "release": True})
+    )
+    comparison = run / "acceptance-report.json"
+    first = save(project, report)
+
+    def outcomes(revision):
+        return json.loads(
+            upgrades.artifact(project, reports.REPORT, revision=revision)
+        )["outcomes"]
+
+    assert outcomes(first) == {
+        "migration": "succeeded",
+        "acceptance": "not_recorded",
+        "acceptance_sha256": "",
+    }
+    evidence = {
+        "attempt": PRIMARY,
+        "candidate": "local-candidate",
+        "status": "needs_review",
+    }
+    comparison.write_text(json.dumps(evidence))
+    report["observations"][0]["evidence"]["refs"][0]["artifact"] = (
+        "acceptance-report.json"
+    )
+    saved = reports.save(project, json.dumps(report), "", "1", ())
+    second = saved["revision"]
+    assert (saved["outcome"], saved["acceptance_status"]) == (
+        "succeeded",
+        "needs_review",
+    )
+    digest = hashlib.sha256(comparison.read_bytes()).hexdigest()
+    assert outcomes(second)["acceptance_sha256"] == digest
+    comparison.write_text(json.dumps({**evidence, "status": "verified"}))
+    with pytest.raises(ValueError, match="receipt"):
+        save(project, report)
+    (run / "accepted.json").write_text(
+        json.dumps({"attempt": PRIMARY, "candidate": "local-candidate"})
+    )
+    third = save(project, report)
+    assert third != second and outcomes(third)["acceptance"] == "verified"
+    assert outcomes(second)["acceptance"] == "needs_review"
+    frozen = upgrades.artifact(project, reports.REPORT, revision=second)
+    assert reports.build(project, frozen, "1", ())["outcome"] == "succeeded"
+    (run / "experience-evidence" / digest).write_text("{}")
+    with pytest.raises(ValueError, match="checksum"):
+        reports.build(project, frozen, "1", ())
+    comparison.write_text(json.dumps({**evidence, "attempt": FIRST}))
+    with pytest.raises(ValueError, match="this attempt"):
+        save(project, report)
+
+
+def test_legacy_revision_still_uses_its_original_delivery_contract(
+    project, report, receiver
+):
+    authored = json.dumps(report)
+    upgrades.artifact(project, reports.REPORT, content=authored)
+    revision = hashlib.sha256(authored.encode()).hexdigest()
+    (project / "runs" / PRIMARY / "acceptance-report.json").write_text(
+        json.dumps({"attempt": PRIMARY, "status": "needs_review"})
+    )
+    requests, replies = receiver
+    replies.append((201, json.dumps(RECEIPT).encode(), {}))
+    assert reports.submit(project, revision, "1.95.0", ())["status"] == "published"
+    assert json.loads(requests[0][1]) == example()
+
+
 def test_mcp_save_and_explicit_opt_out(project, report, monkeypatch):
     team = TeamSettings("1", data_dir=str(project.parents[1]))
     monkeypatch.setattr(server, "_resolve_team", lambda ctx: team)

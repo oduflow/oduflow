@@ -23,6 +23,8 @@ Reports are published as public GitHub issues in `oduflow/oduflow` (label `upgra
 
 ## Consequences
 
+Local revisions freeze both the terminal migration state and the formal acceptance verdict. Each revision with a verdict retains the observed comparison by SHA-256, so a later acceptance retry can supply new evidence without rewriting the previous observation. A missing comparison is recorded as `not_recorded`.
+
 Cleanup can finish while the site is unavailable. Agents can record an empty report and teams can work entirely offline. Automated checks establish that cited evidence exists. Assessing the conclusion and reviewing free text for identifying details remain human or agent responsibilities.
 
 ## History

@@ -12,11 +12,18 @@ from typing import Any
 
 from oduflow import public_issue, upgrades
 from oduflow.agent_feedback import scrub
-from oduflow.fsutil import atomic_write_private_json
+from oduflow.fsutil import atomic_write_private_json, atomic_write_private_text
 
 REPORT = "decisions/upgrade-experience.json"
 _ENDPOINT = "https://oduflow.dev/upgrade-experience"
 _OUTCOMES = ("succeeded", "failed", "interrupted")
+_ACCEPTANCE = (
+    "needs_review",
+    "needs_business_verification",
+    "restore_mismatch",
+    "oasis_check_failed",
+    "verified",
+)
 _PHASES = ("preflight", "pre", "load", "post", "end", "verification", "restore")
 _KINDS = ("guide", "mapping", "preflight_rule", "regression_test")
 _TEXT = ("known_before", "finding", "applies_when", "limits")
@@ -40,7 +47,9 @@ def _attempt(path: Path, attempt_id: Any) -> dict[str, Any]:
     return info
 
 
-def _check_refs(path: Path, refs: Any, level: str, primary: str) -> None:
+def _check_refs(
+    path: Path, refs: Any, level: str, primary: str, acceptance_sha: str
+) -> None:
     if not isinstance(refs, list) or not 1 <= len(refs) <= 20:
         raise ValueError("Evidence needs between one and twenty local references.")
     attempts = set()
@@ -56,7 +65,13 @@ def _check_refs(path: Path, refs: Any, level: str, primary: str) -> None:
             or ".." in Path(name).parts
         ):
             raise ValueError("Invalid evidence artifact path.")
-        if name == "execution.log":
+        if name == "acceptance-report.json":
+            # The primary snapshot's checksum is checked once before reading observations.
+            if rid != primary or not acceptance_sha:
+                raise ValueError(
+                    "An acceptance reference needs a frozen comparison for the primary attempt."
+                )
+        elif name == "execution.log":
             file = run / name
             if file.resolve() != file or not file.is_file() or not file.stat().st_size:
                 raise ValueError("The archived execution log is missing or empty.")
@@ -86,18 +101,102 @@ def _text(value: Any, names: tuple[str, ...]) -> str:
     return cleaned
 
 
+def _document(content: str) -> dict[str, Any]:
+    doc = json.loads(content)
+    if (
+        not isinstance(doc, dict)
+        or type(doc.get("schema_version")) is not int
+        or doc["schema_version"] not in (1, 2)
+    ):
+        raise ValueError("Expected local upgrade experience schema version 1 or 2.")
+    keys = ("outcomes",) if doc["schema_version"] == 2 else ()
+    return _fields(doc, "schema_version", "attempt_id", "observations", *keys)
+
+
+def _comparison(raw: bytes, rid: str) -> dict[str, Any]:
+    report = json.loads(raw)
+    if (
+        not isinstance(report, dict)
+        or report.get("attempt") != rid
+        or report.get("status") not in _ACCEPTANCE
+    ):
+        raise ValueError(
+            "The acceptance comparison must identify this attempt and a recognized verdict."
+        )
+    return report
+
+
+def _freeze_outcomes(path: Path, rid: str) -> dict[str, str]:
+    attempt = _attempt(path, rid)
+    run = path / "runs" / rid
+    with upgrades.locked(path):
+        try:
+            raw = (run / "acceptance-report.json").read_bytes()
+        except FileNotFoundError:
+            return {
+                "migration": attempt["state"],
+                "acceptance": "not_recorded",
+                "acceptance_sha256": "",
+            }
+        comparison = _comparison(raw, rid)
+        status = comparison["status"]
+        if status == "verified":
+            receipt = run / "accepted.json"
+            proof = json.loads(receipt.read_text()) if receipt.is_file() else {}
+            candidate = comparison.get("candidate")
+            if (
+                attempt["state"] != "succeeded"
+                or not attempt.get("release")
+                or not candidate
+                or proof.get("attempt") != rid
+                or proof.get("candidate") != candidate
+            ):
+                raise ValueError(
+                    "Verified acceptance requires a matching archived receipt."
+                )
+        digest = hashlib.sha256(raw).hexdigest()
+        evidence = run / "experience-evidence" / digest
+        evidence.parent.mkdir(mode=0o700, exist_ok=True)
+        if not evidence.exists():
+            atomic_write_private_text(str(evidence), raw.decode("utf-8"))
+    return {
+        "migration": attempt["state"],
+        "acceptance": status,
+        "acceptance_sha256": digest,
+    }
+
+
 def build(
     path: Path, content: str, version: str, names: tuple[str, ...]
 ) -> dict[str, Any]:
     """Project evidence is checked locally. Only explicitly selected fields go on the wire."""
-    report = _fields(
-        json.loads(content), "schema_version", "attempt_id", "observations"
-    )
-    if type(report["schema_version"]) is not int or report["schema_version"] != 1:
-        raise ValueError("Expected report schema version 1.")
+    report = _document(content)
     path = path.resolve()
     rid = report["attempt_id"]
     attempt = _attempt(path, rid)
+    acceptance_sha = ""
+    if report["schema_version"] == 2:
+        outcomes = _fields(
+            report["outcomes"], "migration", "acceptance", "acceptance_sha256"
+        )
+        acceptance_sha = outcomes["acceptance_sha256"]
+        if (
+            not isinstance(acceptance_sha, str)
+            or outcomes["migration"] != attempt["state"]
+        ):
+            raise ValueError("Invalid frozen upgrade outcomes.")
+        status = "not_recorded"
+        if acceptance_sha:
+            if not re.fullmatch(r"[a-f0-9]{64}", acceptance_sha):
+                raise ValueError("Invalid acceptance evidence checksum.")
+            raw = (
+                path / "runs" / rid / "experience-evidence" / acceptance_sha
+            ).read_bytes()
+            if hashlib.sha256(raw).hexdigest() != acceptance_sha:
+                raise ValueError("Acceptance evidence checksum differs.")
+            status = _comparison(raw, rid)["status"]
+        if outcomes["acceptance"] != status:
+            raise ValueError("The saved acceptance verdict differs from its evidence.")
     project = json.loads((path / "project.json").read_text())
     src, dst = project["source"], project["target"]
     if (
@@ -160,7 +259,7 @@ def build(
         ev = _fields(obs["evidence"], "level", "check", "refs")
         if ev["level"] not in ("observed", "verified", "replayed"):
             raise ValueError("Invalid evidence level.")
-        _check_refs(path, ev["refs"], ev["level"], rid)
+        _check_refs(path, ev["refs"], ev["level"], rid, acceptance_sha)
         proposal = _fields(obs["proposal"], "kind", "change")
         if proposal["kind"] not in _KINDS:
             raise ValueError("Invalid proposal kind.")
@@ -202,8 +301,11 @@ def save(
 ) -> dict[str, Any]:
     if len(content.encode()) > 1_000_000:
         raise ValueError("Upgrade artifact exceeds 1 MB.")
-    # Match the text reader used for historical artifact revisions on every platform.
-    content = content.replace("\r\n", "\n").replace("\r", "\n")
+    doc = _document(content)
+    # Re-saving a previously read revision takes fresh measurements as well.
+    outcomes = _freeze_outcomes(path, doc["attempt_id"])
+    doc.update(schema_version=2, outcomes=outcomes)
+    content = json.dumps(doc, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
     payload = build(path, content, version, names)
     upgrades.artifact(path, REPORT, content=content, revision=revision)
     return {
@@ -211,6 +313,7 @@ def save(
         "revision": hashlib.sha256(content.encode()).hexdigest(),
         "observations": len(payload["observations"]),
         "outcome": payload["outcome"],
+        "acceptance_status": outcomes["acceptance"],
     }
 
 
