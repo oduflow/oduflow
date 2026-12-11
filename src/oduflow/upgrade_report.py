@@ -553,8 +553,7 @@ def _render(
             + "</details>"
         )
 
-    def table_cells() -> Iterator[list[str]]:
-        tables = report["business_tables"]
+    def table_cells(tables: dict[str, Any]) -> Iterator[list[str]]:
         for name, table in sorted(
             tables.items(),
             key=lambda item: (
@@ -573,7 +572,16 @@ def _render(
             elif table.get("restored_present") is False:
                 presence = f" <small>{label('column_removed')}</small>"
             yield [
-                "<code>" + _str(name) + "</code>" + presence + columns(table),
+                "<code>"
+                + _str(name)
+                + "</code>"
+                + presence
+                + (
+                    " <small><code>" + _str(table["migration_hook"]) + "</code></small>"
+                    if table.get("migration_hook")
+                    else ""
+                )
+                + columns(table),
                 *[
                     value(table.get(k))
                     for k in (
@@ -586,8 +594,8 @@ def _render(
                 ],
             ]
 
-    tables_html = (
-        _table(
+    def render_tables(tables: dict[str, Any]) -> str:
+        return _table(
             [
                 label(k)
                 for k in (
@@ -599,11 +607,21 @@ def _render(
                     "changed",
                 )
             ],
-            table_cells(),
+            table_cells(tables),
         )
-        if "business_tables" in report
-        else ""
+
+    tables_html = (
+        render_tables(report["business_tables"]) if "business_tables" in report else ""
     )
+    if report.get("evidence_tables"):
+        evidence = report["evidence_summary"]
+        title = _str(t.get("evidence_tables", t["evidence"]))
+        tables_html += (
+            f"<details><summary>{title} ({value(evidence['tables'])}) · "
+            f"{label('added')} {value(evidence['added_rows'])}</summary>"
+            + render_tables(report["evidence_tables"])
+            + "</details>"
+        )
     checks = report.get("oasis_checks")
 
     def check_cells() -> Iterator[list[str]]:

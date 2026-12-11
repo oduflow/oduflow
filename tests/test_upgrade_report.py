@@ -185,6 +185,14 @@ def test_formal_report_refreshes_with_real_comparison_and_matching_receipt(attem
     report.update(
         compared=["source", "restored"],
         status="needs_review",
+        evidence_summary={"tables": 1, "added_rows": 32},
+        evidence_tables={
+            "audit.old_lines": {
+                "source_present": False,
+                "added_rows": 32,
+                "migration_hook": "pre.py",
+            }
+        },
         oasis_checks={
             "acme/order": {
                 "status": "needs_review",
@@ -201,7 +209,16 @@ def test_formal_report_refreshes_with_real_comparison_and_matching_receipt(attem
     html = file.read_text()
     assert all(
         s in html
-        for s in ("Original source compared", "acme/order", "203", "acme.new", "amount")
+        for s in (
+            "Original source compared",
+            "acme/order",
+            "203",
+            "acme.new",
+            "amount",
+            "Migration archives and staging tables (1)",
+            "audit.old_lines",
+            "pre.py",
+        )
     )
     report["status"] = "verified"
     upgrade_acceptance._save_report(run, report)

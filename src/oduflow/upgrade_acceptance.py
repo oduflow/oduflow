@@ -520,8 +520,56 @@ class BusinessTables:
         return result
 
 
+def table_sections(
+    tables: dict[str, Any],
+    source: dict[str, Any],
+    restored: dict[str, Any],
+    evidence_hooks: dict[str, str],
+) -> dict[str, Any]:
+    # A missing registry in an older inventory cannot establish that a table is unowned.
+    classified = "persistent_tables" in source and "persistent_tables" in restored
+    models = set(source.get("persistent_tables", ())) | set(
+        restored.get("persistent_tables", ())
+    )
+    business, evidence = {}, {}
+    for name, counts in tables.items():
+        if (
+            classified
+            and name in evidence_hooks
+            and name not in models
+            and counts["source_present"] is False
+            and counts["restored_present"] is True
+        ):
+            evidence[name] = {**counts, "migration_hook": evidence_hooks[name]}
+        else:
+            business[name] = counts
+    sections = {}
+    for kind, group in (("business", business), ("evidence", evidence)):
+        sections[kind + "_tables"] = group
+        sections[kind + "_summary"] = {
+            "tables": len(group),
+            **{
+                metric: sum(t[metric] for t in group.values())
+                for metric in (
+                    "source_rows",
+                    "restored_rows",
+                    "row_delta",
+                    "added_rows",
+                    "removed_rows",
+                    "changed_rows",
+                )
+            },
+        }
+    return sections
+
+
 def differences(
-    before: Path, after: Path, *, business: bool = False, oasis: bool = False
+    before: Path,
+    after: Path,
+    *,
+    business: bool = False,
+    oasis: bool = False,
+    evidence_hooks: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Merge ordered streams. Additions are allowed. Every lost or changed source value counts."""
     changes: dict[str, Any] = {}
@@ -607,27 +655,9 @@ def differences(
                         else None
                     )
             report["oasis_source_counts"] = source_counts
-        tables = summary.finish(
-            source_schema,
-            restored_schema,
-            header(before),
-            header(after),
-        )
-        report["business_tables"] = tables
-        report["business_summary"] = {
-            "tables": len(tables),
-            **{
-                metric: sum(t[metric] for t in tables.values())
-                for metric in (
-                    "source_rows",
-                    "restored_rows",
-                    "row_delta",
-                    "added_rows",
-                    "removed_rows",
-                    "changed_rows",
-                )
-            },
-        }
+        source, restored = header(before), header(after)
+        tables = summary.finish(source_schema, restored_schema, source, restored)
+        report.update(table_sections(tables, source, restored, evidence_hooks or {}))
     return report
 
 
@@ -664,6 +694,7 @@ def read_module_plan(file: Path) -> dict[str, Any]:
             "coverage",
             "omit_extra_addons",
             "source_freeze",
+            "evidence_tables",
         )
     ):
         raise ValueError("checks/module-plan.json must contain named objects.")
@@ -679,6 +710,18 @@ def read_module_plan(file: Path) -> dict[str, Any]:
         raise ValueError(
             "Every pending module needs a decision in checks/module-plan.json."
         )
+    root = file.parent.parent.resolve()
+    for name, hook in plan.get("evidence_tables", {}).items():
+        if not (
+            name
+            and isinstance(hook, str)
+            and upgrades.MIGRATION_HOOK.fullmatch(hook)
+            and (root / hook).resolve() == root / hook
+            and (root / hook).is_file()
+        ):
+            raise ValueError(
+                "Each evidence_tables entry must name an exact table and its existing migration hook."
+            )
     upgrade_oasis.crosswalks(plan.get("oasis_crosswalks", {}))
     return plan
 
@@ -1110,30 +1153,44 @@ def read_report(
     report = json.loads(report_file.read_text())
     sections = {
         k: report.pop(k)
-        for k in ("changes", "business_tables", "oasis_checks", "preservation_checks")
+        for k in (
+            "changes",
+            "business_tables",
+            "evidence_tables",
+            "oasis_checks",
+            "preservation_checks",
+        )
         if k in report
     }
     unexplained = set(report.pop("unexplained"))
     if section not in {
         "changes",
         "business_tables",
+        "evidence_tables",
         "columns",
         "oasis_checks",
         "preservation_checks",
     }:
         raise ValueError(
-            "Choose changes, business_tables, columns, oasis_checks or preservation_checks."
+            "Choose changes, business_tables, evidence_tables, columns, oasis_checks or preservation_checks."
         )
     if bool(table) != (section == "columns"):
-        raise ValueError("Supply the business table name only with section=columns.")
+        raise ValueError(
+            "Supply the business table or evidence table name only with section=columns."
+        )
     available = ("business_tables" if section == "columns" else section) in sections
     data = sections.get(section, {})
     if section == "columns" and available:
-        if table not in sections["business_tables"]:
-            raise ValueError(f"No business table {table!r} in this comparison.")
-        data = sections["business_tables"][table]["columns"]
+        counts = sections["business_tables"].get(
+            table, sections.get("evidence_tables", {}).get(table)
+        )
+        if counts is None:
+            raise ValueError(
+                f"No business table or evidence table {table!r} in this comparison."
+            )
+        data = counts["columns"]
     keys = sorted(data)
-    if section == "business_tables":
+    if section in {"business_tables", "evidence_tables"}:
         keys.sort(
             key=lambda k: (
                 not data[k]["removed_rows"],
@@ -1147,7 +1204,7 @@ def read_report(
     page = {k: data[k] for k in keys[offset : offset + limit]}
     if section == "changes":
         page = {k: {**v, "requires_review": k in unexplained} for k, v in page.items()}
-    if section == "business_tables":
+    if section in {"business_tables", "evidence_tables"}:
         page = {
             k: {
                 **{f: count for f, count in v.items() if f != "columns"},
@@ -1349,13 +1406,16 @@ def accept(
             raise ConflictError(
                 "The restored archive differs from the completed migration. Inspect get_upgrade_acceptance_report."
             )
+        plan = read_module_plan(run / "inputs/checks/module-plan.json")
         report = differences(
-            run / "source.jsonl.gz", target, business=True, oasis=oasis_pair
+            run / "source.jsonl.gz",
+            target,
+            business=True,
+            oasis=oasis_pair,
+            evidence_hooks=plan.get("evidence_tables"),
         )
         source, restored = header(run / "source.jsonl.gz"), header(target)
         preflight = json.loads((run / "inputs" / upgrades.PREFLIGHT).read_text())
-        plan_file = run / "inputs/checks/module-plan.json"
-        plan = read_module_plan(plan_file)
         receivers, unresolved = module_outcomes(
             source, restored, preflight, plan, project["target"], report["changes"]
         )

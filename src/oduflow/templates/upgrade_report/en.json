@@ -14,6 +14,7 @@
   "results": "Results",
   "register": "Findings and decisions",
   "tables": "Business tables",
+  "evidence_tables": "Migration archives and staging tables",
   "plan": "Cutover and rollback",
   "notes": "Team decision record",
   "empty_notes": "No decisions recorded.",

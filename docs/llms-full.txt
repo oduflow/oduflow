@@ -10674,7 +10674,7 @@ with their dependencies installed. Select it with `assess_upgrade(target_image=â
 | `submit_upgrade_experience` | Send a saved experience report revision to the Oduflow review queue. Requires the server opt-in. Returns delivery status and the receipt on acceptance. |
 | `prepare_upgrade` | Prepare a fresh attempt. Set `release=true` for a full replay of the assessed source and exact target revisions. |
 | `accept_upgrade` | Publish a succeeded release under a fresh `template_name`, restore the archive into another database and run the comparison and business checks. Reuse the name to review the same candidate. |
-| `get_upgrade_acceptance_report` | Page through `changes` (default), `business_tables`, `columns`, `oasis_checks` or `preservation_checks` with `section`, `offset` and `limit`. For columns, also pass `table`. The report identifies the two inventories compared, unresolved modules and unreadable content. |
+| `get_upgrade_acceptance_report` | Page through `changes` (default), `business_tables`, `evidence_tables`, `columns`, `oasis_checks` or `preservation_checks` with `section`, `offset` and `limit`. For columns, also pass `table`. The report identifies the two inventories compared, unresolved modules and unreadable content. |
 | `finalize_upgrade` | Preview or release older archived attempts after acceptance. The accepted attempt and the two newest live copies are retained. |
 | `run_upgrade` | Snapshot scripts and start one detached Odoo update on the prepared attempt. Defaults to all installed modules. |
 | `get_upgrade_run` | Read the attempt status, log tail, image, commit and input hashes. Reconnect using the original attempt ID. |
@@ -10710,6 +10710,14 @@ include the model registry, the summary also omits a former wizard whose table
 survives without a registered model. A wizard that becomes a persistent model
 stays in the summary. Older inventories keep ambiguous tables in the summary.
 All tables take part in the underlying acceptance comparison.
+
+Declare exact archive, mapping and staging table names and their creating hooks in
+`checks/module-plan.json` before preparation, for example
+`{"evidence_tables":{"migration_audit.orders":"pre.py"}}`. Use unqualified names in
+the public schema. With both model registries available, a declared table absent
+on the source and without a persistent model appears under `evidence_tables`.
+`evidence_summary` gives its category totals. The HTML report shows the separate
+subtotal and creating hooks. Unclassified tables continue to count in the business summary.
 
 On a 19â†’20 release, `oasis_checks` compares the original stored values with records
 in the independently restored Odoo registry. Each rule reports its target paths,

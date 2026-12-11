@@ -381,8 +381,11 @@ def guide(source: int, target: int, module: str = "") -> str:
 PREFLIGHT = "checks/preflight.json"
 PREFLIGHT_DETAILS = "checks/preflight"
 _PREFLIGHT_DETAIL = re.compile(r"checks/preflight/(?:source|target)/[\w.-]+\.json")
+MIGRATION_HOOK = re.compile(
+    r"(?:pre\.py|migrations/[a-z][a-z0-9_]*/[0-9]+(?:\.[0-9]+)+/(?:pre|post|end)-[\w-]+\.py)"
+)
 _AGENT_ARTIFACT = re.compile(
-    r"(?:AGENTS\.md|pre\.py|migrations/[a-z][a-z0-9_]*/[0-9]+(?:\.[0-9]+)+/(?:pre|post|end)-[\w-]+\.py|(?:checks|decisions)/[\w-]+\.(?:md|py|sql|json))"
+    rf"(?:AGENTS\.md|{MIGRATION_HOOK.pattern}|(?:checks|decisions)/[\w-]+\.(?:md|py|sql|json))"
 )
 # Agent-authored files only. The preflight report is written by the system
 # (save_preflight) and has no size cap: its size follows the codebase.

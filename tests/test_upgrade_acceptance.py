@@ -265,6 +265,70 @@ def test_business_tables_keep_relations_history_custom_and_empty_tables(tmp_path
     assert "@schema/x_history" in report["changes"]
 
 
+def test_frozen_evidence_declarations_account_for_rows_without_waiving_loss(tmp_path):
+    source, restored, damaged = (
+        tmp_path / name for name in ("source", "restored", "damaged")
+    )
+    plan = tmp_path / "checks/module-plan.json"
+    plan.parent.mkdir()
+    (tmp_path / "pre.py").write_text("# Creates the declared archive and mapping.")
+    declared = {
+        name: "pre.py"
+        for name in ("audit.lines", "stage_map", "empty_on_source", "active_model")
+    }
+    plan.write_text(json.dumps({"evidence_tables": declared}))
+    hooks = acceptance.read_module_plan(plan)["evidence_tables"]
+    before = {"empty_on_source": [], "orders": ["1", "2"]}
+    after = {
+        "audit.lines": ["1", "2"],
+        "stage_map": ["1"],
+        "empty_on_source": ["1"],
+        "active_model": ["1"],
+        "orders": ["1"],
+        "unregistered_rel": ["link"],
+    }
+    registry = {"persistent_tables": ["active_model", "orders"]}
+    write_table_inventory(source, before, **registry)
+    write_table_inventory(restored, after, **registry)
+    report = acceptance.differences(
+        source, restored, business=True, evidence_hooks=hooks
+    )
+    assert set(report["evidence_tables"]) == {"audit.lines", "stage_map"}
+    assert report["evidence_tables"]["stage_map"]["migration_hook"] == "pre.py"
+    assert report["evidence_summary"]["added_rows"] == 3
+    assert report["business_summary"]["added_rows"] == 3
+    assert report["business_summary"]["removed_rows"] == 1
+    assert report["changes"] == acceptance.differences(source, restored)["changes"]
+    run = tmp_path / "runs" / ("a" * 16)
+    run.mkdir(parents=True)
+    (run / "acceptance-report.json").write_text(
+        json.dumps(dict(report, unexplained=list(report["changes"])))
+    )
+    page = acceptance.read_report(tmp_path, run.name, 0, 1, "evidence_tables")
+    assert page["total"] == 2 and len(page["evidence_tables"]) == 1
+    assert (
+        acceptance.read_report(tmp_path, run.name, 0, 1, "columns", "audit.lines")[
+            "columns"
+        ]["value"]["restored_filled"]
+        == 2
+    )
+    write_table_inventory(damaged, {**after, "audit.lines": ["1"]}, **registry)
+    assert "audit.lines/@row" in acceptance.differences(restored, damaged)["changes"]
+    write_table_inventory(restored, after)  # Legacy inventory without model ownership.
+    assert not acceptance.differences(
+        source, restored, business=True, evidence_hooks=hooks
+    )["evidence_tables"]
+    for bad in (
+        {"archive": "checks/verify.py"},
+        {"archive": "../pre.py"},
+        {"archive": "migrations/base/20.0/post-absent.py"},
+        {"archive": 42},
+    ):
+        plan.write_text(json.dumps({"evidence_tables": bad}))
+        with pytest.raises(ValueError, match="migration hook"):
+            acceptance.read_module_plan(plan)
+
+
 def test_business_summary_keeps_persistent_replacements_and_unknown_source_tables(
     tmp_path,
 ):
