@@ -385,6 +385,69 @@ class TestPublishProductionAsTemplate:
         # readers would otherwise take for a template.
         assert not os.path.exists(team.get_template_dir(TPL))
 
+    def test_failed_dump_preserves_existing_ready_template(self, settings, team):
+        from contextlib import ExitStack
+        from pathlib import Path
+
+        _record(team)
+        prod_db = production_ops.prod_db_name(team, PROD)
+        tpl_db = get_template_db_name(TPL, team.team_id)
+        metadata = Path(team.get_template_metadata_path(TPL))
+        metadata.parent.mkdir(parents=True)
+        metadata.write_text('{"odoo_image": "odoo:18.0"}')
+        dump = metadata.parent / "dump.pgdump"
+        dump.write_bytes(b"previous")
+        client = MagicMock()
+        client.containers.get.return_value = _prod_container()
+        with ExitStack() as stack:
+            mocks = _publish_patches(stack, client, {prod_db, tpl_db})
+            mocks["_stream_exec_to_file"].side_effect = ExternalCommandError(
+                "pg_dump", 1, "dump failed"
+            )
+            with pytest.raises(ExternalCommandError, match="pg_dump"):
+                system_ops.publish_production_as_template(
+                    settings, team, PROD, TPL, overwrite=True
+                )
+            mocks["reload_template"].assert_not_called()
+            assert system_ops.template_is_ready(settings, team, TPL)
+        assert metadata.read_text() == '{"odoo_image": "odoo:18.0"}'
+        assert dump.read_bytes() == b"previous"
+
+    @pytest.mark.parametrize("fail_during_restore", [False, True])
+    def test_first_publish_preserves_guard_for_restored_or_partial_database(
+        self, settings, team, fail_during_restore
+    ):
+        from contextlib import ExitStack
+
+        from oduflow.errors import PrerequisiteNotMetError
+
+        _record(team)
+        prod_db = production_ops.prod_db_name(team, PROD)
+        tpl_db = get_template_db_name(TPL, team.team_id)
+        client = MagicMock()
+        client.containers.get.return_value = _prod_container()
+        databases = {prod_db}
+
+        def restore(*args, **kwargs):
+            databases.add(tpl_db)
+            if fail_during_restore:
+                raise OSError("restore failed")
+
+        with ExitStack() as stack:
+            _publish_patches(stack, client, databases, reload_side_effect=restore)
+            stack.enter_context(
+                patch.object(
+                    system_ops,
+                    "_snapshot_filestore",
+                    side_effect=OSError("snapshot failed"),
+                )
+            )
+            with pytest.raises(OSError, match="failed"):
+                system_ops.publish_production_as_template(settings, team, PROD, TPL)
+            with pytest.raises(PrerequisiteNotMetError, match="incomplete"):
+                system_ops.require_template_ready(team, TPL)
+            assert not system_ops.template_is_ready(settings, team, TPL)
+
     def test_a_production_without_a_role_is_refused_before_anything_is_touched(
         self, settings, team
     ):

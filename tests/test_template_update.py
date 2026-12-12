@@ -221,6 +221,28 @@ class TestRemountTemplateOverlays:
         container = mapping[get_resource_name("env1", "odoo", settings.prefix, "1")]
         assert container.start_calls == 0
 
+    def test_busy_lower_detected_before_swap_keeps_upper_on_abort(self, tmp_path):
+        team, settings, client, mounted, envs, _ = _build(
+            tmp_path, [("busy", "t"), ("ok", "t")], {"busy", "ok"}
+        )
+
+        def detach(name, team):
+            if name == "ok":
+                mounted.remove(get_filestore_paths(name, team.workspaces_dir)["merged"])
+
+        with (
+            _patched(team, envs, mounted) as (unmount, _),
+            patch.object(env_ops, "_wait_unmounted"),
+        ):
+            unmount.side_effect = detach
+            with pytest.raises(RuntimeError, match="abort"):
+                with env_ops.remount_template_overlays(
+                    client, settings, team, "t", reset_upper=True
+                ) as result:
+                    assert [name for name, _ in result.failures] == ["busy"]
+                    raise RuntimeError("abort")
+        assert os.path.exists(_marker(team, "ok"))
+
     def test_partial_unmount_failure_isolated(self, tmp_path):
         team, settings, client, mounted, env_dicts, _ = _build(
             tmp_path, [("env1", "t"), ("env2", "t")], {"env1", "env2"}

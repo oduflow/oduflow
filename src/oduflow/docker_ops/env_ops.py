@@ -1154,6 +1154,13 @@ def _wait_unmounted(merged: str, timeout: float = 3.0) -> None:
         time.sleep(0.1)
 
 
+def _require_unmounted(merged: str) -> None:
+    """A best-effort detach must be confirmed before changing the lower layer."""
+    _wait_unmounted(merged)
+    if overlay_mount_state(merged) != MOUNT_ABSENT:
+        raise ConflictError(f"Filestore overlay is still mounted at {merged}.")
+
+
 class RemountResult:
     """Outcome of :func:`remount_template_overlays`."""
 
@@ -1264,7 +1271,7 @@ def remount_template_overlays(
             except docker.errors.NotFound:
                 pass
             _unmount_filestore(a["env_name"], team)
-            _wait_unmounted(
+            _require_unmounted(
                 get_filestore_paths(a["env_name"], team.workspaces_dir)["merged"]
             )
             logger.info("Unmounted overlay for env %s", a["env_name"])
@@ -1272,8 +1279,10 @@ def remount_template_overlays(
             logger.warning("Could not unmount overlay for %s: %s", a["env_name"], exc)
             result.failures.append((a["env_name"], f"unmount: {exc}"))
 
+    completed = False
     try:
         yield result
+        completed = True
     finally:
         for a in affected:
             env_name = a["env_name"]
@@ -1285,7 +1294,7 @@ def remount_template_overlays(
                     # detaches it first.
                     result.failures.append((env_name, "still mounted, skipped remount"))
                 else:
-                    if reset_upper:
+                    if reset_upper and completed:
                         for key in ("upper", "work"):
                             d = paths[key]
                             if os.path.isdir(d):
@@ -5237,13 +5246,6 @@ def recreate_environment(
     est_db_bytes = system_ops.estimate_new_db_bytes(
         client, settings, team, template_name
     )
-    system_ops.check_db_quota(
-        client,
-        settings,
-        team,
-        estimated_new_db_bytes=est_db_bytes,
-        replacing_database=get_db_name(env_name, team.team_id),
-    )
     system_ops.check_disk_space(
         client,
         settings,
@@ -5270,6 +5272,13 @@ def recreate_environment(
         validate_repo_url(repo_url)
     # Same for a stopped database server or a template without its database.
     _ensure_system_ready(client, settings, team, template_name, odoo_image)
+    system_ops.check_db_quota(
+        client,
+        settings,
+        team,
+        estimated_new_db_bytes=est_db_bytes,
+        replacing_database=get_db_name(env_name, team.team_id),
+    )
 
     if local_path and not os.path.isdir(local_path):
         raise PrerequisiteNotMetError("The live-mounted checkout is missing.")
