@@ -103,6 +103,88 @@ def test_rename_carries_token(tmp_path):
     assert env_tokens.resolve_token(s, token) == ("1", "new-name")
 
 
+def test_revoke_covers_every_spelling_of_the_name(tmp_path):
+    """'feature-x' addresses the environment created as 'feature/x' (same
+    container and workspace), so revoking through it drops that token: the
+    next 'feature/x' must not inherit the deleted environment's credential."""
+    s = _settings(tmp_path)
+    team = s.teams["1"]
+    token = env_tokens.create_or_get(team, "feature/x")
+    assert env_tokens.revoke(team, "feature-x") is True
+    assert env_tokens.resolve_token(s, token) is None
+    assert env_tokens.create_or_get(team, "feature/x") != token
+
+
+def test_revoke_leaves_other_environments_alone(tmp_path):
+    s = _settings(tmp_path)
+    team = s.teams["1"]
+    other = env_tokens.create_or_get(team, "Feature/X")
+    env_tokens.create_or_get(team, "feature/x")
+    env_tokens.revoke(team, "feature-x")
+    assert env_tokens.resolve_token(s, other) == ("1", "Feature/X")
+
+
+def test_rename_never_carries_over_another_spellings_token(tmp_path):
+    """rename receives the environment's recorded name, so a record under
+    another spelling was left by a deleted environment: the renamed one must
+    not inherit it."""
+    s = _settings(tmp_path)
+    team = s.teams["1"]
+    stale = env_tokens.create_or_get(team, "feature/x")
+    env_tokens.rename(team, "feature-x", "demo")
+    assert env_tokens.get(team, "demo") is None
+    assert env_tokens.resolve_token(s, stale) is None
+
+
+def test_rename_drops_a_stale_token_under_the_target_name(tmp_path):
+    s = _settings(tmp_path)
+    team = s.teams["1"]
+    stale = env_tokens.create_or_get(team, "feature/x")
+    token = env_tokens.create_or_get(team, "tmp")
+    env_tokens.rename(team, "tmp", "feature-x")
+    assert env_tokens.resolve_token(s, stale) is None
+    assert env_tokens.resolve_token(s, token) == ("1", "feature-x")
+
+
+def test_delete_environment_under_another_spelling_revokes_credentials(tmp_path):
+    """End to end: with its container already gone there is no recorded name
+    to insist on, so 'feature-x' deletes the workspace and database of
+    'feature/x' and must revoke its MCP token and share secret too."""
+    import dataclasses
+    from unittest.mock import MagicMock, patch
+
+    import docker
+    from oduflow import env_share
+    from oduflow.docker_ops import env_ops
+    from oduflow.naming import get_workspace_path
+
+    s = _settings(tmp_path)
+    # Without a port registry path release_port would lock "" + ".lock" in
+    # the working directory.
+    team = dataclasses.replace(
+        s.teams["1"], port_registry_path=str(tmp_path / "team_1" / "ports.json")
+    )
+    token = env_tokens.create_or_get(team, "feature/x")
+    secret = env_share.create_or_get(team, "feature/x")
+    os.makedirs(get_workspace_path("feature/x", team.workspaces_dir))
+
+    client = MagicMock()
+    client.containers.get.side_effect = docker.errors.NotFound("nf")
+    client.containers.list.return_value = []
+
+    with (
+        patch.object(env_ops, "get_client", return_value=client),
+        patch.object(env_ops, "_agent_remove_env"),
+        patch.object(env_ops, "_exec_sql"),
+        patch.object(env_ops, "_drop_pg_role"),
+    ):
+        env_ops.delete_environment(s, team, "feature-x")
+
+    assert not os.path.exists(get_workspace_path("feature/x", team.workspaces_dir))
+    assert env_tokens.resolve_token(s, token) is None
+    assert not env_share.verify(team, "feature/x", secret)
+
+
 def test_recreate_keeps_token(tmp_path):
     """create_or_get after a preserved delete returns the original token."""
     s = _settings(tmp_path)

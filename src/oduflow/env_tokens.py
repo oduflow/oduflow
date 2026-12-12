@@ -19,9 +19,15 @@ is inert.
 
 Lifecycle: minted at environment create, carried across recreate and rename,
 revoked on delete. So an MCP client configured once keeps working for as long
-as an environment of that name exists. The file holds credentials, so it is
-written 0600, with the same concurrency discipline as the sibling registries
-(per-path thread mutex + flock, unique temp file per write).
+as an environment of that name exists. Records are keyed by the spelling the
+environment was created under, but ``feature/x`` and ``feature-x`` address
+the same environment (``naming.env_key``): revoke and rename act on every
+spelling, so deleting through one spelling cannot leave a token minted under
+another to authenticate against the next environment of that name.
+
+The file holds credentials, so it is written 0600, with the same concurrency
+discipline as the sibling registries (per-path thread mutex + flock, unique
+temp file per write).
 
 ``resolve_token`` maps an incoming token to a ``(team_id, env_name)`` pair:
 
@@ -47,6 +53,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any, Callable, Iterator
 
+from oduflow.naming import same_env_names
 from oduflow.settings import Settings, TeamSettings, secret_matches
 
 logger = logging.getLogger("oduflow")
@@ -196,12 +203,16 @@ def adopt(team: TeamSettings, env_name: str, token: str) -> None:
 
 
 def revoke(team: TeamSettings, env_name: str) -> bool:
-    """Drop the token record. Returns whether the environment had one."""
+    """Drop the token record under any spelling of the name. Returns whether
+    the environment had one."""
     removed = False
 
     def fn(records: dict[str, dict[str, Any]]) -> bool:
         nonlocal removed
-        removed = records.pop(env_name, None) is not None
+        names = same_env_names(records, env_name)
+        for name in names:
+            del records[name]
+        removed = bool(names)
         return removed
 
     _mutate(team, fn)
@@ -221,11 +232,17 @@ def rename(team: TeamSettings, old_name: str, new_name: str) -> None:
     changes with the name, but the Bearer credential stays valid."""
 
     def fn(records: dict[str, dict[str, Any]]) -> bool:
+        # Callers pass the environment's recorded name (update_environment
+        # refuses any other spelling), so a record under another spelling of
+        # either name is a deleted environment's: drop it, never carry it over.
         record = records.pop(old_name, None)
-        if record is None:
-            return False
-        records[new_name] = record
-        return True
+        stale = set(same_env_names(records, old_name))
+        stale |= set(same_env_names(records, new_name))
+        for name in stale:
+            del records[name]
+        if record is not None:
+            records[new_name] = record
+        return record is not None or bool(stale)
 
     try:
         _mutate(team, fn)

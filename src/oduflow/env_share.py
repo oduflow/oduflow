@@ -39,6 +39,7 @@ from urllib.parse import quote
 from starlette.requests import Request
 
 from oduflow import ui_scope
+from oduflow.naming import same_env_names
 from oduflow.request_origin import request_origin
 from oduflow.settings import Settings, TeamSettings, secret_matches
 
@@ -194,12 +195,17 @@ def rotate(team: TeamSettings, env_name: str) -> str:
 
 
 def revoke(team: TeamSettings, env_name: str) -> bool:
-    """Drop the share record. Returns whether the environment was shared."""
+    """Drop the share record under any spelling of the name (``feature/x`` and
+    ``feature-x`` address one environment, see ``naming.env_key``). Returns
+    whether the environment was shared."""
     removed = False
 
     def fn(records: dict[str, dict[str, Any]]) -> bool:
         nonlocal removed
-        removed = records.pop(env_name, None) is not None
+        names = same_env_names(records, env_name)
+        for name in names:
+            del records[name]
+        removed = bool(names)
         return removed
 
     _mutate(team, fn)
@@ -230,11 +236,17 @@ def rename(team: TeamSettings, old_name: str, new_name: str) -> None:
     valid."""
 
     def fn(records: dict[str, dict[str, Any]]) -> bool:
+        # Callers pass the environment's recorded name (update_environment
+        # refuses any other spelling), so a record under another spelling of
+        # either name is a deleted environment's: drop it, never carry it over.
         record = records.pop(old_name, None)
-        if record is None:
-            return False
-        records[new_name] = record
-        return True
+        stale = set(same_env_names(records, old_name))
+        stale |= set(same_env_names(records, new_name))
+        for name in stale:
+            del records[name]
+        if record is not None:
+            records[new_name] = record
+        return record is not None or bool(stale)
 
     try:
         _mutate(team, fn)
