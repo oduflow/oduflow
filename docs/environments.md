@@ -121,9 +121,11 @@ For private repos, store an access token first:
 oduflow call setup_repo_auth '{"repo_url": "https://github.com/owner/private-repo.git", "token": "ghp_..."}'
 ```
 
-The token is stored in the team's git credential store, keyed by host, so one
-token covers every repository on that host. `create_environment` then uses the
-plain URL without credentials. The legacy inline form
+The command checks repository access and stores the token for the team.
+A public repository can allow anonymous access, so the token status stays
+`unverified`. To [verify the token with the provider](security.md#managing-credentials-via-mcp),
+pass `host` without `repo_url`. Use the plain URL with `create_environment`.
+The legacy inline form
 `oduflow call setup_repo_auth https://user:PAT@github.com/owner/private-repo.git`
 still works.
 
@@ -644,6 +646,7 @@ After `git pull --rebase`, Oduflow compares `HEAD` before and after, then classi
 |---|---|---|
 | `__manifest__.py` (new module) | No previous manifest exists | **Install** the module |
 | `__manifest__.py` (version changed) | `version` key differs | **Upgrade** the module |
+| `__manifest__.py` (dependencies changed) | `depends` list differs | **Upgrade** the module |
 | `__manifest__.py` (data/assets/demo/qweb changed) | File lists in manifest changed | **Upgrade** the module |
 | `*.py` with `fields.*` changes | Field definitions added/removed/modified | **Upgrade** the module |
 | `*.py` (no field changes) | Business logic change | **Restart** the container |

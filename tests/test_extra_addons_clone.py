@@ -425,6 +425,36 @@ class TestListRemoteBranches:
 
 
 class TestSharedCheckoutCache:
+    @pytest.mark.parametrize("failure", ["timeout", "error", "invalid"])
+    def test_failed_head_inspection_preserves_mounted_checkout(
+        self, team, tmp_path, failure
+    ):
+        from oduflow.errors import PrerequisiteNotMetError
+
+        register_extra_repo(team, "enterprise", _make_git_source(tmp_path))
+        first = ensure_shared_checkout(team, "enterprise", "18.0")
+        path = Path(first["path"])
+        inode = path.stat().st_ino
+        real_run = subprocess.run
+
+        def inspect(args, **kwargs):
+            if args[-1] == "HEAD^{commit}":
+                if failure == "timeout":
+                    raise subprocess.TimeoutExpired(args, 10)
+                if failure == "error":
+                    raise subprocess.CalledProcessError(1, args)
+                return subprocess.CompletedProcess(args, 0, stdout="invalid")
+            return real_run(args, **kwargs)
+
+        with (
+            patch("oduflow.extra_addons.subprocess.run", side_effect=inspect),
+            pytest.raises(PrerequisiteNotMetError, match="Could not verify"),
+        ):
+            ensure_shared_checkout(team, "enterprise", "18.0")
+        assert path.stat().st_ino == inode
+        assert (path / "sale_enterprise" / "__manifest__.py").is_file()
+        assert ensure_shared_checkout(team, "enterprise", "18.0")["path"] == str(path)
+
     def test_same_revision_reuses_one_checkout(self, team, tmp_path):
         url = _make_git_source(tmp_path)
         register_extra_repo(team, "enterprise", url)
@@ -504,6 +534,20 @@ class TestSharedCheckoutCache:
         assert not (tmp_path / "data" / "shared_repos" / "enterprise").exists()
         assert not os.path.exists(checkout["path"])
 
+    def test_delete_protects_production_without_a_container(self, team, tmp_path):
+        from oduflow import production_registry
+        from oduflow.errors import ConflictError
+
+        register_extra_repo(team, "enterprise", _make_git_source(tmp_path))
+        checkout = ensure_shared_checkout(team, "enterprise", "18.0")
+        production_registry.create_production(
+            team, "erp", {"extra_addons": {"enterprise": "18.0"}}
+        )
+        with _no_containers(), pytest.raises(ConflictError, match="production erp"):
+            delete_extra_repo(Settings(), team, "enterprise")
+        assert Path(team.shared_repos_dir, "enterprise").is_dir()
+        assert Path(checkout["path"]).is_dir()
+
 
 def test_failed_track_branch_does_not_break_subsequent_updates(team, tmp_path):
     from oduflow.errors import NotFoundError
@@ -578,6 +622,19 @@ class TestTrackBranches:
 
 
 class TestUntrackBranch:
+    def test_failed_cleanup_is_not_reported_as_removed(self, team, tmp_path):
+        register_extra_repo(team, "enterprise", _make_git_source(tmp_path))
+        checkout = ensure_shared_checkout(team, "enterprise", "18.0")
+        _age_checkouts(team)
+        with (
+            _no_containers(),
+            patch("oduflow.extra_addons.shutil.rmtree") as remove,
+        ):
+            result = untrack_branch(Settings(), team, "enterprise", "18.0")
+        assert remove.called
+        assert Path(remove.call_args.args[0]).is_dir()
+        assert checkout["revision"] not in result["removed_checkouts"]
+
     def test_removes_branch_and_its_unused_checkout(self, team, tmp_path):
         url = _make_git_source(tmp_path)
         register_extra_repo(team, "enterprise", url, branches=["18.0", "main"])

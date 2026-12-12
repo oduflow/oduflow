@@ -65,6 +65,52 @@ class TestMCPBootstrapInstructions:
         assert 'odoo:18.0 means version="18"' in instructions
 
 
+@pytest.mark.parametrize(
+    ("arguments", "provider", "status", "detail"),
+    [
+        (
+            {"host": "github.com", "token": "private-token"},
+            "valid",
+            "authenticated",
+            "provider verified",
+        ),
+        (
+            {"host": "git.example.com", "token": "private-token"},
+            "unknown",
+            "unverified",
+            "verification was unavailable",
+        ),
+        (
+            {"repo_url": "https://github.com/org/repo.git", "token": "private-token"},
+            None,
+            "unverified",
+            "Repository accessible",
+        ),
+        (
+            {"repo_url": "https://user:private-token@github.com/org/repo.git"},
+            None,
+            "unverified",
+            "Repository accessible",
+        ),
+    ],
+)
+def test_setup_repo_auth_reports_only_confirmed_access(
+    arguments, provider, status, detail
+):
+    with (
+        patch("oduflow.url_safety.assert_allowed_host"),
+        patch("oduflow.git_ops._check_token_with_provider", return_value=provider),
+        patch("oduflow.git_ops._verify_repo_access"),
+        patch("oduflow.git_ops._store_git_credentials"),
+        patch("oduflow.docker_ops.env_ops.refresh_agent_credentials") as refresh,
+    ):
+        result = _call_tool("setup_repo_auth", **arguments)
+    refresh.assert_called_once_with(TEST_SETTINGS, TEST_TEAM)
+    assert f"Status: {status}" in result
+    assert detail in result
+    assert "private-token" not in result
+
+
 class TestCLIInitDestroy:
     def test_cli_transport_short_flag_starts_http(self, tmp_path, monkeypatch):
         from oduflow import server

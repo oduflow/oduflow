@@ -20,7 +20,7 @@ def _trace(msg: str, *args: object) -> None:
         logger.info("[TRACE] " + msg, *args)
 
 
-MANIFEST_KEYS_WITH_FILES = ("data", "demo", "assets", "qweb")
+MANIFEST_UPGRADE_KEYS = ("data", "demo", "assets", "qweb", "depends")
 RESTART_REQUIRED_PATHS = {".oduflow/odoo.conf"}
 
 # Dependency descriptors Oduflow can read into the container. A change to the
@@ -36,7 +36,6 @@ DEP_FILE_PATHS = {
     ".oduflow/apt_packages.txt",
 }
 
-_FIELD_RE = re.compile(r"^\s*\w+\s*=\s*fields\..*", re.MULTILINE)
 _VIEW_TAG_RE = re.compile(r"<(tree|list|form)\b([^>]*)/?>")
 
 
@@ -65,12 +64,38 @@ def _get_module_name(file_path: str, repo_path: str = "") -> str | None:
 
 
 def _extract_field_lines(source: str) -> set[str]:
-    """Return the set of normalised field-definition lines from Python source."""
-    lines = set()
-    for match in _FIELD_RE.finditer(source):
-        line = match.group(0)
-        lines.add(re.sub(r"\s+", " ", line).strip())
-    return lines
+    """Compare complete field assignments, ignoring comments and formatting."""
+    if "fields" not in source:
+        return set()
+    definitions: set[str] = set()
+
+    def collect(node: ast.AST, scope: str = "") -> None:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            # A local variable (e.g. fields.Command(...)) isn't a model field.
+            return
+        if isinstance(node, ast.ClassDef):
+            # Two models in one file can declare an otherwise identical field.
+            scope += node.name + "."
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+            value = node.value
+            if (
+                isinstance(value, ast.Call)
+                and isinstance(value.func, ast.Attribute)
+                and isinstance(value.func.value, ast.Name)
+                and value.func.value.id == "fields"
+            ):
+                definitions.add(scope + ast.unparse(node))
+            return
+        for child in ast.iter_child_nodes(node):
+            collect(child, scope)
+
+    try:
+        collect(ast.parse(source))
+    except (SyntaxError, ValueError, RecursionError):
+        # The checkout may use newer Python syntax than this server. Compare
+        # conservatively rather than overlooking a possible schema change.
+        return {source.strip()}
+    return definitions
 
 
 def _check_field_changes(
@@ -101,9 +126,8 @@ def _check_field_changes(
     new_fields = _extract_field_lines(new_source)
 
     if old_fields != new_fields:
-        diff = (new_fields - old_fields) | (old_fields - new_fields)
-        logger.info("Field definitions changed in %s: %s", py_rel_path, diff)
-        _trace("_check_field_changes(%s) -> CHANGED: %s", py_rel_path, diff)
+        logger.info("Field definitions changed in %s", py_rel_path)
+        _trace("_check_field_changes(%s) -> CHANGED", py_rel_path)
         return True
     _trace("_check_field_changes(%s) -> no change", py_rel_path)
     return False
@@ -446,7 +470,7 @@ def _check_manifest_changes(
         )
         return "upgrade"
 
-    for key in MANIFEST_KEYS_WITH_FILES:
+    for key in MANIFEST_UPGRADE_KEYS:
         old_val = old_manifest.get(key, [])
         new_val = new_manifest.get(key, [])
         if old_val != new_val:

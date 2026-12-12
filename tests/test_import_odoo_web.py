@@ -93,6 +93,9 @@ def test_detached_https_submodule_finalizes_strictly_and_resumes(tmp_path, old_r
     staging = Path(_stage_database(team))
     home = _home(tmp_path, with_filestore=False)
     checkout = _pinned_https_submodule(tmp_path, home)
+    # README is tracked despite the ignore rule. The local credential is not.
+    (checkout / ".gitignore").write_text("README.txt\n.env\n")
+    (checkout / ".env").write_text("private")
     _addons_path(home, [checkout / "addons"])
     if old_remote:
         # A previous client announced the pinned checkout as a floating remote.
@@ -115,6 +118,8 @@ def test_detached_https_submodule_finalizes_strictly_and_resumes(tmp_path, old_r
     assert len(_uploaded(urls)) == 1
     assert not any("/addon-remote" in url for url in urls)
     _stage_shell_uploads(client, hdr, tmp_path / "first")
+    assert not (staging / "addons/vendor-pinned/.env").exists()
+    assert not (staging / "addons/vendor-pinned/.git").exists()
     assert (
         staging / "addons/vendor-pinned/README.txt"
     ).read_bytes() == b"pinned checkout"
@@ -145,6 +150,9 @@ def test_detached_https_submodule_finalizes_strictly_and_resumes(tmp_path, old_r
     assert result["template_db"] == "tdb"
     assert result["extra_addons"] == {"vendor-pinned": "18.0"}
     repo = Path(team.shared_repos_dir) / "vendor-pinned"
+    files = _git(repo, "ls-tree", "-r", "--name-only", "18.0").splitlines()
+    assert ".env" not in files
+    assert ".oduflow-tracked-ignored" not in files
     assert _git(repo, "show", "18.0:README.txt") == "pinned checkout"
     assert _git(repo, "show", "18.0:addons/app_x/__manifest__.py") == "{}"
 
@@ -173,7 +181,7 @@ def test_addon_name_collisions_preserve_both_staged_descriptors_and_files(
         (checkout / "odoo_module").mkdir(parents=True)
         (checkout / "odoo_module/__manifest__.py").write_text("{}")
         (checkout / "marker.txt").write_text(path)
-        (checkout / ".git").mkdir()
+        _git(checkout, "init", "-b", "18.0")
     if configured:
         _addons_path(home, [src / path for path in reversed(checkout_paths)])
     flags = (

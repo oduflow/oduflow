@@ -162,15 +162,13 @@ class TestValidateCredential:
             "invalid"
         )
 
-    def test_an_unknown_host_is_trusted_without_a_probe(self, tmp_path):
-        # There is no API to ask, so a stored credential is taken at face
-        # value rather than reported broken.
+    def test_an_unknown_host_stays_unverified_without_a_probe(self, tmp_path):
         path = tmp_path / "creds"
         path.write_text("https://ada:tok12345@git.internal\n")
 
         with patch("urllib.request.urlopen") as urlopen:
             assert git_ops.validate_credential("git.internal", "ada", str(path)) == (
-                "valid"
+                "unknown"
             )
         urlopen.assert_not_called()
 

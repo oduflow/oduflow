@@ -537,6 +537,37 @@ class TestClassifyChanges:
             assert result["action"] == "upgrade"
             assert "sale" in result["modules_to_upgrade"]
 
+    @pytest.mark.parametrize(
+        ("edit", "expected"),
+        [
+            ("store=True,", "upgrade"),
+            ("store=False,  # computed on read", "restart"),
+        ],
+    )
+    def test_multiline_field_parameters(self, tmp_path, edit, expected):
+        from unittest.mock import patch
+
+        old = textwrap.dedent("""\
+            class SaleOrder(models.Model):
+                amount = fields.Float(
+                    digits=(16, 2),
+                    compute='_compute_amount',
+                    store=False,
+                )
+        """)
+        module = tmp_path / "sale"
+        module.mkdir()
+        (module / "__manifest__.py").write_text("{'name': 'Sale'}")
+        (module / "sale.py").write_text(old.replace("store=False,", edit))
+        with patch("subprocess.run") as run:
+            run.return_value.stdout = old
+            result = classify_changes(["sale/sale.py"], str(tmp_path))
+
+        assert result["action"] == expected
+        assert result["modules_to_upgrade"] == (
+            ["sale"] if expected == "upgrade" else []
+        )
+
     def test_manifest_assets_change_with_base_ref(self, tmp_path):
         """Manifest change is detected when base_ref points to a commit
         several steps back (multi-commit pull scenario)."""
@@ -717,8 +748,25 @@ class TestExtractFieldLines:
     def test_no_spaces(self):
         source = "customer_code=fields.Char(string='Code')\n"
         assert _extract_field_lines(source) == {
-            "customer_code=fields.Char(string='Code')"
+            "customer_code = fields.Char(string='Code')"
         }
+
+    def test_identical_fields_in_distinct_models_remain_distinct(self):
+        source = (
+            "class A:\n    name = fields.Char()\nclass B:\n    name = fields.Char()"
+        )
+        assert len(_extract_field_lines(source)) == 2
+
+    def test_reformatting_and_comments_preserve_field_definition(self):
+        multiline = "code = fields.Char(\n    string='Code',  # Label\n)\n"
+        assert _extract_field_lines(multiline) == _extract_field_lines(
+            'code=fields.Char(string="Code")'
+        )
+
+    def test_unparseable_python_still_detects_possible_field_change(self):
+        old = "class Incomplete:\n    code = fields.Char(\n        store=False,\n"
+        new = old.replace("False", "True")
+        assert _extract_field_lines(old) != _extract_field_lines(new)
 
     def test_many2one(self):
         source = "    partner_id = fields.Many2one('res.partner')\n"
@@ -728,6 +776,10 @@ class TestExtractFieldLines:
 
     def test_no_fields(self):
         source = "def create(self, vals):\n    return super().create(vals)\n"
+        assert _extract_field_lines(source) == set()
+
+    def test_method_local_is_not_a_model_field(self):
+        source = "class A:\n    def prepare(self):\n        command = fields.Command()"
         assert _extract_field_lines(source) == set()
 
 
@@ -1098,6 +1150,19 @@ class TestManifestChangeDetection:
 
             assert result["action"] == "upgrade", key
             assert result["modules_to_upgrade"] == ["sale"], key
+
+    @pytest.mark.parametrize(
+        ("before", "after"),
+        [(["base"], ["base", "mail"]), (["base", "mail"], ["base"])],
+    )
+    def test_dependency_changes_without_version_bump(self, tmp_path, before, after):
+        manifest = {"name": "Sale", "version": "1.0", "depends": before}
+        rel = self._module(tmp_path, repr({**manifest, "depends": after}))
+        result = self._classify(tmp_path, rel, repr(manifest))
+
+        assert result["action"] == "upgrade"
+        assert result["modules_to_upgrade"] == ["sale"]
+        assert result["modules_to_install"] == []
 
     def test_cosmetic_manifest_edit_needs_no_action(self, tmp_path):
         rel = self._module(

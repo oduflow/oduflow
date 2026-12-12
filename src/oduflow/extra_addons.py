@@ -499,9 +499,10 @@ def create_local_repo(
 
     seed_env = _seed_commit_env()
 
-    def _git(args: list[str], timeout: int = 300) -> None:
+    def _git(args: list[str], timeout: int = 300, *, stdin: int | None = None) -> None:
         subprocess.run(
             args,
+            stdin=stdin,
             check=True,
             capture_output=True,
             text=True,
@@ -521,10 +522,24 @@ def create_local_repo(
                 continue
             src = os.path.join(source_dir, entry)
             dst = os.path.join(tmp, entry)
-            if os.path.isdir(src):
-                shutil.copytree(src, dst, symlinks=True)
+            if os.path.isdir(src) and not os.path.islink(src):
+                shutil.copytree(
+                    src, dst, symlinks=True, ignore=shutil.ignore_patterns(".git")
+                )
             else:
-                shutil.copy2(src, dst)
+                shutil.copy2(src, dst, follow_symlinks=False)
+        # import-odoo.sh records files that were already tracked despite
+        # matching ignore rules. Restore only these literal names to the
+        # index before normal staging, so ignored secrets stay untracked
+        # even with legacy uploads. update-index takes names, not pathspecs.
+        tracked = os.path.join(tmp, ".oduflow-tracked-ignored")
+        if os.path.isfile(tracked) and not os.path.islink(tracked):
+            with open(tracked, "rb") as stream:
+                os.unlink(tracked)
+                _git(
+                    ["git", "-C", tmp, "update-index", "--add", "-z", "--stdin"],
+                    stdin=stream.fileno(),
+                )
         _git(["git", "-C", tmp, "add", "-A"], timeout=120)
         _git(
             [
@@ -548,6 +563,9 @@ def create_local_repo(
     except subprocess.TimeoutExpired:
         shutil.rmtree(target, ignore_errors=True)
         raise ExternalCommandError("git (create local repo)", -1, "Seed timed out.")
+    except OSError:
+        shutil.rmtree(target, ignore_errors=True)
+        raise
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -681,12 +699,14 @@ def _managed_containers(settings: Settings, team: TeamSettings) -> list[Any]:
 def _extra_repo_consumers(
     settings: Settings, team: TeamSettings, name: str
 ) -> list[dict[str, str]]:
-    """Managed containers (running or stopped) that mount extra repo *name*.
+    """Managed containers and registered productions using extra repo *name*.
 
     Each entry names the consumer (environment branch label or container
     name), the repo branch it uses and the checkout revision it is pinned to;
     branch and revision are empty when the labels do not record them.
     """
+    from oduflow import production_registry
+
     consumers: list[dict[str, str]] = []
     for c in _managed_containers(settings, team):
         raw = c.labels.get("oduflow.extra_addons", "")
@@ -715,6 +735,20 @@ def _extra_repo_consumers(
                 "revision": revision if isinstance(revision, str) else "",
             }
         )
+    # A production still depends on the repo while its container is absent,
+    # for example during a deploy. Keep both records if their branches differ.
+    for prod_name, record in production_registry.list_productions(team).items():
+        extras = record.get("extra_addons") or {}
+        if not isinstance(extras, (dict, list)) or name not in extras:
+            continue
+        branch = extras.get(name) if isinstance(extras, dict) else ""
+        consumers.append(
+            {
+                "consumer": f"production {prod_name}",
+                "branch": branch if isinstance(branch, str) else "",
+                "revision": "",
+            }
+        )
     return consumers
 
 
@@ -733,14 +767,14 @@ def _delete_extra_repo_unlocked(
             f"Extra repo '{name}' is protected. Unprotect it before deleting."
         )
 
-    dependent = [c["consumer"] for c in _extra_repo_consumers(settings, team, name)]
+    dependent = {c["consumer"] for c in _extra_repo_consumers(settings, team, name)}
     if dependent:
         raise ConflictError(
             f"Cannot delete extra repo '{name}': used by environments: "
-            f"{', '.join(dependent)}"
+            f"{', '.join(sorted(dependent))}"
         )
 
-    # Containers are the dependency record, so there is a window this guard
+    # Containers record dev dependencies, so there is a window this guard
     # cannot see: create_environment materialises shared checkouts *before* its
     # container exists. A delete landing exactly there is accepted — the
     # in-flight create fails with a clear "not found" instead of every unrelated
@@ -1087,23 +1121,14 @@ def branch_usage(
     container is gone mid-deploy still counts.
     """
     validate_extra_repo_name(name)
-    return _branch_usage(team, name, _extra_repo_consumers(settings, team, name))
+    return _branch_usage(_extra_repo_consumers(settings, team, name))
 
 
-def _branch_usage(
-    team: TeamSettings, name: str, consumers: list[dict[str, str]]
-) -> dict[str, list[str]]:
-    from oduflow import production_registry
-
+def _branch_usage(consumers: list[dict[str, str]]) -> dict[str, list[str]]:
     usage: dict[str, set[str]] = {}
     for c in consumers:
         if c["branch"]:
             usage.setdefault(c["branch"], set()).add(c["consumer"])
-    for prod_name, record in production_registry.list_productions(team).items():
-        extras = record.get("extra_addons") or {}
-        branch = extras.get(name) if isinstance(extras, dict) else None
-        if isinstance(branch, str) and branch:
-            usage.setdefault(branch, set()).add(f"production {prod_name}")
     return {branch: sorted(consumers) for branch, consumers in usage.items()}
 
 
@@ -1506,7 +1531,7 @@ def untrack_branch(
                 f"Branch '{branch}' is not downloaded in extra repo '{name}'."
             )
         consumers = _extra_repo_consumers(settings, team, name)
-        users = _branch_usage(team, name, consumers).get(branch, [])
+        users = _branch_usage(consumers).get(branch, [])
         if users:
             raise ConflictError(
                 f"Cannot remove branch '{branch}' of extra repo '{name}': used by "
@@ -1549,7 +1574,7 @@ def untrack_branch(
         _forget_branch(path, branch)
         detached = _detach_unused_checkouts(team, name, path, pinned)
 
-    checkouts_size, _deleted = _delete_staged_checkouts(detached)
+    checkouts_size, deleted = _delete_staged_checkouts(detached)
 
     # gc guards against concurrent writers by itself (gc.pid, and the prune
     # grace period protects objects a parallel fetch has just written).
@@ -1570,7 +1595,7 @@ def untrack_branch(
         # The branch is already gone; a later gc reclaims the space.
         logger.warning("Extra repo '%s': git gc failed: %s", name, e)
 
-    removed_checkouts = [revision for revision, _holder in detached if revision]
+    removed_checkouts = [revision for revision, _holder in deleted if revision]
     freed = max(size_before - _dir_size_bytes(objects_dir), 0) + checkouts_size
     logger.info(
         "Extra repo '%s': removed branch '%s' (%d cached checkout(s), %d bytes freed)",
@@ -1857,11 +1882,18 @@ def ensure_shared_checkout(
         repo_cache_dir = os.path.join(team.shared_extra_checkouts_dir, repo_name)
         checkout_path = os.path.join(repo_cache_dir, revision)
 
-        existing_head = (
-            _checkout_head(checkout_path) if os.path.isdir(checkout_path) else ""
-        )
+        existing_head = ""
+        if os.path.lexists(checkout_path):
+            existing_head = _checkout_head(checkout_path)
+            if not existing_head:
+                # Other environments may still mount the checkout. Only a
+                # verified mismatch permits replacing an existing worktree.
+                raise PrerequisiteNotMetError(
+                    f"Could not verify shared checkout for '{repo_name}' at "
+                    f"{revision}. The existing checkout was left intact."
+                )
         if existing_head != revision:
-            if os.path.exists(checkout_path):
+            if existing_head:
                 _remove_worktree_unlocked(team, repo_name, checkout_path)
                 shutil.rmtree(checkout_path, ignore_errors=True)
             os.makedirs(repo_cache_dir, exist_ok=True)

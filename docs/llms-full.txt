@@ -2758,9 +2758,11 @@ For private repos, store an access token first:
 oduflow call setup_repo_auth '{"repo_url": "https://github.com/owner/private-repo.git", "token": "ghp_..."}'
 ```
 
-The token is stored in the team's git credential store, keyed by host, so one
-token covers every repository on that host. `create_environment` then uses the
-plain URL without credentials. The legacy inline form
+The command checks repository access and stores the token for the team.
+A public repository can allow anonymous access, so the token status stays
+`unverified`. To [verify the token with the provider](security.md#managing-credentials-via-mcp),
+pass `host` without `repo_url`. Use the plain URL with `create_environment`.
+The legacy inline form
 `oduflow call setup_repo_auth https://user:PAT@github.com/owner/private-repo.git`
 still works.
 
@@ -3281,6 +3283,7 @@ After `git pull --rebase`, Oduflow compares `HEAD` before and after, then classi
 |---|---|---|
 | `__manifest__.py` (new module) | No previous manifest exists | **Install** the module |
 | `__manifest__.py` (version changed) | `version` key differs | **Upgrade** the module |
+| `__manifest__.py` (dependencies changed) | `depends` list differs | **Upgrade** the module |
 | `__manifest__.py` (data/assets/demo/qweb changed) | File lists in manifest changed | **Upgrade** the module |
 | `*.py` with `fields.*` changes | Field definitions added/removed/modified | **Upgrade** the module |
 | `*.py` (no field changes) | Business logic change | **Restart** the container |
@@ -4314,9 +4317,12 @@ Point a GitHub webhook at `POST https://<server>/api/webhooks/github`
 the dashboard's Production tab, auto-generated with the first production.
 Requests are authenticated by their `X-Hub-Signature-256` HMAC.
 
-A push deploys only productions that match the repo + branch **and** have
-`auto_update` enabled (`set_production_auto_update`). Dev environments are
-never touched by webhooks. Failed webhook deploys roll back like any other.
+A push deploys only productions that match the repository and branch **and**
+have `auto_update` enabled (`set_production_auto_update`). GitHub.com repository
+paths are case-insensitive. Branch names are case-sensitive. Oduflow ignores
+branch deletions and rechecks the production settings after waiting for the
+deployment lock. Dev environments are never touched by webhooks. Failed
+webhook deploys roll back like any other.
 
 ## Backups
 
@@ -6893,7 +6899,7 @@ Scheduled sync uses system cron; these routes save configuration or queue reques
 | `POST` | `/api/templates/import/manifest` | Upload template metadata |
 | `POST` | `/api/templates/import/dump` | Stream the compressed SQL dump. Range uploads for dumps and addons use `offset` and `total` in bytes. Check `ok`, `received` and `complete` before advancing. Retries may overlap an identical partial range. |
 | `POST` | `/api/templates/import/filestore` | Upload one atomic filestore hash-directory archive |
-| `POST` | `/api/templates/import/addon` | Stream/chunk one private addon archive |
+| `POST` | `/api/templates/import/addon` | Upload a private addon archive in chunks. The bundled script excludes ignored untracked files and records tracked files that match ignore rules so Git can restore them. |
 | `POST` | `/api/templates/import/addon-remote` | Register an addon repo that the server can clone |
 | `POST` | `/api/templates/import/finalize` | Validate staged data and atomically publish the template. For full imports send `?expected_chunks=00,ab,checklist` with the complete comma-separated list, including resumed chunks. An empty list requires an empty filestore. Legacy clients that omit the list skip this check. `?without_filestore=1` (or `true`), sent by `--without-filestore`, or a token minted with `without_filestore` makes it database-only. An existing template keeps its filestore. The result includes `backup_datetime_utc`, `includes_filestore` and `filestore` (`imported`, `kept` or `none`). |
 | `GET` | `/import-odoo.sh` | Download the token-authenticated Odoo.sh import client |
@@ -6969,10 +6975,10 @@ supported because the cluster is not published on a host port.
 | `POST` | `/api/extra-repos/{name}/protect` | Protect from deletion |
 | `POST` | `/api/extra-repos/{name}/unprotect` | Remove protection |
 | `POST` | `/api/extra-repos/{name}/delete` | Delete the repository and unused cached revisions |
-| `GET` | `/api/credentials` | List stored credential identities (not secrets) |
-| `POST` | `/api/credentials/add` | Store an access token for a git host: body `token`, `host` (default `github.com`), optional `username`, optional `repo_url` to verify with `git ls-remote`; legacy body `repo_url` with inline `user:PAT@` |
+| `GET` | `/api/credentials` | List named credentials with masked tokens. Entries with an empty password are omitted. |
+| `POST` | `/api/credentials/add` | Store an access token for a git host: body `token`, `host` (default `github.com`), optional `username`, optional HTTPS `repo_url` to check repository access with `git ls-remote` (token stays `unverified`); legacy body `repo_url` with inline `user:PAT@` |
 | `POST` | `/api/credentials/delete` | Delete by body `host` and `username` |
-| `POST` | `/api/credentials/validate` | Validate by body `host` and `username` |
+| `POST` | `/api/credentials/validate` | Validate by body `host` and `username`. Returns `valid`, `invalid` or `unknown`. |
 | `GET` | `/api/ssh-key` | The team's SSH public key and fingerprint (only the public key is returned) |
 | `POST` | `/api/ssh-key/generate` | Create the team SSH key if absent; body `{"force": true}` regenerates it (the old key stops working) |
 | `GET` | `/api/secrets` | List team secret names, types (`value_type`) and timestamps; stored values are never returned by any endpoint |
@@ -9692,14 +9698,17 @@ request also reaches builds owned by a standalone CLI worker or a running
 
 ### `setup_repo_auth`
 
-Cache git credentials for a private git host. The token is stored in the team's
-git credential store and verified. Git matches credentials by host (and
-username), so **one entry covers every repository on that host**; afterwards
+Save a token in the team's Git credential store. Git matches credentials by
+host and username. Use a plain `https://` URL with
 [`create_environment`](#create_environment) and
-[`add_extra_repo`](#add_extra_repo) can clone with a plain `https://` URL.
+[`add_extra_repo`](#add_extra_repo).
 
-Access is verified with `git ls-remote` against `repo_url` when one is given,
-otherwise against the provider's API (GitHub, GitLab, Bitbucket).
+With `repo_url`, Oduflow checks repository access using `git ls-remote`.
+The token stays `unverified` because public repositories can allow anonymous
+access. To check a token with GitHub, GitLab or Bitbucket, pass `host` without
+`repo_url`. A successful provider check returns `authenticated`. If verification
+is unavailable, Oduflow saves the token as `unverified`. A rejected token or
+failed repository access check leaves the previous credential in place.
 
 Lock: team credential store.
 { .odu-tool-meta }
@@ -12298,7 +12307,7 @@ Private repository credentials are stored in the git credential store at `{team_
 ### Managing credentials via MCP
 
 ```bash
-# Store a personal access token for a git host (verified with git ls-remote against repo_url)
+# Check repository access with git ls-remote and save the token as unverified
 oduflow call setup_repo_auth '{"repo_url": "https://github.com/owner/private-repo.git", "token": "ghp_..."}'
 
 # Host only — verified against the provider API (GitHub, GitLab, Bitbucket)
@@ -12313,7 +12322,10 @@ single token covers every repository on that host. `username` is optional (it
 defaults to `x-access-token`; GitHub, GitLab and Azure DevOps accept any name
 with a token) and only has to be the real account name for Bitbucket app
 passwords. Use different usernames to keep several tokens for one host; storing
-again with the same username replaces the token.
+again with the same username replaces the token. If the provider rejects the
+token or the repository access check fails, the previous credential stays
+in place. A public repository may allow anonymous access. Only a successful
+provider API check returns `authenticated`.
 
 ### Managing credentials via REST API and Web Dashboard
 
@@ -12321,12 +12333,15 @@ The Web Dashboard and REST API provide full credential lifecycle management:
 
 | Action | REST API |
 |---|---|
-| **List** all stored credentials | `GET /api/credentials` |
+| **List** named credentials | `GET /api/credentials` |
 | **Add** a credential for a git host | `POST /api/credentials/add` (body: `token`, `host` = `github.com`, optional `username`, optional `repo_url` to verify against; legacy: `repo_url` with inline `user:PAT@`) |
 | **Delete** a stored credential | `POST /api/credentials/delete` (body: `host`, `username`) |
 | **Validate** a credential against the provider | `POST /api/credentials/validate` (body: `host`, `username`) |
 
-Validation checks the credential against the provider's API (GitHub, GitLab, Bitbucket). For other hosts, it reports `"valid"` if the credential exists. Tokens are always masked in API responses (e.g. `ghp_****`).
+Validation uses the provider API for GitHub, GitLab and Bitbucket. It returns
+`unknown` when no API is available or the check is inconclusive. The credential
+list masks tokens (e.g. `ghp_****`) and omits entries with an empty password
+because their username may itself be a token.
 
 ### SSH deploy key
 

@@ -802,6 +802,44 @@ def test_addon_fallback_uses_only_requested_checkouts(tmp_path, flags, expected)
     assert "NOT imported" not in proc.stdout
 
 
+def test_plain_addon_directory_respects_ignore_rules(tmp_path):
+    home = _home(tmp_path, with_filestore=False)
+    checkout = home / "src/enterprise"
+    (checkout / "app").mkdir(parents=True)
+    (checkout / "app/__manifest__.py").write_text("{}")
+    (checkout / ".gitignore").write_text(".env\n")
+    (checkout / ".env").write_text("private")
+
+    proc, urls = _run(tmp_path, home, "--without-filestore", "--with-enterprise")
+
+    assert proc.returncode == 0, proc.stderr
+    assert len(_uploaded(urls)) == 1
+    body = next(body for url, _, body in _calls(tmp_path) if "/addon?" in url)
+    with tarfile.open(fileobj=io.BytesIO(body)) as archive:
+        assert {member.name for member in archive if member.isfile()} == {
+            "enterprise/.gitignore",
+            "enterprise/app/__manifest__.py",
+        }
+
+
+@pytest.mark.parametrize("metadata", ["index", "config", "pointer"])
+def test_unreadable_git_metadata_aborts_addon_upload(tmp_path, metadata):
+    home = _home(tmp_path, with_filestore=False)
+    checkout = _git_repo(home / "src/enterprise", {"app/__manifest__.py": "{}"})
+    if metadata == "pointer":
+        (checkout / ".git").rename(tmp_path / "gitdir")
+        (checkout / ".git").write_text("gitdir: ../missing\n")
+    else:
+        (checkout / ".git" / metadata).write_bytes(b"[corrupt")
+
+    proc, urls = _run(tmp_path, home, "--without-filestore", "--with-enterprise")
+
+    assert proc.returncode != 0
+    assert not _uploaded(urls)
+    assert not any("/finalize" in url for url in urls)
+    assert not list(home.glob(".oduflow-addon-*.tar"))
+
+
 def test_missing_fallback_checkout_warns_and_imports_available_checkout(tmp_path):
     home = _home(tmp_path, with_filestore=False)
     (home / "src/themes").mkdir(parents=True)
@@ -848,7 +886,12 @@ def test_fallback_finds_extra_repos_among_user_submodules(tmp_path):
     (user / "my_module/__manifest__.py").write_text("{}")
     for repo in ("oca-web", "vendor/oca-tools", "docs-only"):
         (user / repo).mkdir(parents=True)
-        (user / repo / ".git").write_text("gitdir: ../.git/modules/x\n")
+        _git(
+            user / repo,
+            "init",
+            "--separate-git-dir",
+            str(tmp_path / (user / repo).name),
+        )
     for repo, module in (("oca-web", "web_x"), ("vendor/oca-tools", "tool_x")):
         (user / repo / module).mkdir()
         (user / repo / module / "__manifest__.py").write_text("{}")
@@ -913,8 +956,7 @@ def test_fallback_reports_uninitialized_submodule_and_imports_available_checkout
 
 def test_find_failure_reports_partial_discovery_after_finalize(tmp_path):
     home = _home(tmp_path, with_filestore=False)
-    repo = home / "src/user/available"
-    (repo / ".git").mkdir(parents=True)
+    repo = _git_repo(home / "src/user/available")
     (repo / "app").mkdir()
     (repo / "app/__manifest__.py").write_text("{}")
 

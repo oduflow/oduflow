@@ -5,6 +5,7 @@ import os
 import re
 import shlex
 import subprocess
+import tempfile
 from collections.abc import Callable
 from typing import Any
 from urllib.parse import ParseResult, quote, unquote, urlparse
@@ -85,13 +86,21 @@ def git_env_for_team(cred_file: str, ssh_dir: str = "") -> dict[str, str]:
     user's ambient identities/agent (a cross-team credential leak) or an
     interactive prompt.
     """
-    return {
+    env = {
         **_GIT_BASE_ENV,
-        **git_config_env(("credential.helper", f"store --file {cred_file}")),
+        # Helpers accumulate. Reset the system, user and repository helpers
+        # before letting Git read or approve this team's credentials.
+        **git_config_env(
+            ("credential.helper", ""),
+            ("credential.helper", f"store --file {shlex.quote(cred_file)}"),
+        ),
         "GIT_SSH_COMMAND": team_ssh_command(
             ssh_dir or os.path.join(os.path.dirname(cred_file), "ssh")
         ),
     }
+    # A parent Git command's -c options would be applied after GIT_CONFIG_COUNT.
+    env.pop("GIT_CONFIG_PARAMETERS", None)
+    return env
 
 
 class InvalidRepoURLError(FlowError):
@@ -369,15 +378,15 @@ def _store_git_credentials(
         raise InvalidRepoURLError("Invalid git credential fields.")
     # Don't trust the process umask for the dir holding the plaintext PAT store.
     os.makedirs(os.path.dirname(cred_file), mode=0o700, exist_ok=True)
-    env = git_env_for_team(cred_file)
-
     credential_input = f"protocol={protocol}\nhost={host}\nusername={username}\npassword={password}\n\n"
+    # Invoke the store directly so a failed write is reported to the caller.
+    # 'git credential approve' can succeed even when a helper fails.
     subprocess.run(
-        ["git", "credential", "approve"],
+        ["git", "credential-store", "--file", cred_file, "store"],
         input=credential_input.encode(),
         check=True,
         capture_output=True,
-        env=env,
+        env=git_env_for_team(cred_file),
     )
     # git's store helper defaults the file to 0600, but enforce it explicitly as
     # defense-in-depth (and to harden a pre-existing file created under a laxer umask).
@@ -385,9 +394,6 @@ def _store_git_credentials(
         os.chmod(cred_file, 0o600)
     except OSError:
         pass
-    # A few providers accept token-as-username URLs. Never log this field: the
-    # caller cannot reliably distinguish an account name from a secret.
-    logger.info("Git credentials stored for host=%s", host)
 
 
 def extract_and_store_inline_credentials(
@@ -454,11 +460,11 @@ def normalize_credential_host(raw_host: str) -> str:
         parsed = urlparse(candidate)
         hostname = parsed.hostname
         host_key = _credential_host(parsed)  # ValueError for a non-numeric port
-    except ValueError as e:
-        raise InvalidRepoURLError(f"Invalid git host {raw!r}: {e}")
+    except ValueError:
+        raise InvalidRepoURLError("Invalid git host or port.") from None
     if parsed.scheme not in ("https", "http") or not hostname:
         raise InvalidRepoURLError(
-            f"Invalid git host {raw!r}: use a hostname such as github.com"
+            "Invalid git host. Use a hostname such as github.com."
         )
     if parsed.username or parsed.password:
         raise InvalidRepoURLError(
@@ -471,17 +477,27 @@ def normalize_credential_host(raw_host: str) -> str:
     return host_key
 
 
-def _verify_repo_access(clean_url: str, cred_file: str) -> None:
-    """Run ``git ls-remote`` with the team credential store; raise on failure."""
-    env = git_env_for_team(cred_file)
+def _verify_repo_access(
+    clean_url: str, host: str, username: str, password: str
+) -> None:
+    """Test access with only the candidate credential, leaving the team store intact.
+
+    On authentication failure Git may erase a rejected credential. A public
+    repository can also be accessed without using any credentials at all.
+    """
     try:
-        subprocess.run(
-            ["git", "ls-remote", "--heads", clean_url],
-            check=True,
-            capture_output=True,
-            timeout=30,
-            env=env,
-        )
+        with tempfile.TemporaryDirectory(prefix="oduflow-git-") as directory:
+            candidate = os.path.join(directory, "credentials")
+            _store_git_credentials(
+                host, username, password, candidate, protocol=urlparse(clean_url).scheme
+            )
+            subprocess.run(
+                ["git", "ls-remote", "--heads", clean_url],
+                check=True,
+                capture_output=True,
+                timeout=30,
+                env=git_env_for_team(candidate),
+            )
     except subprocess.CalledProcessError as e:
         error_msg = redact_url_credentials(
             e.stderr.decode("utf-8") if e.stderr else str(e)
@@ -489,7 +505,7 @@ def _verify_repo_access(clean_url: str, cred_file: str) -> None:
         raise ExternalCommandError(
             "git ls-remote (auth test)",
             e.returncode,
-            f"Credentials saved but access check failed: {error_msg}",
+            f"Access check failed. No credentials were changed. {error_msg}",
         )
     except subprocess.TimeoutExpired:
         raise ExternalCommandError(
@@ -515,11 +531,9 @@ def store_credential(
     :data:`DEFAULT_TOKEN_USERNAME` and only has to be a real account name for
     providers that require it (Bitbucket app passwords).
 
-    Verification: when *verify_repo_url* is given, ``git ls-remote`` must
-    succeed against it with the stored credential (the URL must live on
-    *host*). Otherwise the token is checked against the provider's API for the
-    hosts :func:`validate_credential` knows about; unknown hosts are stored
-    as ``"unverified"``.
+    When *verify_repo_url* is given, require repository access before saving.
+    This leaves the token unverified because public repositories can allow
+    anonymous requests. Otherwise ask the provider's API when available.
 
     Returns ``{"host", "username", "status"}`` where *status* is
     ``"authenticated"`` or ``"unverified"``.
@@ -528,10 +542,10 @@ def store_credential(
     token = (token or "").strip()
     if not token:
         raise InvalidRepoURLError("Access token is required.")
-    if "\n" in token or "\r" in token:
+    if any(c in token for c in "\n\r\x00"):
         raise InvalidRepoURLError("Access token must be a single line.")
     username = (username or "").strip() or DEFAULT_TOKEN_USERNAME
-    if "\n" in username or "\r" in username or "@" in username or ":" in username:
+    if any(c in username for c in "\n\r\x00@:"):
         raise InvalidRepoURLError("Username must not contain ':', '@' or line breaks.")
 
     clean_verify_url = ""
@@ -539,7 +553,7 @@ def store_credential(
         # HTTPS only: the stored token is an HTTPS credential. An SSH verify
         # URL would make ls-remote authenticate with the team deploy key, so
         # a dead token would still be reported "authenticated".
-        if urlparse(verify_repo_url.strip()).scheme not in ("https", "http"):
+        if urlparse(verify_repo_url.strip()).scheme != "https":
             raise InvalidRepoURLError(
                 "verify_repo_url must be an HTTPS URL — the token is used "
                 "over HTTPS; SSH remotes authenticate with the team deploy "
@@ -560,18 +574,12 @@ def store_credential(
 
     assert_allowed_host(urlparse(f"https://{host_key}").hostname, allow_private=True)
 
-    _store_git_credentials(host_key, username, token, cred_file)
-
     if clean_verify_url:
-        _verify_repo_access(clean_verify_url, cred_file)
-        status = "authenticated"
+        _verify_repo_access(clean_verify_url, host_key, username, token)
+        status = "unverified"
     else:
         api_status = _check_token_with_provider(host_key, username, token)
         if api_status == "invalid":
-            # A definite 401/403 from the provider: the token itself is bad, so
-            # do not leave it in the store (unlike a failed ls-remote, where the
-            # repository URL rather than the token may be at fault).
-            delete_credential(host_key, username, cred_file)
             raise ExternalCommandError(
                 f"{host_key} API (auth test)",
                 1,
@@ -579,6 +587,7 @@ def store_credential(
             )
         status = "authenticated" if api_status == "valid" else "unverified"
 
+    _store_git_credentials(host_key, username, token, cred_file)
     logger.info("Credential stored for host=%s status=%s", host_key, status)
     return {"host": host_key, "username": username, "status": status}
 
@@ -593,15 +602,14 @@ def setup_repo_auth(repo_url: str, cred_file: str) -> dict[str, str]:
     # host). Internal RFC1918 git servers stay allowed (allow_private=True).
     from oduflow.url_safety import assert_allowed_host
 
-    assert_allowed_host(host, allow_private=True)
+    parsed = urlparse(repo_url)
+    assert_allowed_host(parsed.hostname, allow_private=True)
 
-    _store_git_credentials(
-        host, username, password, cred_file, protocol=urlparse(repo_url).scheme
-    )
-    _verify_repo_access(clean_url, cred_file)
+    _verify_repo_access(clean_url, host, username, password)
+    _store_git_credentials(host, username, password, cred_file, protocol=parsed.scheme)
 
-    logger.info("Repo auth verified for %s", clean_url)
-    return {"repo_url": clean_url, "host": host, "status": "authenticated"}
+    logger.info("Repository accessible on host=%s", host)
+    return {"repo_url": clean_url, "host": host, "status": "unverified"}
 
 
 def inject_credential_user(repo_url: str, git_user: str) -> str:
@@ -620,6 +628,23 @@ def inject_credential_user(repo_url: str, git_user: str) -> str:
     return parsed._replace(netloc=netloc).geturl()
 
 
+def _named_credential(line: str) -> tuple[str, str, str] | None:
+    """Return a credential whose username can safely identify a dashboard row."""
+    try:
+        parsed = urlparse(line.strip())
+    except ValueError:
+        return None
+    # A missing or empty password means the username itself may be a
+    # token. Keep it usable through Git's host lookup, never as a public
+    # username in the dashboard or a repository selector.
+    if not parsed.hostname or not parsed.username or not parsed.password:
+        return None
+    # Git's store percent-encodes the host's port separator as well as
+    # special characters in the user and password fields.
+    host = unquote(parsed.netloc.rsplit("@", 1)[-1]).lower()
+    return host, unquote(parsed.username), unquote(parsed.password)
+
+
 def list_credentials(cred_file: str) -> list[dict[str, Any]]:
     if not os.path.exists(cred_file):
         return []
@@ -627,22 +652,15 @@ def list_credentials(cred_file: str) -> list[dict[str, Any]]:
     results = []
     with open(cred_file, "r") as f:
         for line in f:
-            line = line.strip()
-            if not line:
+            credential = _named_credential(line)
+            if credential is None:
                 continue
-            try:
-                parsed = urlparse(line)
-            except Exception:
-                continue
-            if not parsed.hostname or not parsed.username:
-                continue
+            host, username, token = credential
             results.append(
                 {
-                    "host": parsed.hostname,
-                    "username": parsed.username,
-                    "token_masked": (parsed.password or "")[:4] + "****"
-                    if parsed.password and len(parsed.password) > 4
-                    else "****",
+                    "host": host,
+                    "username": username,
+                    "token_masked": token[:4] + "****" if len(token) > 4 else "****",
                 }
             )
     return results
@@ -698,23 +716,14 @@ def validate_credential(host: str, username: str, cred_file: str) -> str:
     token = None
     with open(cred_file, "r") as f:
         for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                parsed = urlparse(line)
-            except Exception:
-                continue
-            if parsed.hostname == host and parsed.username == username:
-                token = parsed.password
+            credential = _named_credential(line)
+            if credential and credential[:2] == (host, username):
+                token = credential[2]
                 break
 
     if not token:
         return "invalid"
 
-    if host not in _PROVIDER_API_URLS:
-        # No API to ask: the credential exists, report it as valid.
-        return "valid"
     return _check_token_with_provider(host, username, token)
 
 
@@ -728,15 +737,8 @@ def delete_credential(host: str, username: str, cred_file: str) -> bool:
     new_lines = []
     removed = False
     for line in lines:
-        stripped = line.strip()
-        if not stripped:
-            continue
-        try:
-            parsed = urlparse(stripped)
-        except Exception:
-            new_lines.append(line)
-            continue
-        if parsed.hostname == host and parsed.username == username:
+        credential = _named_credential(line)
+        if credential and credential[:2] == (host, username):
             removed = True
             continue
         new_lines.append(line)
@@ -744,7 +746,7 @@ def delete_credential(host: str, username: str, cred_file: str) -> bool:
     if removed:
         with open(cred_file, "w") as f:
             f.writelines(new_lines)
-        logger.info("Credential deleted for host=%s user=%s", host, username)
+        logger.info("Credential deleted for host=%s", host)
 
     return removed
 

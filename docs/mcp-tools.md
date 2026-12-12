@@ -2627,14 +2627,17 @@ request also reaches builds owned by a standalone CLI worker or a running
 
 ### `setup_repo_auth`
 
-Cache git credentials for a private git host. The token is stored in the team's
-git credential store and verified. Git matches credentials by host (and
-username), so **one entry covers every repository on that host**; afterwards
+Save a token in the team's Git credential store. Git matches credentials by
+host and username. Use a plain `https://` URL with
 [`create_environment`](#create_environment) and
-[`add_extra_repo`](#add_extra_repo) can clone with a plain `https://` URL.
+[`add_extra_repo`](#add_extra_repo).
 
-Access is verified with `git ls-remote` against `repo_url` when one is given,
-otherwise against the provider's API (GitHub, GitLab, Bitbucket).
+With `repo_url`, Oduflow checks repository access using `git ls-remote`.
+The token stays `unverified` because public repositories can allow anonymous
+access. To check a token with GitHub, GitLab or Bitbucket, pass `host` without
+`repo_url`. A successful provider check returns `authenticated`. If verification
+is unavailable, Oduflow saves the token as `unverified`. A rejected token or
+failed repository access check leaves the previous credential in place.
 
 Lock: team credential store.
 { .odu-tool-meta }
