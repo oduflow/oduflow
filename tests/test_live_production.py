@@ -28,6 +28,7 @@ from oduflow import (
     backup_ops,
     backup_scheduler,
     chunkstore,
+    git_ops,
     postgres_migration,
     production_registry,
     s3_client,
@@ -47,6 +48,7 @@ pytestmark = pytest.mark.integration
 NAME = "erp"
 DOMAIN = "erp.example.test"
 IMAGE = "odoo:19.0"
+REPO_URL = "https://192.0.2.1/production-fixture.git"
 PROD = prod_env_name(NAME)
 SEAWEEDFS = "chrislusf/seaweedfs:3.80"
 
@@ -73,7 +75,7 @@ def _commit(repo, message):
 
 
 @pytest.fixture
-def repo(tmp_path):
+def repo(tmp_path, monkeypatch):
     origin = tmp_path / "origin"
     addon = origin / "live_probe"
     addon.mkdir(parents=True)
@@ -92,6 +94,14 @@ def repo(tmp_path):
     )
     (addon / "probe.xml").write_text("<odoo/>\n")
     _commit(origin, "Initial working addon")
+    # Exercise the supported HTTPS entry point and real Git checkouts without
+    # involving an external server. Only this fixture's URL is redirected.
+    config = str(tmp_path / "gitconfig")
+    _git(
+        origin, "config", "--file", config, f"url.{origin.as_uri()}.insteadOf", REPO_URL
+    )
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", config)
+    monkeypatch.setitem(git_ops._GIT_BASE_ENV, "GIT_CONFIG_GLOBAL", config)
     return origin
 
 
@@ -115,7 +125,7 @@ def production_settings(live_environment, repo):
         prod_workers_cap=2,
         # The optional OduMCP connector is not part of these data contracts.
         # Missing series follows the normal warning path without fetching GitHub.
-        prod_odumcp_repo_url=repo.as_uri(),
+        prod_odumcp_repo_url=REPO_URL,
     )
     try:
         yield settings, team
@@ -218,7 +228,7 @@ def _create(settings, team, repo, source=None):
         settings,
         team,
         NAME,
-        "" if source else repo.as_uri(),
+        "" if source else REPO_URL,
         "" if source else "main",
         DOMAIN,
         "" if source else IMAGE,
@@ -329,9 +339,7 @@ print('FILE=' + row.store_fname + ' BYTES=' + row.raw.hex())
 def test_promotion_copy_and_lifecycle(production_settings, repo):
     settings, team = production_settings
     system_ops.init_system(settings)
-    env_ops.create_environment(
-        settings, team, "main", repo.as_uri(), IMAGE, env_name="dev"
-    )
+    env_ops.create_environment(settings, team, "main", REPO_URL, IMAGE, env_name="dev")
     _attachment(settings, team, "dev", b"source", write=True)
     info = _create(settings, team, repo, source="dev")
     _attachment(settings, team, PROD, b"source")
@@ -351,7 +359,7 @@ def test_promotion_copy_and_lifecycle(production_settings, repo):
         settings,
         team,
         "main",
-        repo.as_uri(),
+        REPO_URL,
         IMAGE,
         env_name="copy",
         template_name="prod-erp",
@@ -609,9 +617,7 @@ def test_s3_template_import_archive_and_prefix(backed_up_settings, repo, tmp_pat
     settings, team = backed_up_settings
     settings = replace(settings, prod_enabled=False)
     system_ops.init_system(settings)
-    env_ops.create_environment(
-        settings, team, "main", repo.as_uri(), IMAGE, env_name="seed"
-    )
+    env_ops.create_environment(settings, team, "main", REPO_URL, IMAGE, env_name="seed")
     _attachment(settings, team, "seed", b"remote template", write=True)
     system_ops.publish_env_as_template(settings, team, "seed", "exported")
     backup = settings.backup
@@ -649,7 +655,7 @@ def test_s3_template_import_archive_and_prefix(backed_up_settings, repo, tmp_pat
             settings,
             team,
             "main",
-            repo.as_uri(),
+            REPO_URL,
             IMAGE,
             env_name=name,
             template_name=name,

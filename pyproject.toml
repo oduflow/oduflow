@@ -59,6 +59,8 @@ build-backend = "hatchling.build"
 packages = ["src/oduflow"]
 
 [tool.ruff]
+# Upstream scanner fixtures include an intentionally invalid Python manifest.
+extend-exclude = ["tests/fixtures/upgrade_scan"]
 line-length = 88
 target-version = "py310"
 

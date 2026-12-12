@@ -35,9 +35,9 @@ import re
 import shutil
 import tempfile
 import time
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from dataclasses import replace
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import Any, Callable, ContextManager, overload
 
 import docker
@@ -1325,6 +1325,14 @@ def _source_env_info(
 
     _assert_team_owns(container, settings, team, env_name)
     labels = container.labels or {}
+    if (
+        labels.get("oduflow.upgrade_origin")
+        or labels.get("oduflow.upgrade_attempt")
+        or re.fullmatch(r"upg-(?:check-)?[a-f0-9]{16}", env_name)
+    ):
+        raise ConflictError(
+            "Use accept_upgrade and create a separate production from the verified template."
+        )
     try:
         extra_addons = _normalize_extra_addons(
             json.loads(labels.get("oduflow.extra_addons", "{}"))
@@ -1626,6 +1634,8 @@ def _run_odoo_container(
     generated_conf: str,
     repo_path: str,
     extra_mount_paths: list[tuple[str, str]] | None = None,
+    *,
+    install_dependencies: bool = True,
 ) -> tuple[Any, list[str]]:
     """Run the production Odoo container and finish its in-container setup
     (odoo.conf copy, apt/pip requirements from the main repo and every
@@ -1635,7 +1645,8 @@ def _run_odoo_container(
     assert_writable(settings)
     from oduflow.docker_ops.env_ops import _install_repo_dependencies
 
-    container = client.containers.run(
+    create = client.containers.run if install_dependencies else client.containers.create
+    container = create(
         image=odoo_image,
         name=_odoo_container_name(settings, team, name),
         detach=True,
@@ -1653,6 +1664,11 @@ def _run_odoo_container(
     _copy_file_to_container(
         container, generated_conf, "/etc/odoo", mode=_CONTAINER_CONF_MODE
     )
+    if not install_dependencies:
+        # A verified release first boots with the final config and packaged dependencies.
+        assert_writable(settings)
+        container.start()
+        return container, []
     dep_paths = [(repo_path, "/mnt/extra-addons")] + list(extra_mount_paths or [])
     _, _, setup_logs = _install_repo_dependencies(container, dep_paths)
     # One restart picks up both the copied odoo.conf and pip packages.
@@ -1703,7 +1719,7 @@ def create_production(
     from oduflow.wal_monitor import assert_writable
 
     assert_writable(settings)
-    from oduflow import production_registry
+    from oduflow import production_registry, upgrade_acceptance
     from oduflow.docker_ops.env_ops import _clone_repo, _init_empty_database
 
     validate_prod_name(name)
@@ -1742,6 +1758,38 @@ def create_production(
 
     start_time = time.time()
     client = get_client()
+    accepted = (
+        upgrade_acceptance.require_candidate(team, template_name)
+        if template_name is not None
+        else None
+    )
+    if accepted:
+        assert template_name is not None
+        if (
+            branch != accepted["code"]["branch"]
+            or (extra_addons or {}) != accepted["code"]["extra_addons"]
+        ):
+            raise ConflictError(
+                "Use the branch and extra addon selection of the accepted release."
+            )
+        freeze = accepted.get("source_freeze") or {}
+        if not accepted.get("production") and (
+            freeze.get("generation") != accepted["source_generation"]
+            or not isinstance(freeze.get("reason"), str)
+            or not freeze["reason"].strip()
+        ):
+            raise ConflictError(
+                "For an external source, record its write freeze and snapshot generation in checks/module-plan.json before the final replay."
+            )
+        metadata = json.loads(
+            Path(team.get_template_metadata_path(template_name)).read_text()
+        )
+        refs = metadata.get("env_vars") or {}
+        if env_vars is not None and env_vars != refs:
+            raise ConflictError(
+                "Production environment variables differ from the verified template."
+            )
+        env_vars = refs
     source_env: dict[str, Any] | None = None
     if from_environment:
         source_env = _source_env_info(client, settings, team, from_environment)
@@ -1792,29 +1840,65 @@ def create_production(
         pass
 
     # Reserve the name in the registry (authoritative record).
-    record = production_registry.create_production(
-        team,
-        name,
-        {
-            "domain": domain,
-            "extra_domains": extra_domains,
-            "repo_url": sanitize_repo_url(repo_url),
-            "branch": branch,
-            "odoo_image": odoo_image,
-            "git_user": git_user,
-            "extra_addons": extra_addons or {},
-            "env_vars": env_vars,
-            "auto_update": bool(auto_update),
-            "allow_copy_to_dev_mcp": bool(allow_copy_to_dev_mcp),
-            "server_mode": server_mode,
-            "meta": {"stack": stack_metadata} if stack_metadata else {},
-            "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-        },
-    )
+    upgrade_source = {}
+    reservation_guard: ContextManager[Any] = nullcontext()
+    if accepted and template_name:
+        from oduflow import upgrades
+
+        origin = upgrade_acceptance.template_origin(team, template_name)
+        if not origin:
+            raise ConflictError("Upgrade candidate changed before production creation.")
+        upgrade_path = upgrades.directory(team, origin["project"])
+        reservation_guard = upgrades.locked(upgrade_path)
+        upgrade_source = {
+            "upgrade_candidate": template_name,
+            "upgrade_project": upgrade_path.name,
+        }
+    with reservation_guard:
+        record = production_registry.create_production(
+            team,
+            name,
+            {
+                "domain": domain,
+                "extra_domains": extra_domains,
+                "repo_url": sanitize_repo_url(repo_url),
+                "branch": branch,
+                "odoo_image": odoo_image,
+                "git_user": git_user,
+                "extra_addons": extra_addons or {},
+                "env_vars": env_vars,
+                "auto_update": bool(auto_update),
+                "allow_copy_to_dev_mcp": bool(allow_copy_to_dev_mcp),
+                "server_mode": server_mode,
+                **upgrade_source,
+                "meta": {"stack": stack_metadata} if stack_metadata else {},
+                "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            },
+        )
 
     db_created = False
+    upgrade_launch_started = False
     promo_notes: list[str] = []
+    cutover = ExitStack()
     try:
+        if accepted and (source := accepted["production"]):
+            from oduflow.locking import LockManager, prod_lock_key
+
+            locks = LockManager(os.path.join(settings.base_data_dir, ".locks"))
+            cutover.enter_context(
+                locks.env_lock(
+                    prod_lock_key(team.team_id, source["name"]),
+                    operation="upgrade cutover",
+                )
+            )
+            if not source["stopped"] or source[
+                "stopped"
+            ] != upgrade_acceptance.stopped_source(
+                client, settings, team, source["name"]
+            ):
+                raise ConflictError(
+                    "Capture a fresh template after stopping writes to the original production, then replay and accept."
+                )
         ensure_team_network(client, settings, team)
         os.makedirs(workspace, exist_ok=True)
 
@@ -1867,12 +1951,31 @@ def create_production(
 
         from oduflow import production_mcp
 
-        mcp_warning = ""
-        mcp_status = "sync_failed"
+        launch_image = odoo_image
+        if accepted:
+            from oduflow.git_ops import rev_parse
+
+            heads = {os.path.basename(p): rev_parse(p) for p, _ in extra_mount_paths}
+            launch_image = client.images.get(odoo_image).id
+            if (
+                rev_parse(repo_path) != accepted["commit"]
+                or heads != accepted["extra_addon_revisions"]
+                or launch_image != accepted["image_id"]
+            ):
+                raise ConflictError(
+                    "Production checkout, extra addons or image differs from the accepted runtime."
+                )
+        mcp_warning = (
+            "Use sync_production_mcp to provision OduMCP after upgrade cutover."
+            if accepted
+            else ""
+        )
+        mcp_status = "deferred" if accepted else "sync_failed"
         try:
-            production_mcp.prepare_addon(
-                settings, team, name, extra_mount_paths, odoo_image
-            )
+            if not accepted:
+                production_mcp.prepare_addon(
+                    settings, team, name, extra_mount_paths, odoo_image
+                )
         except PrerequisiteNotMetError as exc:
             # Our own explanation (unsupported or undetectable Odoo version,
             # repository without odumcp) says more than the generic warning.
@@ -1915,6 +2018,14 @@ def create_production(
         elif source_env is not None and env_lock is not None:
             source_lock = env_lock()
         with source_lock:
+            if (
+                template_name is not None
+                and upgrade_acceptance.require_candidate(team, template_name)
+                != accepted
+            ):
+                raise ConflictError(
+                    "Upgrade acceptance changed during production provisioning."
+                )
             vector_source = (
                 get_template_db_name(template_name, team.team_id)
                 if template_name is not None
@@ -1973,12 +2084,35 @@ def create_production(
             os.makedirs(filestore_path, mode=0o777, exist_ok=True)
             os.chmod(filestore_path, 0o777)
             if template_name is not None:
-                _seed_db_from_template(
-                    client, settings, team, template_name, env_db, env_creds
-                )
+                if accepted:
+                    restore_archive_as_role(
+                        client,
+                        settings,
+                        team,
+                        team.get_template_sql_path(template_name),
+                        database=env_db,
+                        role=env_creds["pg_user"],
+                        password=env_creds["pg_password"],
+                        container_name=settings.prod_db_container,
+                    )
+                else:
+                    _seed_db_from_template(
+                        client, settings, team, template_name, env_db, env_creds
+                    )
                 tpl_filestore = team.get_template_filestore_path(template_name)
                 if os.path.isdir(tpl_filestore):
                     copy_tenant_tree(tpl_filestore, filestore_path, dirs_exist_ok=True)
+                if accepted and (
+                    upgrade_acceptance.file_seal(Path(filestore_path))
+                    != accepted["seal"]["filestore"]
+                    or upgrade_acceptance.digest(
+                        Path(team.get_template_sql_path(template_name))
+                    )
+                    != accepted["seal"]["dump"]
+                ):
+                    raise ConflictError(
+                        "Production seed differs from the verified dump or filestore."
+                    )
 
         if template_name is not None or source_env is not None:
             reassign_db_ownership(
@@ -1988,12 +2122,13 @@ def create_production(
                 env_creds["pg_user"],
                 container_name=settings.prod_db_container,
             )
-            drop_signaling_sequences(
-                client,
-                settings,
-                env_db,
-                container_name=settings.prod_db_container,
-            )
+            if not accepted:
+                drop_signaling_sequences(
+                    client,
+                    settings,
+                    env_db,
+                    container_name=settings.prod_db_container,
+                )
 
         uid_str, gid_str = get_odoo_uid_gid(client, odoo_image).split(":")
         chown_recursive(filestore_path, int(uid_str), int(gid_str), client, odoo_image)
@@ -2044,20 +2179,54 @@ def create_production(
                 user=env_creds["pg_user"],
             )
 
+        if accepted:
+            assert template_name is not None
+            origin = upgrade_acceptance.template_origin(team, template_name)
+            from oduflow import upgrades
+
+            if (
+                not origin
+                or upgrade_acceptance.current(
+                    upgrades.directory(team, origin["project"])
+                )
+                != accepted
+            ):
+                raise ConflictError(
+                    "Upgrade acceptance changed before production launch."
+                )
+            if (source := accepted["production"]) and upgrade_acceptance.stopped_source(
+                client, settings, team, source["name"]
+            ) != source["stopped"]:
+                raise ConflictError(
+                    "Original production changed during provisioning. Replay the final snapshot."
+                )
+        upgrade_launch_started = bool(accepted)
         container, run_logs = _run_odoo_container(
             client,
             settings,
             team,
             name,
-            odoo_image,
+            launch_image,
             odoo_env,
             odoo_volumes,
             labels,
             generated_conf,
             repo_path,
             extra_mount_paths,
+            install_dependencies=not bool(accepted),
         )
         setup_logs.extend(run_logs)
+        if accepted:
+            from oduflow.docker_ops.env_ops import _wait_for_container_odoo_ready
+
+            if not wait_production_healthy(client, settings, team, name) or not (
+                _wait_for_container_odoo_ready(
+                    container, env_db, timeout=settings.prod_health_timeout
+                ).ready
+            ):
+                raise ConflictError(
+                    "The new production failed its health or database registry check. Both databases and filestores are retained."
+                )
         if not mcp_warning:
             try:
                 production_mcp.provision(settings, team, name)
@@ -2111,11 +2280,24 @@ def create_production(
             },
         )
     except BaseException:
+        if upgrade_launch_started:
+            # The new server could already have committed a request. Preserve
+            # both database/filestore pairs even if the health response was lost.
+            failed = _get_container(client, settings, team, name)
+            if failed is not None and failed.status == "running":
+                failed.stop(timeout=30)
+            logger.error(
+                "Upgrade launch for %s failed. Both production workspaces and databases are retained.",
+                name,
+            )
+            raise
         logger.error(
             "create_production('%s') failed; rolling back partial resources", name
         )
         _cleanup_partial_production(client, settings, team, name, db_created=db_created)
         raise
+    finally:
+        cutover.close()
 
     logger.info(
         "Production created",

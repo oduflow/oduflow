@@ -17,7 +17,8 @@ import threading
 import time
 from collections.abc import Callable, Collection, Iterator
 from dataclasses import dataclass
-from typing import Any
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import docker
 from docker import DockerClient
@@ -64,7 +65,11 @@ from oduflow.docker_ops.system_ops import (
     template_snapshot_lock,
 )
 from oduflow.domains import env_hostname
-from oduflow.env_credentials import create_credentials, load_credentials
+from oduflow.env_credentials import (
+    create_credentials,
+    generate_pg_username,
+    load_credentials,
+)
 from oduflow.env_tokens import invalidate_cache
 from oduflow.errors import (
     BusyError,
@@ -75,7 +80,12 @@ from oduflow.errors import (
     PrerequisiteNotMetError,
     ProtectedError,
 )
-from oduflow.fsutil import TenantPathError, copy_tenant_tree, read_tenant_file
+from oduflow.fsutil import (
+    TenantPathError,
+    atomic_write_private_json,
+    copy_tenant_tree,
+    read_tenant_file,
+)
 from oduflow.git_ops import RepoAuthError, base_git_env, git_env_for_team
 from oduflow.hostname_registry import (
     CAPACITY_RESERVATION,
@@ -119,6 +129,10 @@ from oduflow.port_registry import (
 )
 from oduflow.port_registry import rename_env as rename_port_env
 from oduflow.settings import Settings, TeamSettings
+
+if TYPE_CHECKING:
+    from oduflow.upgrade_acceptance import Copy
+
 
 logger = logging.getLogger("oduflow")
 
@@ -904,6 +918,7 @@ def _mount_filestore(
     *,
     template_name: str,
     force_overlay: bool = False,
+    private_copy: bool = False,
     generation: str = "",
     paths_override: dict[str, str] | None = None,
 ) -> None:
@@ -912,7 +927,9 @@ def _mount_filestore(
     template_filestore, metadata_path = lower_paths(
         team, env_name, template_name, generation
     )
-    if not template_filestore or not os.path.isdir(template_filestore):
+    if not private_copy and (
+        not template_filestore or not os.path.isdir(template_filestore)
+    ):
         if force_overlay:
             raise PrerequisiteNotMetError(
                 f"Template filestore is missing: {template_filestore}"
@@ -954,7 +971,10 @@ def _mount_filestore(
         except (json.JSONDecodeError, OSError):
             pass
 
-    if force_overlay:
+    if private_copy:
+        # A later template refresh must never change this attempt's baseline.
+        use_overlay = False
+    elif force_overlay:
         # A stale/live mount plus an existing upper layer proves that this
         # environment is overlay-backed. Recovery must preserve those deltas
         # even if the template's mutable default has since changed to copy.
@@ -982,7 +1002,12 @@ def _mount_filestore(
         merged = paths["merged"]
         if os.path.exists(merged):
             shutil.rmtree(merged)
-        copy_tenant_tree(template_filestore, merged)
+        if private_copy and not os.path.lexists(template_filestore):
+            # A database-only import can be valid. The inventory will require
+            # every referenced filesystem attachment to actually be present.
+            os.makedirs(merged)
+        else:
+            copy_tenant_tree(template_filestore, merged)
         odoo_uid_gid = get_odoo_uid_gid(client, odoo_image)
         uid_str, gid_str = odoo_uid_gid.split(":")
         chown_recursive(merged, int(uid_str), int(gid_str), client, odoo_image)
@@ -1775,6 +1800,170 @@ def _environment_dependency_paths(
     return paths
 
 
+_UPGRADE_ROOT = "/tmp/oduflow-upgrade"
+
+
+def _neutralize_upgrade_copy(container: Any, env_db: str) -> None:
+    """Deactivate mail servers and payment providers in a fresh upgrade copy.
+
+    The script stays in the container: the detached runner applies it again
+    before the migration and after it (see upgrade_runs.SUPERVISOR).
+    """
+    from oduflow import upgrade_neutralize
+
+    created = container.exec_run(["mkdir", "-p", _UPGRADE_ROOT], user="odoo")
+    if created.exit_code:
+        raise ExternalCommandError(
+            "prepare upgrade copy",
+            created.exit_code,
+            (created.output or b"").decode(errors="replace"),
+        )
+    _copy_file_to_container(
+        container,
+        upgrade_neutralize.__file__,
+        _UPGRADE_ROOT,
+        archive_name="oduflow_neutralize.py",
+        mode=0o644,
+    )
+    result = container.exec_run(
+        ["python3", f"{_UPGRADE_ROOT}/oduflow_neutralize.py", env_db], user="odoo"
+    )
+    if result.exit_code:
+        raise ExternalCommandError(
+            "neutralize upgrade copy",
+            result.exit_code,
+            (result.output or b"").decode(errors="replace")[-2000:],
+        )
+
+
+def _prepare_upgrade_container(
+    container: Any,
+    odoo_conf: str,
+    repo_path: str,
+    extra_mount_paths: list[tuple[str, str]],
+    env_db: str,
+    spec: Copy | None = None,
+) -> None:
+    """Finish an upgrade copy: config, Python dependencies, neutralization.
+
+    The serving path does the same through _configure_serving_environment, but
+    an upgrade copy must not start Odoo before the migration runner does.
+    """
+    _copy_file_to_container(
+        container,
+        odoo_conf,
+        "/etc/odoo",
+        archive_name="odoo.conf",
+        mode=_CONTAINER_CONF_MODE,
+    )
+    if spec:
+        from oduflow import (
+            upgrade_acceptance,
+            upgrade_data,
+            upgrade_oasis,
+            upgrade_preservation,
+        )
+
+        upgrade_acceptance.capture(container, env_db, spec.inventory, spec.reader)
+        if spec.preservation_reader:
+            upgrade_acceptance.capture(
+                container,
+                env_db,
+                spec.inventory.parent / upgrade_preservation.BASELINE,
+                spec.preservation_reader,
+            )
+        if spec.oasis_reader:
+            upgrade_acceptance.capture(
+                container,
+                env_db,
+                spec.inventory.parent / upgrade_oasis.BASELINE,
+                spec.oasis_reader,
+            )
+        if spec.check_pair:
+            upgrade_acceptance._checked(container, ["mkdir", "-p", _UPGRADE_ROOT])
+            upgrade_acceptance._checked(
+                container,
+                [
+                    "python3",
+                    "-c",
+                    Path(upgrade_data.__file__).read_text(),
+                    "before",
+                    env_db,
+                ],
+            )
+            raw = upgrade_acceptance._checked(
+                container, ["cat", _UPGRADE_ROOT + "/source-data.json"]
+            )
+            atomic_write_private_json(
+                str(spec.inventory.parent / "source-data.json"), json.loads(raw)
+            )
+    paths = [(repo_path, "/mnt/extra-addons")] + list(extra_mount_paths)
+    if spec and spec.release:
+        _check_release_dependencies(container, paths)
+        return
+    code, _, logs = _install_repo_dependencies(container, paths)
+    if code:
+        raise ExternalCommandError(
+            "install upgrade dependencies", code, "\n".join(logs)
+        )
+    _neutralize_upgrade_copy(container, env_db)
+
+
+def _check_release_dependencies(container: Any, paths: list[tuple[str, str]]) -> None:
+    """A release uses the same immutable packages in migration, restore and production."""
+    from oduflow.upgrade_acceptance import _checked
+
+    for host, mount in paths:
+        apt = Path(host, ".oduflow/apt_packages.txt")
+        if apt.is_file():
+            for entry in read_tenant_file(str(apt), host).splitlines():
+                pkg = entry.strip()
+                if not pkg or pkg.startswith("#"):
+                    continue
+                if not _APT_PACKAGE_RE.fullmatch(pkg):
+                    raise ValueError(f"Invalid apt package in {apt.name}")
+                name, _, version = pkg.partition("=")
+                state = _checked(
+                    container,
+                    [
+                        "dpkg-query",
+                        "-W",
+                        "-f=${Status}\n${Version}",
+                        name.split("/")[0],
+                    ],
+                )
+                status, _, installed = state.decode().partition("\n")
+                if status != "install ok installed" or (
+                    version and installed != version
+                ):
+                    raise ConflictError(
+                        f"Include {pkg} in the target image and reassess it."
+                    )
+        for req in (".oduflow/requirements.txt", "requirements.txt"):
+            if Path(host, req).is_file():
+                _checked(
+                    container,
+                    [
+                        "pip3",
+                        "install",
+                        "--no-index",
+                        "--dry-run",
+                        "--report",
+                        "/tmp/oduflow-package-check.json",
+                        "-r",
+                        mount + "/" + req,
+                    ],
+                )
+                report = json.loads(
+                    _checked(container, ["cat", "/tmp/oduflow-package-check.json"])
+                )
+                if report["install"]:
+                    raise ConflictError(
+                        "Bake the repository requirements into the target image before release."
+                    )
+                break
+
+
 def _install_repo_dependencies(
     container: Any, dep_paths: list[tuple[str, str]]
 ) -> tuple[int, bool, list[str]]:
@@ -2430,7 +2619,7 @@ def _init_empty_database(
 
 def _clone_repo(
     repo_url: str,
-    branch: str,
+    branch: str | None,
     repo_path: str,
     team: TeamSettings,
     *,
@@ -2459,7 +2648,9 @@ def _clone_repo(
         "Invalid username or password",
     )
 
-    cmd = ["git", "clone", "--branch", branch]
+    cmd = ["git", "clone"]
+    if branch is not None:
+        cmd += ["--branch", branch]
     if depth > 0:
         cmd += ["--depth", str(depth)]
     # "--" so neither positional can be read as an option. The URL is
@@ -3086,6 +3277,8 @@ def create_environment(
     hostname_source: str = "",
     base_branch: str = "",
     branch_provenance: dict[str, str] | None = None,
+    upgrade_attempt: str = "",
+    upgrade_copy: Copy | None = None,
     *,
     _preflight_port: PortReservation | None = None,
 ) -> dict[str, Any]:
@@ -3229,6 +3422,8 @@ def create_environment(
                 base_branch=base_branch,
                 branch_provenance=branch_provenance,
                 preflight_port=_preflight_port,
+                upgrade_attempt=upgrade_attempt,
+                upgrade_copy=upgrade_copy,
             )
     except Exception:
         if reservation_active:
@@ -3267,6 +3462,8 @@ def _create_environment_impl(
     base_branch: str = "",
     branch_provenance: dict[str, str] | None = None,
     preflight_port: PortReservation | None = None,
+    upgrade_attempt: str = "",
+    upgrade_copy: Copy | None = None,
 ) -> dict[str, Any]:
     env_name = env_name or branch
     if is_prod_env_name(env_name):
@@ -3354,11 +3551,18 @@ def _create_environment_impl(
         estimated_db_bytes=est_db_bytes,
         local_mount=bool(local_path),
         env_name=env_name,
+        private_copy=bool(upgrade_copy),
     )
     ensure_team_network(client, settings, team)
 
-    _cleanup_old_environment(client, settings, team, env_name)
     workspace_path = get_workspace_path(env_name, team.workspaces_dir)
+    if upgrade_copy:
+        if os.path.lexists(workspace_path) or _db_exists(client, settings, target_db):
+            raise ConflictError(
+                f"Upgrade workspace or database already exists for {env_name}."
+            )
+    else:
+        _cleanup_old_environment(client, settings, team, env_name)
     # Live-mount mode: bind-mount the agent's own checkout
     # directly instead of cloning. The repo lives OUTSIDE the managed
     # workspace, so it is never touched by cleanup/delete.
@@ -3415,6 +3619,22 @@ def _create_environment_impl(
         labels["oduflow.env_vars"] = json.dumps(env_vars)
     if stack_labels:
         labels.update(stack_labels)
+    if template_name:
+        from oduflow.upgrade_acceptance import template_origin
+
+        inherited_origin = template_origin(team, template_name)
+        if inherited_origin:
+            labels["oduflow.upgrade_origin"] = json.dumps(
+                {**inherited_origin, "candidate": False}
+            )
+    if upgrade_copy:
+        labels["oduflow.upgrade_origin"] = json.dumps(
+            {
+                "project": upgrade_copy.project,
+                "attempt": upgrade_attempt,
+                "candidate": upgrade_copy.release and not upgrade_copy.restore_dump,
+            }
+        )
     if hostname:
         labels[ENV_HOSTNAME_LABEL] = hostname
         labels[ENV_HOSTNAME_SOURCE_LABEL] = hostname_source or HOSTNAME_SOURCE_CUSTOM
@@ -3436,6 +3656,12 @@ def _create_environment_impl(
     )
 
     os.makedirs(workspace_path, exist_ok=True)
+    if upgrade_copy:
+        from oduflow.upgrade_acceptance import record_workspace_owner
+
+        record_workspace_owner(
+            Path(workspace_path), upgrade_copy.project, upgrade_attempt
+        )
 
     branch_created = False
     if local_mount:
@@ -3509,7 +3735,29 @@ def _create_environment_impl(
         labels["oduflow.extra_addons_revisions"] = json.dumps(extra_revisions)
 
     ts_name = ensure_team_tablespace(client, settings, team)
-    if template_name is not None:
+    restore_dump = bool(upgrade_copy and upgrade_copy.restore_dump)
+    if upgrade_copy and upgrade_copy.release and not restore_dump and template_name:
+        # Use the original archive even when the materialized template DB still
+        # exists. The same restricted loader supports SQL, custom archives and gzip.
+        from oduflow.docker_ops.system_ops import _load_template_database
+
+        try:
+            _load_template_database(
+                client,
+                settings,
+                team,
+                template_name,
+                env_db,
+                team.get_template_sql_path(template_name),
+                persist_dump=False,
+                strict=True,
+                update_sizes=False,
+                as_template=False,
+            )
+        except Exception:
+            _rollback_partial_environment(client, settings, team, env_name)
+            raise
+    elif template_name is not None and not restore_dump:
         tpl_db = get_template_db_name(template_name, team.team_id)
         # PG 15+ defaults to STRATEGY WAL_LOG, which writes the entire clone
         # through WAL — a large template transiently doubles its disk cost and
@@ -3543,6 +3791,29 @@ def _create_environment_impl(
         client, settings, env_creds["pg_user"], env_creds["pg_password"], env_db
     )
 
+    if restore_dump and template_name:
+        from oduflow.docker_ops.system_ops import (
+            database_uses_vector,
+            restore_archive_as_role,
+        )
+
+        try:
+            if database_uses_vector(
+                client, settings, get_template_db_name(template_name, team.team_id)
+            ):
+                enable_vector_in_empty_database(client, settings, env_db)
+            restore_archive_as_role(
+                client,
+                settings,
+                team,
+                team.get_template_sql_path(template_name),
+                database=env_db,
+                role=env_creds["pg_user"],
+                password=env_creds["pg_password"],
+            )
+        except BaseException:
+            _rollback_partial_environment(client, settings, team, env_name)
+            raise
     if template_name is not None:
         # A template DB's objects belong to the team's template owner role
         # (see system_ops.reload_template), or to the superuser or a source
@@ -3551,11 +3822,9 @@ def _create_environment_impl(
         # and never SET ROLEs, so per-object ownership — not role membership
         # — is what actually enables its DDL.
         reassign_db_ownership(client, settings, env_db, env_creds["pg_user"])
-        drop_signaling_sequences(client, settings, env_db)
-        logger.info(
-            "Post-clone fixup done for '%s': ownership transferred, signaling sequences dropped",
-            env_db,
-        )
+        if not upgrade_copy:
+            drop_signaling_sequences(client, settings, env_db)
+        logger.info("Post-clone ownership transferred for '%s'", env_db)
 
     odoo_env = {
         "HOST": settings.shared_db_container,
@@ -3565,6 +3834,8 @@ def _create_environment_impl(
     }
     odoo_volumes = {repo_path: {"bind": "/mnt/extra-addons", "mode": "rw"}}
     add_repo_git_mount(odoo_volumes, repo_path, "/mnt/extra-addons")
+    if upgrade_copy and upgrade_copy.release:
+        odoo_volumes[repo_path]["mode"] = "ro"
 
     for host_path, container_path in extra_mount_paths:
         odoo_volumes[host_path] = {"bind": container_path, "mode": "ro"}
@@ -3585,31 +3856,38 @@ def _create_environment_impl(
     template_upgrades: dict[str, tuple[str, str]] = {}
     template_check_error: str | None = None
     if template_name is not None:
-        template_upgrades, template_check_error = _template_module_upgrades(
-            client,
-            settings,
-            env_db,
-            odoo_volumes,
-            odoo_conf_to_copy,
-            env_name,
-            db_user=env_creds["pg_user"],
-        )
+        if not upgrade_attempt:
+            template_upgrades, template_check_error = _template_module_upgrades(
+                client,
+                settings,
+                env_db,
+                odoo_volumes,
+                odoo_conf_to_copy,
+                env_name,
+                db_user=env_creds["pg_user"],
+            )
         if template_upgrades:
             logger.info(
                 "Checkout is newer than the template database for modules: %s",
                 ", ".join(sorted(template_upgrades)),
                 extra={"env_name": env_name},
             )
-        _mount_filestore(
-            client,
-            settings,
-            team,
-            env_name,
-            env_db,
-            odoo_image,
-            odoo_volumes,
-            template_name=template_name,
-        )
+        try:
+            _mount_filestore(
+                client,
+                settings,
+                team,
+                env_name,
+                env_db,
+                odoo_image,
+                odoo_volumes,
+                template_name=template_name,
+                private_copy=bool(upgrade_copy),
+            )
+        except Exception:
+            if upgrade_copy:
+                _rollback_partial_environment(client, settings, team, env_name)
+            raise
     else:
         # No template — create a plain filestore directory on the host so data
         # survives container restarts (no overlay needed).
@@ -3646,6 +3924,18 @@ def _create_environment_impl(
         restart_policy={"Name": "unless-stopped"},
         command=f"odoo -d {env_db} --dev=xml",
     )
+
+    if upgrade_attempt:
+        from oduflow.upgrade_runs import SUPERVISOR
+
+        labels["oduflow.upgrade_attempt"] = upgrade_attempt
+        labels["traefik.enable"] = "false"
+        run_kwargs.update(
+            entrypoint=["python3", "-u", "-c", SUPERVISOR],
+            command=[env_db],
+            restart_policy={"Name": "no"},
+        )
+        run_kwargs.pop("ports", None)
 
     image_cleanup.note_image_requested(odoo_image)
     try:
@@ -3699,40 +3989,60 @@ def _create_environment_impl(
 
     reservation = preflight_port
     try:
-        if reservation is None:
-            reservation = _reserve_env_port(
-                client, settings, team, env_name, odoo_image
+        if upgrade_attempt:
+            if upgrade_copy and upgrade_copy.release:
+                from oduflow.upgrade_acceptance import isolated_network
+
+                run_kwargs["network"] = isolated_network(client, settings, team)
+                run_kwargs.pop("extra_hosts", None)
+            # An upgrade copy publishes no port and has no Traefik route: the
+            # migration runner owns it and agents reach it through MCP only.
+            container, host_port = _run_env_container(
+                client, settings, None, run_kwargs, setup_logs
             )
-        if settings.routing_mode == "traefik":
-            url = f"{settings.public_scheme_for(team)}://{env_hostname(team, env_name, hostname)}"
-            if reservation.port is not None:
-                _set_canonical_web_url(
-                    client, settings, env_db, env_creds["pg_user"], url
-                )
-        else:
-            url = f"{settings.public_scheme_for(team)}://{team.hostname}:{reservation.port}"
-        container, host_port = _run_env_container(
-            client, settings, reservation.port, run_kwargs, setup_logs
-        )
-        if host_port is None:
-            _rollback_env_port(team, env_name, reservation)
-        setup_logs.extend(
-            _configure_serving_environment(
-                client,
-                settings,
-                team,
+            _prepare_upgrade_container(
                 container,
-                repo_path,
-                env_db,
-                env_name,
-                template_name,
-                sanitize,
-                auto_install_modules,
                 odoo_conf_to_copy,
+                repo_path,
                 extra_mount_paths,
-                template_upgrades,
+                env_db,
+                upgrade_copy,
             )
-        )
+        else:
+            if reservation is None:
+                reservation = _reserve_env_port(
+                    client, settings, team, env_name, odoo_image
+                )
+            if settings.routing_mode == "traefik":
+                url = f"{settings.public_scheme_for(team)}://{env_hostname(team, env_name, hostname)}"
+                if reservation.port is not None:
+                    _set_canonical_web_url(
+                        client, settings, env_db, env_creds["pg_user"], url
+                    )
+            else:
+                url = f"{settings.public_scheme_for(team)}://{team.hostname}:{reservation.port}"
+            container, host_port = _run_env_container(
+                client, settings, reservation.port, run_kwargs, setup_logs
+            )
+            if host_port is None:
+                _rollback_env_port(team, env_name, reservation)
+            setup_logs.extend(
+                _configure_serving_environment(
+                    client,
+                    settings,
+                    team,
+                    container,
+                    repo_path,
+                    env_db,
+                    env_name,
+                    template_name,
+                    sanitize,
+                    auto_install_modules,
+                    odoo_conf_to_copy,
+                    extra_mount_paths,
+                    template_upgrades,
+                )
+            )
     except BaseException:
         logger.error(
             "Environment startup or setup failed for '%s'; rolling back partial environment",
@@ -3742,6 +4052,19 @@ def _create_environment_impl(
         if reservation is not None:
             _rollback_env_port(team, env_name, reservation)
         raise
+
+    if upgrade_attempt:
+        container.reload()
+        return {
+            "odoo_container": container.name,
+            "container_id": container.id,
+            "image_id": container.attrs["Image"],
+            "extra_addon_revisions": json.loads(
+                labels.get("oduflow.extra_addons_revisions", "{}")
+            ),
+            "database": env_db,
+            "workspace": workspace_path,
+        }
 
     logger.info(
         "Environment created",
@@ -4766,6 +5089,7 @@ def delete_environment(
     *,
     preserve_access: bool = False,
     delete_branch: bool = False,
+    upgrade_cleanup: bool = False,
 ) -> list[str]:
     """Tear the environment down.
 
@@ -4878,13 +5202,27 @@ def delete_environment(
         logger.warning(msg, extra={"env_name": env_name})
         warnings.append(msg)
 
-    creds = load_credentials(env_name, team.workspaces_dir, settings.db_user)
+    # Upgrade cleanup also handles interrupted provisioning, including a DB
+    # without a credentials file. Its scoped role is derived from the verified
+    # attempt name, and a retry must never select some other workspace's role.
+    role = (
+        generate_pg_username(env_name, team.team_id)
+        if upgrade_cleanup
+        else load_credentials(env_name, team.workspaces_dir, settings.db_user)[
+            "pg_user"
+        ]
+    )
+
     try:
-        _drop_pg_role(client, settings, creds["pg_user"])
+        _drop_pg_role(client, settings, role)
     except Exception as exc:
-        msg = f'Failed to drop PG role "{creds["pg_user"]}": {exc}'
+        msg = f'Failed to drop PG role "{role}": {exc}'
         logger.warning(msg, extra={"env_name": env_name})
         warnings.append(msg)
+
+    if warnings and upgrade_cleanup:
+        # Keep the scoped credentials and ownership marker for the next cleanup.
+        raise ConflictError("; ".join(warnings))
 
     if delete_branch:
         # Deliberately late: every step that can still abort the teardown
@@ -5165,7 +5503,11 @@ def list_environments(settings: Settings, team: TeamSettings) -> list[dict[str, 
             "image": image_name,
         }
 
-        if "-odoo" in container.name:
+        if container.labels.get("oduflow.upgrade_attempt"):
+            envs[env_name]["upgrade_attempt"] = container.labels[
+                "oduflow.upgrade_attempt"
+            ]
+        elif "-odoo" in container.name:
             envs[env_name].update(
                 _local_address(_configured_odoo_port(container, loopback_only=True))
             )

@@ -332,3 +332,13 @@ semantics.
 | `POST` | `/logout` | Clear the UI session |
 | `GET`, `POST` | `/oduflow-connect?token=` | Environment-host login handoff; sets Odoo `session_id` and redirects to `/web`. A `connect_link` token is redeemed by the `POST` (token in the form body) that the `GET` page makes |
 | `GET` | `/favicon.ico`, `/logo.png`, `/static/{filename}` | Packaged dashboard assets |
+
+## Upgrades
+
+| Method | Endpoint | Result |
+|---|---|---|
+| GET | `/api/upgrades` | Projects visible to the authenticated team |
+| POST | `/api/upgrades` | Create a project from `template` and integer `target`. Optional `report_language` identifies the dialogue language and `report_messages` supplies a translated catalog. |
+| GET | `/api/upgrades/{upgrade_id}` | Tasks, linked attempts, project status, artifacts and journal |
+| GET | `/api/upgrades/{upgrade_id}/runs/{attempt_id}` | Attempt state and latest execution output |
+| GET | `/api/upgrades/{upgrade_id}/runs/{attempt_id}/report` | Download the team's standalone HTML handoff for a finished attempt, including the latest recorded independent acceptance. Served as a private attachment. |

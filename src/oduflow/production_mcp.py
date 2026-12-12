@@ -559,6 +559,10 @@ def execute(
         )
     record = production_registry.get_production(team, name)
     status = (record.get("mcp") or {}).get("status")
+    if status == "deferred":
+        raise PrerequisiteNotMetError(
+            "Run sync_production_mcp to provision OduMCP after upgrade cutover."
+        )
     if status == "unsupported":
         raise PrerequisiteNotMetError(
             "Production OduMCP is not available: automatic provisioning supports "

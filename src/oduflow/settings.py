@@ -397,11 +397,18 @@ class Settings:
     port: int = 8000
     trace: bool = False
     disable_telemetry: bool = False
-    # Undocumented, off by default: lets the coding agents working against this
-    # instance report friction with the Oduflow MCP tools themselves. While
-    # off, the submit_agent_feedback tool is not even listed. See
-    # oduflow.agent_feedback.
-    agent_feedback: bool = False
+    # On unless the operator writes `agent_feedback = false`: lets the coding
+    # agents working against this instance report friction with the Oduflow
+    # MCP tools as public GitHub issues. While off (or under white label), the
+    # submit_agent_feedback tool is not even listed. See oduflow.agent_feedback.
+    agent_feedback: bool = True
+    # On unless the operator writes `share_upgrade_experience = false`: agents
+    # still submit each saved report revision explicitly, and white label
+    # hides the tool regardless.
+    share_upgrade_experience: bool = True
+    # Download the latest stable Beads (bd) release into <data_dir>/tools when
+    # an upgrade project needs it and none is installed. See beads_install.
+    beads_auto_install: bool = True
     allow_local_path: bool = True
     # Allow starting the HTTP transport with no MCP authentication. Off by
     # default so /mcp is never served unauthenticated by accident (#37); set
@@ -1275,7 +1282,10 @@ class Settings:
             port=int(server.get("port", 8000)),
             trace=trace,
             disable_telemetry=bool(server.get("disable_telemetry", False)),
-            agent_feedback=bool(server.get("agent_feedback", False)),
+            agent_feedback=server.get("agent_feedback", True) is True,
+            share_upgrade_experience=server.get("share_upgrade_experience", True)
+            is True,
+            beads_auto_install=server.get("beads_auto_install", True) is True,
             allow_local_path=bool(server.get("allow_local_path", True)),
             allow_insecure_http=bool(server.get("allow_insecure_http", False)),
             admin_password=_env_or(

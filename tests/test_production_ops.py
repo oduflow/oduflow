@@ -3618,3 +3618,82 @@ class TestDeployCompletesOdumcpTakeover:
         assert result["deploy"]["odumcp_takeover"] == "failed"
         assert "sync_production_mcp" in result["message"]
         assert "docker is away" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "healthy, registry_ready", [(True, True), (False, True), (True, False)]
+)
+def test_upgrade_cutover_restores_verified_archive_and_retains_served_data(
+    team, settings, monkeypatch, healthy, registry_ready
+):
+    from oduflow import upgrade_acceptance, upgrades
+    from oduflow.errors import ConflictError
+
+    folder = Path(team.get_template_dir("candidate"))
+    (folder / "filestore").mkdir(parents=True)
+    (folder / "metadata.json").write_text("{}")
+    (folder / "dump.pgdump").write_bytes(b"validated archive")
+    (folder / "filestore/attachment").write_bytes(b"content")
+    receipt = {
+        "code": {"branch": "19.0", "extra_addons": {}},
+        "source_generation": "one",
+        "source_freeze": {"generation": "one", "reason": "External source is stopped."},
+        "production": {},
+        "commit": "deadbeef" * 5,
+        "image_id": "sha256:accepted",
+        "extra_addon_revisions": {},
+        "seal": upgrade_acceptance.seal(folder),
+    }
+    monkeypatch.setattr(upgrade_acceptance, "require_candidate", lambda *_: receipt)
+    monkeypatch.setattr(
+        upgrade_acceptance, "template_origin", lambda *_: {"project": "p"}
+    )
+    monkeypatch.setattr(upgrade_acceptance, "current", lambda *_: receipt)
+    monkeypatch.setattr(upgrades, "directory", lambda *_: folder)
+    client = _mock_client()
+    client.images.get.return_value.id = receipt["image_id"]
+    with (
+        _PatchAll(_patch_create_stack(client)),
+        patch.object(production_ops, "_seed_db_from_template") as seed,
+        patch.object(production_ops, "restore_archive_as_role") as restore,
+        patch.object(production_ops, "reassign_db_ownership"),
+        patch.object(production_ops, "drop_signaling_sequences") as drop_sequences,
+        patch.object(production_ops, "_cleanup_partial_production") as cleanup,
+        patch.object(production_ops, "wait_production_healthy", return_value=healthy),
+        patch(
+            "oduflow.docker_ops.env_ops._wait_for_container_odoo_ready",
+            return_value=MagicMock(ready=registry_ready),
+        ),
+        patch.object(
+            production_ops, "_get_container", return_value=MagicMock(status="running")
+        ) as get_new,
+    ):
+        args = (
+            settings,
+            team,
+            "erp",
+            "https://github.com/example/repo",
+            "19.0",
+            "erp.example.net",
+            "odoo:19.0",
+        )
+        if healthy and registry_ready:
+            production_ops.create_production(*args, template_name="candidate")
+        else:
+            with pytest.raises(ConflictError, match="health"):
+                production_ops.create_production(*args, template_name="candidate")
+            get_new.assert_called_once_with(client, settings, team, "erp")
+            get_new.return_value.stop.assert_called_once()
+        assert restore.call_args.args[-1] == str(folder / "dump.pgdump")
+        assert restore.call_args.kwargs["container_name"] == settings.prod_db_container
+        assert restore.call_args.kwargs["role"] == "u_1_prod-erp"
+        assert client.containers.create.call_args.kwargs["image"] == "sha256:accepted"
+        assert (
+            Path(
+                production_ops.prod_filestore_dir(team, "erp"), "attachment"
+            ).read_bytes()
+            == b"content"
+        )
+        seed.assert_not_called()
+        drop_sequences.assert_not_called()
+        cleanup.assert_not_called()

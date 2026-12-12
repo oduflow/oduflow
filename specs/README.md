@@ -110,6 +110,11 @@ precursors).
 | [0087](0087-pgvector-default-image.md) | 2026-12-05 | pgvector in the default PostgreSQL image: superuser provisions `vector` into empty databases only, restores filter just the extension comment, template imports validate then swap |
 | [0088](0088-loopback-access-to-traefik-environments.md) | 2026-11-23 | Stable loopback ports for host-local agents alongside public Traefik environment URLs |
 | [0089](0089-production-wal-availability.md) | 2026-11-26 | Keep production available during archive storage outages while retaining WAL locally |
+| [0090](0090-team-upgrades.md) | 2026-12-06 | Team-owned major upgrade projects and resumable migration attempts |
+| [0091](0091-upgrade-experience-delivery.md) | 2026-12-08 | Evidence-backed upgrade reports and explicit per-revision delivery (on by default) |
+| [0092](0092-upgrade-acceptance.md) | 2026-12-10 | Independently restored upgrade candidates and side-by-side production cutover |
+| [0093](0093-upgrade-handoff-reports.md) | 2026-12-11 | Private, localized handoff reports for individual upgrade attempts |
+| [0094](0094-source-bound-upgrade-repairs.md) | 2026-12-11 | Source-bound repair and verification of active business values |
 
 ## Design docs
 

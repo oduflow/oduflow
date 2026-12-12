@@ -19,6 +19,17 @@ jobs:
             type=semver,pattern={{version}}
             type=raw,value=latest,enable=${{ !github.event.release.prerelease }}
 
+      # Pin the Beads layer to the release that is current now. With the
+      # default "latest" the RUN line never changes and the GHA cache would
+      # keep serving whichever bd was downloaded first.
+      - name: Resolve latest Beads release
+        id: beads
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(gh release view --repo steveyegge/beads --json tagName --jq .tagName)
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
 
@@ -39,5 +50,7 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            BEADS_VERSION=${{ steps.beads.outputs.version }}
           cache-from: type=gha
           cache-to: type=gha,mode=max

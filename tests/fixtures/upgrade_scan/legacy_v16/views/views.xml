@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <record id="fixture_order_tree" model="ir.ui.view">
+        <field name="name">fixture.order.tree</field>
+        <field name="model">fixture.order</field>
+        <field name="arch" type="xml">
+            <tree>
+                <field name="name"/>
+            </tree>
+        </field>
+    </record>
+    <record id="fixture_order_form" model="ir.ui.view">
+        <field name="name">fixture.order.form</field>
+        <field name="model">fixture.order</field>
+        <field name="arch" type="xml">
+            <form>
+                <button name="action_check" type="object" states="draft"/>
+                <field name="amount" attrs="{'invisible': [('state', '=', 'done')]}"/>
+            </form>
+        </field>
+    </record>
+    <record id="fixture_order_search" model="ir.ui.view">
+        <field name="name">fixture.order.search</field>
+        <field name="model">fixture.order</field>
+        <field name="arch" type="xml">
+            <search>
+                <filter name="date" date="create_date" start_month="-2" end_month="0"/>
+            </search>
+        </field>
+    </record>
+    <record id="fixture_order_action" model="ir.actions.act_window">
+        <field name="name">Orders</field>
+        <field name="res_model">fixture.order</field>
+        <field name="view_mode">tree,form</field>
+    </record>
+    <record id="fixture_rule" model="ir.rule">
+        <field name="name">Own orders</field>
+        <field name="model_id" ref="model_fixture_order"/>
+    </record>
+    <template id="fixture_report">
+        <span t-esc="doc.name"/>
+    </template>
+</odoo>

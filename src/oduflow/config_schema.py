@@ -225,11 +225,31 @@ GROUPS: tuple[Group, ...] = (
                 apply=LIVE,
             ),
             Field(
+                "share_upgrade_experience",
+                "bool",
+                "Share upgrade experience",
+                "Let team agents publish a saved upgrade report as a public "
+                "GitHub issue for maintainer review.",
+                default=True,
+                advanced=True,
+            ),
+            Field(
+                "beads_auto_install",
+                "bool",
+                "Install Beads automatically",
+                "Download the latest stable Beads (bd) release when an upgrade "
+                "project needs it and none is installed.",
+                default=True,
+                advanced=True,
+                apply=LIVE,
+            ),
+            Field(
                 "agent_feedback",
                 "bool",
                 "Agent feedback tool",
-                "Let coding agents report friction with the Oduflow MCP tools.",
-                default=False,
+                "Let coding agents report friction with the Oduflow MCP tools "
+                "as public GitHub issues.",
+                default=True,
                 advanced=True,
             ),
         ),
@@ -1048,7 +1068,9 @@ def is_secret_path(path: tuple[str, ...]) -> bool:
 
 # Keys of vendor surfaces that white label withholds whatever their value
 # (server._apply_agent_feedback), so the console does not offer them either.
-_VENDOR_KEYS = frozenset({("server", "agent_feedback")})
+_VENDOR_KEYS = frozenset(
+    {("server", "agent_feedback"), ("server", "share_upgrade_experience")}
+)
 
 
 def schema_json(*, white_label: bool = False) -> list[dict[str, Any]]:

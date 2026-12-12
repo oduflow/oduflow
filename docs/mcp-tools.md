@@ -235,7 +235,8 @@ end to end.
 
     [`get_agent_instructions`](#get_agent_instructions)&nbsp;·
     [`get_odoo_development_guide`](#get_odoo_development_guide)&nbsp;·
-    [`report_issue`](#report_issue)
+    [`report_issue`](#report_issue)&nbsp;·
+    [`submit_agent_feedback`](#submit_agent_feedback)
 
 </div>
 
@@ -3264,6 +3265,10 @@ not match the source's commit. A snapshot restore needs about twice the dump
 size free in the team's `tmp` directory plus room for a second copy of the
 filestore; see [How a snapshot restore runs](production.md#how-a-snapshot-restore-runs).
 
+A restore from a dev environment checks the Odoo major installed in the staged
+database against the production before swapping data. For a major upgrade, use
+the accepted template to create a separate production.
+
 Lock: production + backup store. Destructive for current data.
 { .odu-tool-meta }
 
@@ -3609,6 +3614,36 @@ routing mode are attached automatically.
     No hostnames, repository URLs, branch or database names, credentials, or
     customer data in the text.
 
+### `submit_agent_feedback`
+
+Report friction with the Oduflow MCP tools themselves once a task is finished.
+Unlike `report_issue`, the agent sends it directly: oduflow.dev publishes the
+note as a **public** GitHub issue in `oduflow/oduflow` (label
+`agent-feedback`) and the tool returns the issue link, which the agent passes
+to the user for review. If GitHub is unavailable the note is queued; calling
+again with the same arguments returns the link without creating a second
+issue. The text is scrubbed of hosts, paths, e-mails, tokens and environment
+names before it leaves the server.
+
+On by default; set `[server] agent_feedback = false` to remove the tool.
+Hidden under white label.
+
+**Parameters**
+
+`category`
+:   *str · required* — One of `friction`, `missing_tool`, `unclear_error`, `docs`.
+
+`tools`
+:   *str · required* — Oduflow tool names involved, comma-separated.
+
+`suggestion`
+:   *str · required* — One short paragraph in English (at most 2000 characters), whatever language the agent uses with the user: what happened and what would have helped.
+
+!!! warning "Published publicly"
+    The note is readable by anyone. Never include names of people, companies,
+    branches, environments, databases or modules, hostnames, paths,
+    repositories, credentials, code or business data.
+
 ---
 
 The exact current signature and defaults for every tool are also available from
@@ -3616,3 +3651,216 @@ The exact current signature and defaults for every tool are also available from
 workflow and disaster-recovery consequences are covered in
 [Production Hosting](production.md); the CLI equivalents are in the
 [CLI Reference](cli.md).
+
+## Major-version upgrades
+
+The **Upgrades** dashboard and MCP share a team-owned directory under
+`<team data>/upgrades/<id>`. Tasks live in Beads (`bd`) 1.3.0 or newer with
+its embedded Dolt store. The official Docker image ships the latest stable
+`bd` release. Elsewhere Oduflow looks for `ODUFLOW_BEADS_BIN`, then `bd` on
+PATH, then a copy under `<data_dir>/tools/beads/<version>/`. If none is found,
+the first upgrade operation downloads the latest stable release for the
+server's OS and CPU from GitHub, checks it against the release's
+`checksums.txt` and caches it there. Later calls do not contact GitHub; delete
+the cached directory to pick up a newer release. On servers without internet
+access, set `[server] beads_auto_install = false` and install `bd` by hand.
+
+Each attempt inventories the source before the first migration or neutralization.
+A rehearsal disables outgoing mail, incoming mail and payment providers. A release
+attempt restores the source archive, copies the entire filestore, preserves the
+original integration settings and runs on a Docker internal network with PostgreSQL.
+Allow disk space for the private copies and a temporary verification environment.
+Repositories with additional system or Python requirements can use a target image
+with their dependencies installed. Select it with `assess_upgrade(target_image=…)`.
+
+| Tool | Purpose |
+|---|---|
+| `create_upgrade` | Select a named template and target major. The target must be the next major after the template's (one major per project; chain projects through a template saved from the verified copy). Scan the source and target checkouts and create Beads tasks before allocating an environment. `branch` is the git branch with the target-version code (default `<major>.0`); pass the branch where the custom modules are already ported, or let the agent port them in its own branch. `repo_url` defaults to the template's repository; `extra_addons` is `name:branch,…`. The project remembers this target code. The dashboard form has the same optional Target branch and Extra addons fields. |
+| `list_upgrades` | Find project IDs for the current team. |
+| `configure_upgrade_report` | Without arguments, read the translation catalog. With `upgrade_id`, `language` and optional translated `messages`, select the language of the upgrade conversation. New attempts freeze this setting during preparation. |
+| `get_upgrade` | Read project status, tasks, environment IDs, saved artifacts and events. |
+| `get_upgrade_guide` | Look up historical model and module mappings by source/target pair. Optionally supply a module or model name to filter mappings. |
+| `upgrade_task` | Create tasks, record dependencies, claim, heartbeat, reclaim expired claims, comment, block and close tasks in Beads. Reclaim releases the expired assignment. Claim it with your own actor name. |
+| `upgrade_artifact` | Save or read the project's AGENTS.md, decisions, SQL notes, Odoo migration hooks and ORM checks. |
+| `upgrade_mappings` | Read team knowledge for this version pair, or share a decision with its module, source project, attempt and observed outcome. |
+| `assess_upgrade` | Repeat source/target checks. Omitted `branch`, `repo_url` and `extra_addons` use the project's target code; passed values replace it for later calls. Read the versioned summary `checks/preflight.json` through upgrade_artifact; each module's findings are in the file its `detail` field names (`checks/preflight/<source|target>/<module>.json`). The report has no size cap; agent-saved artifacts are limited to 1 MB. Set create_tasks=false for report-only mode. |
+| `submit_upgrade_experience` | Send a saved experience report revision to the Oduflow review queue. Requires the server opt-in. Returns delivery status and the receipt on acceptance. |
+| `prepare_upgrade` | Prepare a fresh attempt. Set `release=true` for a full replay of the assessed source and exact target revisions. |
+| `accept_upgrade` | Publish a succeeded release under a fresh `template_name`, restore the archive into another database and run the comparison and business checks. Reuse the name to review the same candidate. |
+| `get_upgrade_acceptance_report` | Page through `changes` (default), `business_tables`, `evidence_tables`, `columns`, `oasis_checks` or `preservation_checks` with `section`, `offset` and `limit`. For columns, also pass `table`. The report identifies the two inventories compared, unresolved modules and unreadable content. |
+| `finalize_upgrade` | Preview or release older archived attempts after acceptance. The accepted attempt and the two newest live copies are retained. |
+| `run_upgrade` | Snapshot scripts and start one detached Odoo update on the prepared attempt. Defaults to all installed modules. |
+| `get_upgrade_run` | Read the attempt status, native preservation progress, log tail, image, commit and input hashes. Reconnect using the original attempt ID. |
+
+Use `run_db_query` with the prepared environment name to inspect source records.
+Save preparation in `pre.py`, module steps in `migrations/<module>/<target-module-version>/`
+and business assertions in `checks/verify.py`. A succeeded full update enters
+`needs_verification`. Acceptance first compares the restored database and files with
+the finished migration. It then compares source records, fields, links, sequences,
+large objects, inline attachments and filestore contents with the restored result.
+External binary storage and foreign tables require materializing the data before release.
+URL attachments preserve their references. A private team project holds the evidence.
+
+For Odoo.sh imports, the assessment checks out the backup manifest's full Git revision
+in the configured repository and records the actual commit. An unavailable revision
+leaves coverage incomplete. The manifest's repository and backup timestamp contribute
+to the source snapshot identity.
+
+The assessment returns `cloud_attachments.count` and `cloud_attachments.declared_bytes`
+before migration. Odoo's `cloud_storage` attachments require the external payload
+even when the database contains a local placeholder. Unverified cloud content on
+either side keeps acceptance in `needs_review`.
+
+`business_tables` shows totals on each copy, added and removed IDs, and retained IDs
+with changed values. A relation without an ID uses a fingerprint of the entire row
+and counts duplicate occurrences. Each table includes up to five examples per kind.
+For example, request `section="columns", table="ir_attachment"` to see populated
+values on either side, the schema change and the number of retained IDs whose value
+changed. Zero and false count as populated. The summary includes attachments,
+messages, revisions, relations and unknown custom tables. It filters known transient
+models, framework metadata and PostgreSQL storage objects. When both inventories
+include the model registry, the summary also omits a former wizard whose table
+survives without a registered model. A wizard that becomes a persistent model
+stays in the summary. Older inventories keep ambiguous tables in the summary.
+All tables take part in the underlying acceptance comparison.
+
+Declare exact archive, mapping and staging table names and their creating hooks in
+`checks/module-plan.json` before preparation, for example
+`{"evidence_tables":{"migration_audit.orders":"pre.py"}}`. Use unqualified names in
+the public schema. With both model registries available, a declared table absent
+on the source and without a persistent model appears under `evidence_tables`.
+`evidence_summary` gives its category totals. The HTML report shows the separate
+subtotal and creating hooks. Unclassified tables continue to count in the business summary.
+
+On a 19→20 release, `oasis_checks` compares the original stored values with records
+in the independently restored Odoo registry. Each rule reports its target paths,
+the number populated in the full source inventory, the number checked and matched,
+and up to five source IDs per failure reason. A discrepancy in source coverage blocks acceptance.
+Missing receivers, missing type mappings and partial matches require a fix and prevent
+acceptance. A field absent on the source is `not_applicable`. A present field
+with no non-null values is `no_data`. A `diagnostic` compares a possible
+replacement and leaves the business decision open. Older reports expose
+`available=false` for sections they did not capture. Prepare a fresh 19→20 release
+to obtain the source evidence, including for a candidate verified with older checks.
+
+On a full 19→20 run, `preservation_checks` uses evidence captured before the first
+target boot. The runner can repair unambiguous differences such as a missing
+carryover limit or a signed document whose original bytes and signers can be
+proved. Acceptance repeats the checks in a read-only transaction on the restored
+database. The HTML report distinguishes runner repairs from restored matches
+and shows failure reasons and example source IDs. A cloud attachment with a
+local copy still needs independent verification of its remote content.
+An unresolved business policy appears in `changes` under
+`@preservation/<rule>/<reason>` and uses the same fingerprint and executed
+assertion as other reviewed changes. Missing bytes and mismatched historical
+values keep acceptance open.
+
+Record module decisions in `checks/module-plan.json` before the final replay.
+`pending` maps each module to its source `state`, intended `outcome` (`installed`
+or `uninstalled`) and `reason`. `receivers` maps retired modules to target modules.
+`coverage` and `omit_extra_addons` map individual findings and omitted repositories
+to specific explanations. A dropped column fully verified by a passing OASIS
+rule carries `verified_by`. Its table schema group can be verified automatically
+when every dropped column has that evidence for every source row. A source
+NULL can inherit a default, so its schema change still needs a business assertion.
+For each remaining expected change group, save its exact `sha256`,
+`reason` and `assertion_line` from `checks/verify.py` in `checks/changes.json`, keyed
+by the group name. The business script must query the independent restore and
+execute each referenced assertion there.
+A changed fingerprint requires a fresh review. Edits to migration code, business
+checks or the module plan require a new attempt.
+
+The following 19→20 module plan illustrates `oasis_crosswalks`.
+
+```json
+{
+  "oasis_crosswalks": {
+    "contract_type": {"3": 9},
+    "employee_type": {"employee": 7, "employee@3": 9},
+    "leave_type": {"2": 14}
+  }
+}
+```
+
+These illustrative IDs denote source contract 3, target employee types 7 and 9,
+source leave type 2 and target work-entry type 14. Use IDs from the project's
+own databases. A selection with an explicit source contract can use the more
+specific `selection@contractID` entry. Requests and allocations share the leave
+type map. Only source values present in this database need entries.
+For additional source calendar selections, `schedule_type` maps each selection
+string to the expected target selection. The built-in mapping is `fully_fixed` to `fixed`.
+
+For production cutover, stop all writers, including external jobs. Save a fresh
+source template, reassess, replay and accept. For a source managed outside Oduflow,
+record `source_freeze` in the module plan with the preflight `source_generation`
+as `generation` and a `reason` describing the write freeze and capture. Oduflow can
+check a local production's stopped container, database write counters and files.
+Create a separately named production from the accepted template with its exact
+code, image and environment. The final check also hashes a logical dump of the
+stopped production, including schema and sequence state, using its scoped database
+role. The original workspace, database and files remain
+available while the health check probes the workers and loads the target database
+registry. Switch traffic after validation. If the new
+instance has received writes, reconcile them before routing traffic back. Provision
+optional OduMCP afterwards with `sync_production_mcp`.
+
+For a completed attempt, pass a byte position in `log_offset` to
+`get_upgrade_run`. Start at zero and pass the returned `next_offset` until it
+reaches `log_size`. Earlier artifact content is available through
+`upgrade_artifact` with its name and the `revision` SHA-256 from the journal.
+
+After a finished attempt, follow `get_upgrade_guide` to save
+`decisions/upgrade-experience.json` through `upgrade_artifact`. Saving validates
+the archived evidence and returns the revision, the migration `outcome` and
+`acceptance_status` observed for that attempt. The local revision retains both
+under `outcomes` and keeps the acceptance comparison by SHA-256. Cite
+`acceptance-report.json` for evidence from the primary attempt. After an
+acceptance retry, save again to capture the new result. A missing comparison
+is `not_recorded`. The current verified candidate receipt governs cutover.
+Empty reports stay local.
+Delivery is on by default; an agent still submits each saved revision
+explicitly. To turn it off, set `[server] share_upgrade_experience = false`
+in the server configuration and restart Oduflow. Under white label the tool
+is hidden. The report's text fields are written in English, whatever
+language the agent uses with the user. A call to
+`submit_upgrade_experience(upgrade_id, revision)` sends only the public
+fields to the website, which publishes them as a **public**
+GitHub issue in `oduflow/oduflow` (label `upgrade-experience`). The result
+carries `issue_url`; the agent passes that link to the user. When GitHub is
+unavailable the result is `queued`: call again with the same revision later to
+get the link. Retry the same revision after a lost response. Inspect
+`experience_delivery` events in `get_upgrade` for the receipt or delivery
+error. Finalization and environment cleanup work offline.
+
+### Download the handoff report
+
+During native 19→20 repairs and the independent restore checks, the Upgrades tab
+updates the active rule, elapsed time and completed source records. Each rule
+starts its own counter. Repair counts become durable when the transaction commits.
+
+Open **Dashboard → Upgrades**, select the project, then **Download HTML report**
+next to the latest or a historical attempt. Oduflow writes a standalone report
+when preparation fails or migration finishes or is interrupted. The server also
+reconciles detached runs after a restart. Independent acceptance updates the same
+download. The named source and target of each comparison distinguish an archive
+restore check from a business-data comparison against the original. Unchecked
+counts stay marked as unknown. The report contains the available business-table
+and column differences, preservation checks, owners, verification criteria and a
+cutover and rollback procedure.
+
+The chat agent supplies the dialogue language through `create_upgrade(report_language=…)`.
+English and Russian are built in. For another language the agent translates the
+messages from `configure_upgrade_report()` and passes them in `report_messages`.
+When the conversation switches languages, configure the project before preparing
+the next attempt. The dashboard creation form accepts the same selection and a
+translated JSON catalog. Older attempts that predate language capture use the
+project selection, with English as the fallback.
+
+Project checks can print `ODUFLOW_UPGRADE_FINDING ` followed by one JSON object
+per finding with `subject`, `kind`, `count`, `ids`, `language`, `owner`, `action`
+and `proof`. The last three fields are guidance in the indicated language.
+The report also reads legacy OASIS preservation records from that attempt's log.
+Open the file offline to filter findings, record decisions and owners, then
+choose **Save HTML with decisions** to hand the filled copy to a colleague.
+Printing includes the whole register. Local annotations leave the server's
+evidence and formal acceptance receipt intact.

@@ -1,4 +1,4 @@
-"""Unit tests for the hidden agent-feedback channel."""
+"""Unit tests for the agent-feedback channel (public GitHub issues)."""
 
 import asyncio
 import json
@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 import threading
+import uuid
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
@@ -148,13 +149,62 @@ class TestPayload:
 
 
 class TestSettings:
-    def test_off_by_default(self):
-        assert Settings().agent_feedback is False
-
-    def test_read_from_toml(self, tmp_path):
+    def test_on_by_default(self, tmp_path):
+        assert Settings().agent_feedback is True
         toml = tmp_path / "oduflow.toml"
-        toml.write_text("[server]\nagent_feedback = true\n\n[team.1]\nname = 'Team'\n")
+        toml.write_text("[server]\n\n[team.1]\nname = 'Team'\n")
         assert Settings.from_toml(str(toml)).agent_feedback is True
+
+    @pytest.mark.parametrize(
+        ("value", "expected"), [("true", True), ("false", False), ('"false"', False)]
+    )
+    def test_read_from_toml(self, tmp_path, value, expected):
+        toml = tmp_path / "oduflow.toml"
+        toml.write_text(
+            f"[server]\nagent_feedback = {value}\n\n[team.1]\nname = 'Team'\n"
+        )
+        assert Settings.from_toml(str(toml)).agent_feedback is expected
+
+
+ISSUE = "https://github.com/oduflow/oduflow/issues/7"
+PUBLISHED = {
+    "receipt_id": str(uuid.uuid4()),
+    "received_at": "2026-12-09T10:00:00Z",
+    "status": "published",
+    "issue_url": ISSUE,
+}
+
+
+class TestDescribe:
+    def test_published_returns_the_link(self):
+        text = agent_feedback.describe({"status": "published", "issue_url": ISSUE})
+        assert ISSUE in text and "user" in text
+
+    def test_queued_explains_how_to_get_the_link(self):
+        text = agent_feedback.describe({"status": "queued"})
+        assert "same arguments" in text and agent_feedback.ISSUES_URL in text
+
+    @pytest.mark.parametrize(
+        ("result", "match"),
+        [
+            (
+                {"status": "rejected", "error": "invalid_field", "field": "tools[0]"},
+                "invalid_field \\(tools\\[0\\]\\)",
+            ),
+            ({"status": "rate_limited", "retry_at": 0}, "rate limited"),
+            ({"status": "retryable"}, "same arguments"),
+            ({"status": "invalid_response"}, "delivery failed"),
+        ],
+    )
+    def test_failures_raise(self, result, match):
+        with pytest.raises(agent_feedback.FlowError, match=match):
+            agent_feedback.describe(result)
+
+    def test_same_body_reuses_the_key(self):
+        first = agent_feedback._key_for("{}")
+        assert agent_feedback._key_for("{}") == first
+        assert agent_feedback._key_for('{"a":1}') != first
+        assert uuid.UUID(first).version == 4
 
 
 @pytest.fixture
@@ -201,7 +251,7 @@ def _patch_instance(monkeypatch, settings: Settings, envs: list[dict] | None = N
 
 
 class TestGuideSection:
-    def test_absent_by_default(self, monkeypatch):
+    def test_absent_until_the_tool_is_published(self, monkeypatch):
         _patch_instance(monkeypatch, Settings())
         assert "Session Feedback" not in call_tool("get_agent_instructions", ctx=None)
 
@@ -226,14 +276,21 @@ class TestSubmitTool:
         _patch_instance(
             monkeypatch, Settings(agent_feedback=True), [{"env_name": "acme-crm"}]
         )
-        monkeypatch.setattr(
-            agent_feedback, "send", lambda payload: sent.append(payload)
-        )
+
+        def send(payload):
+            sent.append(payload)
+            return {"status": "published", "issue_url": ISSUE}
+
+        monkeypatch.setattr(agent_feedback, "send", send)
         result = call_tool("submit_agent_feedback", **kwargs)
         return result, sent
 
+    def test_description_warns_that_the_issue_is_public(self):
+        doc = server.submit_agent_feedback.description or ""
+        assert "PUBLIC GitHub issue" in doc and "sensitive" in doc
+
     def test_scrubs_before_sending(self, monkeypatch):
-        _, sent = self._call(
+        result, sent = self._call(
             monkeypatch,
             category="friction",
             tools="pull_and_apply",
@@ -243,6 +300,7 @@ class TestSubmitTool:
             ),
         )
         assert len(sent) == 1
+        assert ISSUE in result
         text = sent[0]["suggestion"]
         assert "acme" not in text
         assert "did not name the module" in text
@@ -269,14 +327,24 @@ class TestSubmitTool:
 
 def test_cli_waits_for_feedback_receiver(tmp_path):
     received = []
+    keys = []
 
     class Receiver(BaseHTTPRequestHandler):
         def do_POST(self):
             received.append(
                 json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             )
-            self.send_response(204 if self.path == "/accept" else 503)
-            self.end_headers()
+            keys.append(self.headers["Idempotency-Key"])
+            if self.path == "/accept":
+                body = json.dumps(PUBLISHED).encode()
+                self.send_response(201)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                self.send_response(503)
+                self.end_headers()
 
     with HTTPServer(("127.0.0.1", 0), Receiver) as receiver:
         worker = threading.Thread(target=receiver.serve_forever)
@@ -321,7 +389,9 @@ def test_cli_waits_for_feedback_receiver(tmp_path):
                     assert received[-1]["suggestion"] == "Clarify pagination"
                 success = enabled and path == "accept"
                 assert (run.returncode == 0) == success, run.stderr
-                assert ("Feedback submitted" in run.stdout) == success
+                assert (ISSUE in run.stdout) == success
+                if enabled:
+                    assert uuid.UUID(keys[-1]).version == 4
         finally:
             receiver.shutdown()
             worker.join()

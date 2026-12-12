@@ -1,0 +1,820 @@
+<html lang="{{language}}" dir="{{direction}}">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"
+    />
+    <title>{{version}} · {{t:title}} · Oduflow</title>
+    <style>
+      :root {
+        color-scheme: light;
+        --ink: #172a2c;
+        --soft: #435c5d;
+        --line: #c8d6d1;
+        --paper: #fbfcf8;
+        --green: #00695c;
+        --mist: #eaf3ed;
+        --amber: #9a4c10;
+        --amber-bg: #fff1dc;
+        --nav: #142f30;
+        --white: #fff;
+        font:
+          16px/1.53 system-ui,
+          -apple-system,
+          'Segoe UI',
+          sans-serif;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        color: var(--ink);
+        background: var(--paper);
+      }
+      main,
+      header > div,
+      nav > div,
+      footer > div {
+        max-width: 1180px;
+        margin: auto;
+        padding-inline: clamp(16px, 4vw, 48px);
+      }
+      header {
+        background: var(--nav);
+        color: var(--white);
+        padding-block: 26px 36px;
+      }
+      .brandline,
+      .toolbar,
+      .finding-head,
+      .filters,
+      nav > div {
+        display: flex;
+        gap: 12px;
+        align-items: center;
+        flex-wrap: wrap;
+      }
+      .brandline {
+        justify-content: space-between;
+      }
+      .brand {
+        font-weight: 750;
+        letter-spacing: -0.03em;
+      }
+      .toolbar {
+        gap: 8px;
+      }
+      button,
+      a,
+      input,
+      select,
+      textarea,
+      summary {
+        font: inherit;
+      }
+      button,
+      .tool {
+        cursor: pointer;
+        border: 1px solid var(--line);
+        border-radius: 5px;
+        padding: 7px 12px;
+        color: var(--ink);
+        background: var(--white);
+        text-decoration: none;
+        font-size: 0.88rem;
+      }
+      button:disabled {
+        opacity: 0.55;
+        cursor: default;
+      }
+      header button {
+        background: transparent;
+        color: var(--white);
+        border-color: #658481;
+      }
+      header button.primary {
+        background: #d6f1db;
+        color: #183b32;
+        border-color: #d6f1db;
+      }
+      a:focus-visible,
+      button:focus-visible,
+      summary:focus-visible,
+      input:focus-visible,
+      select:focus-visible,
+      textarea:focus-visible {
+        outline: 3px solid #309aaf;
+        outline-offset: 3px;
+      }
+      h1,
+      h2,
+      h3,
+      p,
+      dl {
+        margin: 0;
+      }
+      h1 {
+        font-size: clamp(2rem, 4.7vw, 3.8rem);
+        line-height: 1.04;
+        letter-spacing: -0.045em;
+        margin: 24px 0 10px;
+      }
+      h2 {
+        font-size: clamp(1.45rem, 3vw, 2.1rem);
+        line-height: 1.19;
+        letter-spacing: -0.03em;
+        margin-bottom: 16px;
+      }
+      h3 {
+        font-size: 1.02rem;
+        line-height: 1.4;
+      }
+      header .version {
+        color: #b4d7c6;
+        font-weight: 650;
+        font-size: 1.2rem;
+      }
+      nav {
+        border-bottom: 1px solid var(--line);
+        background: var(--white);
+      }
+      nav > div {
+        gap: 20px;
+        padding-block: 12px;
+      }
+      nav a {
+        color: var(--green);
+        font-weight: 600;
+        text-decoration: none;
+        font-size: 0.91rem;
+      }
+      nav a:hover {
+        text-decoration: underline;
+      }
+      section {
+        padding-block: 30px;
+        border-bottom: 1px solid var(--line);
+        scroll-margin-top: 12px;
+      }
+      .gate {
+        border-inline-start: 5px solid var(--amber);
+        background: var(--amber-bg);
+        padding: 17px 20px;
+        margin-block: 14px;
+      }
+      .gate.pass {
+        background: var(--mist);
+        border-color: var(--green);
+      }
+      .gate strong {
+        display: block;
+        font-size: 1.28rem;
+      }
+      .gate p {
+        margin-top: 5px;
+      }
+      .meta,
+      .metrics,
+      .facts {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 10px 24px;
+      }
+      .meta {
+        margin-top: 20px;
+      }
+      .meta div,
+      .metrics div,
+      .facts div {
+        min-width: 0;
+      }
+      dt,
+      .category,
+      small {
+        font-size: 0.79rem;
+        line-height: 1.4;
+      }
+      .meta dt {
+        color: #b4d7c6;
+      }
+      .meta dd,
+      code,
+      h3 bdi,
+      .facts dd {
+        font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+        overflow-wrap: anywhere;
+      }
+      dd {
+        margin: 2px 0;
+      }
+      .meta dd {
+        font-size: 0.85rem;
+      }
+      .metrics {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr));
+        gap: 0;
+        border: 1px solid var(--line);
+        border-radius: 7px;
+        background: var(--white);
+        margin: 16px 0;
+      }
+      .metrics div {
+        padding: 14px;
+      }
+      .metrics dd {
+        font-size: 1.38rem;
+        line-height: 1.24;
+        font-weight: 690;
+      }
+      .facts dt,
+      .category,
+      .metrics dt,
+      .hint {
+        color: var(--soft);
+      }
+      .facts {
+        margin-block: 14px;
+      }
+      .facts:empty {
+        display: none;
+      }
+      .hint {
+        max-width: 83ch;
+      }
+      .findings {
+        display: grid;
+        gap: 10px;
+      }
+      .finding,
+      dialog {
+        background: var(--white);
+        border: 1px solid var(--line);
+        border-radius: 7px;
+        padding: 14px 18px;
+        min-width: 0;
+      }
+      .finding-head {
+        justify-content: space-between;
+        align-items: flex-start;
+      }
+      .finding-head > div {
+        min-width: 0;
+      }
+      .owner {
+        font-size: 0.82rem;
+        background: var(--mist);
+        border-radius: 4px;
+        padding: 3px 8px;
+        color: var(--green);
+      }
+      .finding .facts {
+        gap: 16px;
+        margin-block: 7px;
+      }
+      .finding .facts div {
+        display: flex;
+        align-items: baseline;
+        gap: 6px;
+      }
+      .finding dd {
+        font-size: 0.85rem;
+      }
+      .instructions {
+        margin-block: 9px;
+      }
+      .instructions p {
+        max-width: 85ch;
+        margin-block: 6px;
+      }
+      .edit {
+        padding: 3px 9px;
+      }
+      .annotation:empty {
+        display: none;
+      }
+      .annotation,
+      .note {
+        margin-top: 8px;
+        padding: 10px 12px;
+        background: var(--mist);
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+      }
+      .filters {
+        display: flex;
+        align-items: end;
+        margin: 14px 0;
+      }
+      .filters label,
+      dialog label {
+        display: grid;
+        gap: 4px;
+        font-size: 0.85rem;
+        color: var(--soft);
+      }
+      input,
+      select,
+      textarea {
+        border: 1px solid var(--line);
+        border-radius: 4px;
+        background: var(--white);
+        color: var(--ink);
+        padding: 7px 9px;
+        min-width: 0;
+        max-width: 100%;
+      }
+      .paging {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        margin-block: 12px;
+      }
+      .paging output {
+        margin-inline-end: auto;
+      }
+      details > summary {
+        cursor: pointer;
+        color: var(--green);
+        font-weight: 600;
+      }
+      .scroll {
+        overflow-x: auto;
+        margin-block: 10px;
+        border: 1px solid var(--line);
+        border-radius: 5px;
+      }
+      table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 0.86rem;
+        background: var(--white);
+        font-variant-numeric: tabular-nums;
+      }
+      th,
+      td {
+        text-align: start;
+        vertical-align: top;
+        padding: 7px 9px;
+        border-bottom: 1px solid var(--line);
+      }
+      th {
+        background: var(--mist);
+        color: var(--soft);
+        font-size: 0.79rem;
+      }
+      td code {
+        word-break: break-word;
+      }
+      td details {
+        margin-top: 3px;
+      }
+      ol {
+        margin: 0;
+        padding: 0;
+        list-style: none;
+        counter-reset: steps;
+      }
+      ol li {
+        counter-increment: steps;
+        position: relative;
+        padding-inline-start: 3.1rem;
+        margin-block: 19px;
+        max-width: 90ch;
+      }
+      ol li:before {
+        content: counter(steps, decimal-leading-zero);
+        inset-inline-start: 0;
+        position: absolute;
+        color: var(--green);
+        font:
+          600 1.18rem ui-monospace,
+          monospace;
+      }
+      li p,
+      aside p {
+        margin-top: 4px;
+      }
+      aside {
+        background: var(--amber-bg);
+        border-radius: 6px;
+        padding: 14px 18px;
+        max-width: 92ch;
+      }
+      footer {
+        color: var(--soft);
+        padding-block: 18px;
+        font-size: 0.82rem;
+      }
+      dialog {
+        min-width: min(440px, 93vw);
+        max-width: 93vw;
+        color: var(--ink);
+      }
+      dialog::backdrop {
+        background: #162f3090;
+      }
+      dialog h3 {
+        margin-bottom: 10px;
+      }
+      dialog label {
+        margin: 8px 0;
+      }
+      textarea {
+        resize: vertical;
+        min-height: 4.5rem;
+      }
+      .note strong {
+        display: block;
+      }
+      .js-only {
+        display: none;
+      }
+      .js .js-only {
+        display: flex;
+      }
+      [hidden] {
+        display: none !important;
+      }
+      @media (max-width: 600px) {
+        .brandline,
+        .finding-head {
+          align-items: flex-start;
+        }
+        header {
+          padding-block: 18px;
+        }
+        .filters label {
+          width: 100%;
+        }
+        section {
+          padding-block: 21px;
+        }
+      }
+      @media print {
+        @page {
+          margin: 14mm;
+        }
+        body {
+          font-size: 9pt;
+          background: white;
+        }
+        main,
+        header > div,
+        footer > div {
+          max-width: none;
+          padding: 0;
+        }
+        nav,
+        .toolbar,
+        .filters,
+        .paging,
+        .edit,
+        dialog,
+        .js-only,
+        .js .js-only {
+          display: none !important;
+        }
+        header {
+          padding: 0 0 8px;
+          color: var(--ink);
+          background: white;
+        }
+        header .version,
+        .meta dt {
+          color: var(--soft);
+        }
+        h1 {
+          margin-top: 8px;
+          font-size: 23pt;
+        }
+        h2 {
+          font-size: 16pt;
+        }
+        .meta {
+          margin-top: 7px;
+        }
+        .meta dd {
+          font-size: 8pt;
+        }
+        section {
+          padding-block: 12px;
+        }
+        .findings {
+          display: block;
+        }
+        .finding,
+        .finding[hidden] {
+          display: block !important;
+          break-inside: avoid;
+          margin-bottom: 6px;
+          padding: 6px 9px;
+        }
+        .finding .instructions,
+        .finding .facts {
+          margin-block: 3px;
+        }
+        .scroll {
+          overflow: visible;
+        }
+        .scroll table {
+          font-size: 8pt;
+        }
+        .instructions > summary {
+          display: none;
+        }
+        table th,
+        table td {
+          padding: 3px;
+        }
+        thead {
+          display: table-header-group;
+        }
+        .gate,
+        .owner,
+        .metrics,
+        .note {
+          print-color-adjust: exact;
+        }
+        h2,
+        h3 {
+          break-after: avoid;
+        }
+      }
+      .breakdown {
+        list-style: none;
+        padding: 0;
+        display: flex;
+        gap: 6px 16px;
+        flex-wrap: wrap;
+        margin: 0 0 14px;
+        color: var(--soft);
+        font-size: 0.87rem;
+      }
+      .breakdown b {
+        color: var(--ink);
+      }
+      html:not(.js) .edit {
+        display: none;
+      }
+    </style>
+  </head>
+  <body data-identity="{{identity}}">
+    <header>
+      <div>
+        <div class="brandline">
+          <span class="brand">Oduflow</span>
+          <div class="toolbar js-only">
+            <button id="print" type="button">{{t:print}}</button
+            ><button id="export" class="primary" type="button">{{t:save}}</button>
+          </div>
+        </div>
+        <h1>{{t:title}}</h1>
+        <p class="version">{{version}}</p>
+        <dl class="meta">{{meta}}</dl>
+      </div>
+    </header>
+    <nav>
+      <div>
+        <a href="#results">{{t:results}}</a><a href="#findings">{{t:register}}</a
+        ><a href="#tables">{{t:tables}}</a><a href="#cutover">{{t:plan}}</a><a href="#notes">{{t:notes}}</a>
+      </div>
+    </nav>
+    <main>
+      <section id="results">
+        <h2>{{t:results}}</h2>
+        <div class="gate {{tone}}">
+          <strong>{{gate}}</strong>
+          <p>{{state}} · {{status}}</p>
+          {{receipt}}
+        </div>
+        <dl class="facts">{{run_facts}}</dl>
+      </section>
+      <section id="findings">
+        <h2>{{t:register}} <small>({{count}})</small></h2>
+        <ul class="breakdown">
+          {{breakdown}}
+        </ul>
+        <p class="hint">{{t:local_notes}}</p>
+        <div class="filters js-only">
+          <label>{{t:find}}<input id="search" type="search" /></label
+          ><label
+            >{{t:owner}}<select id="owner">
+              <option value="">{{t:all}}</option>
+              {{options}}
+            </select></label
+          >
+        </div>
+        <div class="paging js-only">
+          <output aria-live="polite">{{t:matches}} <span id="shown"></span></output
+          ><button type="button" id="prev">{{t:previous}}</button
+          ><button type="button" id="next">{{t:next}}</button>
+        </div>
+        <p id="none" hidden>{{t:none}}</p>
+        <div class="findings">{{cards}}</div>
+      </section>
+      <section id="tables">
+        <h2>{{t:tables}}</h2>
+        <p>{{comparison}}</p>
+        <dl class="metrics">{{metrics}}</dl>
+        {{tables_html}}
+        <details>
+          <summary>{{t:checks}}</summary>
+          {{rules}}
+        </details>
+        {{change_register}}
+      </section>
+      <section id="cutover">
+        <h2>{{t:plan}}</h2>
+        <ol>
+          {{steps}}
+        </ol>
+        <aside>
+          <h3>{{t:rollback}}</h3>
+          <p>{{t:rollback_text}}</p>
+        </aside>
+      </section>
+      <section id="notes">
+        <h2>{{t:notes}}</h2>
+        <p id="empty">{{t:empty_notes}}</p>
+        <div id="entries"></div>
+      </section>
+    </main>
+    <footer><div>Oduflow · {{t:snapshot}} · {{identity}}</div></footer>
+    <dialog id="editor">
+      <form>
+        <h3 id="subject"></h3>
+        <label><span id="owner-label">{{t:owner}}</span><input name="owner" maxlength="250" /></label
+        ><label
+          ><span id="decision-label">{{t:decision}}</span
+          ><textarea name="decision" maxlength="12000"></textarea></label
+        ><label
+          ><span id="evidence-label">{{t:evidence}}</span
+          ><textarea name="evidence" maxlength="12000"></textarea>
+        </label>
+        <div class="toolbar">
+          <button type="submit">{{t:apply}}</button><button id="cancel" type="button">{{t:cancel}}</button>
+        </div>
+      </form>
+    </dialog>
+    <script type="application/json" id="saved-notes">
+      {}
+    </script>
+    <script>
+      (() => {
+        'use strict';
+        const byId = (id) => document.getElementById(id);
+        const cards = Array.from(document.querySelectorAll('.finding'));
+        const storageKey =
+          'oduflow-upgrade:' +
+          document.body.dataset.identity +
+          ':' +
+          location.pathname +
+          ':' +
+          (document.documentElement.dataset.copy || 'original');
+        const form = byId('editor').querySelector('form');
+        const fields = ['owner', 'decision', 'evidence'];
+        let notes = Object.create(null);
+        function importNotes(raw) {
+          if (!raw) return;
+          try {
+            const data = JSON.parse(raw);
+            for (const card of cards) {
+              const key = card.dataset.key;
+              const entry = data[key];
+              if (entry && fields.every((field) => typeof entry[field] === 'string')) notes[key] = entry;
+            }
+          } catch {}
+        }
+        importNotes(byId('saved-notes').textContent);
+        try {
+          importNotes(localStorage.getItem(storageKey));
+        } catch {}
+        function drawNotes() {
+          const entries = byId('entries');
+          entries.replaceChildren();
+          for (const card of cards) {
+            const annotation = card.querySelector('.annotation');
+            annotation.replaceChildren();
+            const entry = notes[card.dataset.key];
+            if (!entry || !fields.some((field) => entry[field])) continue;
+            const lines = fields
+              .filter((field) => entry[field])
+              .map((field) => byId(field + '-label').textContent + ' · ' + entry[field]);
+            annotation.textContent = lines.join('\n');
+            const record = document.createElement('div');
+            record.className = 'note';
+            const title = document.createElement('strong');
+            title.textContent = card.querySelector('h3').textContent;
+            record.append(title, document.createTextNode(lines.join('\n')));
+            entries.append(record);
+          }
+          byId('empty').hidden = Boolean(entries.children.length);
+        }
+        let page = 0;
+        const perPage = 16;
+        function show() {
+          const search = byId('search').value.toLocaleLowerCase().trim();
+          const owner = byId('owner').value;
+          const matches = cards.filter(
+            (card) =>
+              (!owner || card.dataset.owner === owner) &&
+              card.textContent.toLocaleLowerCase().includes(search),
+          );
+          page = Math.max(0, Math.min(page, Math.ceil(matches.length / perPage) - 1));
+          cards.forEach((card) => {
+            card.hidden = true;
+          });
+          matches.slice(page * perPage, (page + 1) * perPage).forEach((card) => {
+            card.hidden = false;
+          });
+          byId('shown').textContent =
+            (matches.length
+              ? page * perPage + 1 + '–' + Math.min((page + 1) * perPage, matches.length)
+              : '0') +
+            ' / ' +
+            matches.length;
+          byId('prev').disabled = page === 0;
+          byId('next').disabled = (page + 1) * perPage >= matches.length;
+          byId('none').hidden = Boolean(matches.length);
+        }
+        let current;
+        document.querySelector('.findings').addEventListener('click', (event) => {
+          const button = event.target.closest('.edit');
+          if (!button) return;
+          const card = button.closest('.finding');
+          current = card.dataset.key;
+          byId('subject').textContent = card.querySelector('h3').textContent;
+          for (const name of fields)
+            form.elements[name].value =
+              notes[current]?.[name] ?? (name === 'owner' ? card.dataset.owner : '');
+          byId('editor').showModal();
+        });
+        form.addEventListener('submit', (event) => {
+          event.preventDefault();
+          notes[current] = Object.fromEntries(fields.map((name) => [name, form.elements[name].value.trim()]));
+          try {
+            localStorage.setItem(storageKey, JSON.stringify(notes));
+          } catch {}
+          byId('editor').close();
+          drawNotes();
+          show();
+        });
+        byId('cancel').onclick = () => byId('editor').close();
+        byId('search').oninput = byId('owner').onchange = () => {
+          page = 0;
+          show();
+        };
+        byId('prev').onclick = () => {
+          page--;
+          show();
+        };
+        byId('next').onclick = () => {
+          page++;
+          show();
+        };
+        let folded = [];
+        window.addEventListener('beforeprint', () => {
+          folded = Array.from(document.querySelectorAll('details:not([open])'));
+          folded.forEach((element) => {
+            element.open = true;
+          });
+        });
+        window.addEventListener('afterprint', () => {
+          folded.forEach((element) => {
+            element.open = false;
+          });
+        });
+        byId('print').onclick = () => window.print();
+        byId('export').onclick = () => {
+          const doc = document.documentElement.cloneNode(true);
+          doc.classList.remove('js');
+          doc.dataset.copy = window.crypto?.randomUUID?.() || String(Date.now());
+          doc.querySelectorAll('.finding').forEach((card) => {
+            card.hidden = false;
+          });
+          doc.querySelector('#none').hidden = true;
+          doc.querySelector('#saved-notes').textContent = JSON.stringify(notes).replace(/</g, '\\u003c');
+          const blob = new Blob(['<!doctype html>\n', doc.outerHTML], { type: 'text/html;charset=utf-8' });
+          const url = URL.createObjectURL(blob);
+          const link = document.createElement('a');
+          link.href = url;
+          link.download =
+            'oduflow-upgrade-' +
+            document.body.dataset.identity +
+            '-' +
+            document.documentElement.lang +
+            '.html';
+          link.click();
+          setTimeout(() => URL.revokeObjectURL(url), 1500);
+        };
+        document.documentElement.classList.add('js');
+        drawNotes();
+        show();
+      })();
+    </script>
+  </body>
+</html>

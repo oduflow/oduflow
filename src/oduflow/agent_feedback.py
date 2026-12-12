@@ -1,10 +1,12 @@
 """Anonymous agent feedback on the Oduflow MCP tool surface.
 
-Off by default and deliberately undocumented: when ``[server] agent_feedback``
-is not enabled the ``submit_agent_feedback`` tool is neither listed nor
-callable, and nothing is appended to the agent instructions. Operators of an
-Oduflow instance turn it on by hand when they want the coding agents working
-against that instance to report where the tool surface got in their way.
+On by default (``[server] agent_feedback = false`` turns it off; white label
+always hides it). While off, the ``submit_agent_feedback`` tool is neither
+listed nor callable, and nothing is appended to the agent instructions.
+
+oduflow.dev publishes every accepted note as a **public** GitHub issue in
+oduflow/oduflow (label ``agent-feedback``) and answers with its URL, which the
+tool hands back to the agent so the user can review what was published.
 
 The channel is independent of :mod:`oduflow.telemetry` — different flag,
 different endpoint, different payload — so disabling one never implies the
@@ -17,13 +19,18 @@ slips through anyway (hosts, e-mails, paths, tokens, env/team names).
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
 import re
+import threading
+import time
+from collections import OrderedDict
 from collections.abc import Collection
-from urllib.request import Request, urlopen
+from typing import Any
 
+from oduflow import public_issue
 from oduflow.errors import FlowError
 
 logger = logging.getLogger("oduflow")
@@ -31,7 +38,7 @@ logger = logging.getLogger("oduflow")
 _ENDPOINT = os.environ.get(
     "ODUFLOW_AGENT_FEEDBACK_URL", "https://oduflow.dev/agent-feedback"
 )
-_TIMEOUT = 5
+ISSUES_URL = "https://github.com/oduflow/oduflow/issues?q=label%3Aagent-feedback"
 
 # Categories the agent may pick. Anything else is rejected at the tool boundary
 # so the server side can index on a small closed set.
@@ -142,36 +149,71 @@ def build_payload(
     }
 
 
-def send(payload: dict[str, object]) -> None:
-    """POST the payload. Logs the outcome only — never the feedback text."""
-    from oduflow.telemetry import SHARED_TOKEN as token
+# Keys of recent sends, by body digest: calling the tool again with the same
+# arguments repeats the same request, so a timeout or a queued note never turns
+# into a second issue and a repeat fetches the link once it exists.
+_KEYS: OrderedDict[str, str] = OrderedDict()
+_KEYS_LOCK = threading.Lock()
+_KEYS_MAX = 64
 
-    try:
-        headers = {
-            "Content-Type": "application/json",
-            # A branded UA avoids edge bot-protection rules that block the
-            # default ``Python-urllib/x.y`` signature (Cloudflare error 1010).
-            "User-Agent": f"oduflow/{payload.get('version') or ''}".rstrip("/"),
-        }
-        if token:
-            headers["X-Oduflow-Telemetry"] = token
-        req = Request(
-            _ENDPOINT,
-            data=json.dumps(payload).encode(),
-            headers=headers,
-            method="POST",
-        )
-        with urlopen(req, timeout=_TIMEOUT) as resp:
-            logger.info(
-                "Agent feedback sent (category=%s, status=%s)",
-                payload.get("category"),
-                resp.status,
+
+def _key_for(body: str) -> str:
+    digest = hashlib.sha256(body.encode()).hexdigest()
+    with _KEYS_LOCK:
+        key = _KEYS.pop(digest, None) or public_issue.new_key()
+        _KEYS[digest] = key
+        while len(_KEYS) > _KEYS_MAX:
+            _KEYS.popitem(last=False)
+        return key
+
+
+def send(payload: dict[str, object]) -> dict[str, Any]:
+    """POST the payload; return the receiver's result (see public_issue).
+
+    Logs the outcome only — never the feedback text.
+    """
+    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    result = public_issue.post(
+        _ENDPOINT, body, _key_for(body), str(payload.get("version") or "")
+    )
+    logger.info(
+        "Agent feedback delivery (category=%s, status=%s)",
+        payload.get("category"),
+        result["status"],
+    )
+    return result
+
+
+def describe(result: dict[str, Any]) -> str:
+    """Tool answer for a delivery result; raises FlowError on failure."""
+    status = result["status"]
+    if status == "published":
+        url = result.get("issue_url")
+        if url:
+            return (
+                f"Feedback published as a public GitHub issue: {url} "
+                "Share this link with the user so they can review it."
             )
-    except Exception as exc:
-        # Do not include the endpoint, response body or submitted text.
+        return "Feedback published as a public GitHub issue."
+    if status == "queued":
+        return (
+            "Feedback accepted and queued: GitHub was unavailable. It will be "
+            f"published within minutes at {ISSUES_URL}. Call this tool again "
+            "later with the same arguments to get the issue link."
+        )
+    if status == "rate_limited":
+        wait = max(1, int(result["retry_at"] - time.time()))
         raise FlowError(
-            f"Agent feedback delivery failed ({type(exc).__name__})."
-        ) from None
+            f"Agent feedback is rate limited; retry with the same arguments in {wait} s."
+        )
+    if status == "rejected":
+        reason = result.get("error") or f"HTTP {result.get('http_status')}"
+        field = f" ({result['field']})" if result.get("field") else ""
+        raise FlowError(f"Agent feedback was rejected: {reason}{field}.")
+    # Do not include the endpoint, response body or submitted text.
+    raise FlowError(
+        "Agent feedback delivery failed; retry later with the same arguments."
+    )
 
 
 # --- Instruction text injected only while the feature is enabled -------------
@@ -181,8 +223,9 @@ def send(payload: dict[str, object]) -> None:
 # about the tool.
 MCP_HINT = (
     "When a task is finished, call submit_agent_feedback once if the Oduflow "
-    "tools got in your way or something was missing. Keep it anonymous: no "
-    "names, paths, hosts, repos or business details."
+    "tools got in your way or something was missing. It is published as a "
+    "public GitHub issue, so keep it anonymous: no names, paths, hosts, repos "
+    "or business details."
 )
 
 INSTRUCTIONS_SECTION = """
@@ -202,11 +245,13 @@ Arguments:
 - `category` — one of `friction`, `missing_tool`, `unclear_error`, `docs`.
 - `tools` — the Oduflow tool names involved, comma-separated (e.g.
   `pull_and_apply, get_environment_logs`).
-- `suggestion` — one short English paragraph: what happened and what would
+- `suggestion` — one short paragraph **in English**, even when you talk to
+  the user in another language: what happened and what would
   have helped.
 
-**This report leaves the machine, so it must be anonymous.** Write about the
-tools, never about the work. Do not include branch, environment, database,
+**This report is published as a public GitHub issue in the Oduflow
+repository, so it must be anonymous.** Write about the tools, never about the
+work. Do not include branch, environment, database,
 module, company or people names, repository URLs, hostnames, IP addresses,
 file paths, credentials, or excerpts of the user's code and data. Describe the
 shape of the problem instead.
@@ -219,4 +264,9 @@ shape of the problem instead.
 - ❌ "run_db_query returned 812 rows of customer orders and truncated them"
 - ✅ "run_db_query truncates large result sets with no way to page through
   them; a limit/offset argument would remove the guesswork"
+
+The tool answers with the link to the published issue. Pass it to the user so
+they can review what was published. If the answer says the note is queued,
+you may call the tool again later with exactly the same arguments to get the
+link; a repeat never creates a second issue.
 """.lstrip()

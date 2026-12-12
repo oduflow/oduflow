@@ -2986,6 +2986,130 @@ def _build_routes(
                 {"ok": False, "error": "Internal server error."}, status_code=500
             )
 
+    async def api_upgrades(request: Request) -> JSONResponse:
+        from oduflow import upgrade_assessment, upgrade_runs, upgrades
+
+        team = _get_ui_team(request)
+        try:
+            if request.method == "POST":
+                body = await request.json()
+                if (
+                    not isinstance(body, dict)
+                    or not isinstance(body.get("template"), str)
+                    or type(body.get("target")) is not int
+                    or not isinstance(body.get("branch", ""), str)
+                    or not isinstance(body.get("extra_addons", ""), str)
+                ):
+                    raise ValueError(
+                        "Provide a template name and a target major version."
+                    )
+                # Optional target code: the branch with the target-version
+                # modules (default <target>.0) and extra addon branches.
+                extras_raw = body.get("extra_addons", "").strip()
+                project = await _offload(
+                    upgrade_assessment.create_project,
+                    get_settings(),
+                    team,
+                    locks,
+                    body["template"],
+                    body["target"],
+                    body.get("branch", "").strip(),
+                    "",
+                    _parse_extra_addons(extras_raw) if extras_raw else {},
+                    **{
+                        k: body[k]
+                        for k in ("report_language", "report_messages")
+                        if k in body
+                    },
+                )
+                return JSONResponse({"ok": True, "project": project}, status_code=201)
+            if "upgrade_id" in request.path_params:
+                path = upgrades.directory(team, request.path_params["upgrade_id"])
+                if request.method == "DELETE" or (
+                    "attempt_id" not in request.path_params
+                    and request.query_params.get("preview") == "delete"
+                ):
+                    revision = None
+                    if request.method == "DELETE":
+                        revision = request.headers.get("If-Match", "").strip('"')
+                        if not revision:
+                            raise ValueError(
+                                "Preview the upgrade cleanup before deleting."
+                            )
+                    plan = await _offload(
+                        upgrade_runs.delete_project,
+                        get_settings(),
+                        team,
+                        path,
+                        locks,
+                        revision,
+                    )
+                    return JSONResponse({"ok": True, "cleanup": plan})
+                if "attempt_id" in request.path_params:
+                    offset = request.query_params.get("offset")
+                    status_only = request.query_params.get("view") == "status"
+                    attempt = await _offload(
+                        upgrade_runs.inspect,
+                        path,
+                        request.path_params["attempt_id"],
+                        int(offset) if offset is not None else None,
+                        status_only=status_only,
+                    )
+                    if status_only:
+                        attempt = {
+                            k: attempt[k]
+                            for k in (
+                                "state",
+                                "reason",
+                                "exit_code",
+                                "preservation_progress",
+                                "checking_preservation",
+                            )
+                            if k in attempt
+                        }
+                    return JSONResponse({"ok": True, "attempt": attempt})
+                project = await _offload(upgrades.detail, path)
+                return JSONResponse({"ok": True, "project": project})
+            return JSONResponse(
+                {"ok": True, "projects": await _offload(upgrades.projects, team)}
+            )
+        except ValueError as exc:
+            return _error_text_response(exc)
+        except FlowError as exc:
+            return _error_response(exc)
+        except Exception:
+            logger.exception("Unexpected error in api_upgrades")
+            return JSONResponse(
+                {"ok": False, "error": "Internal server error."}, status_code=500
+            )
+
+    async def api_upgrade_report(request: Request) -> Response:
+        from oduflow import upgrade_report, upgrades
+
+        try:
+            path = upgrades.directory(
+                _get_ui_team(request), request.path_params["upgrade_id"]
+            )
+            attempt = request.path_params["attempt_id"]
+            # Acceptance may replace the file while a download is in flight.
+            # The response body and its length must describe the same revision.
+            body = await _offload(
+                lambda: upgrade_report.ensure(path, attempt).read_bytes()
+            )
+            return Response(
+                body,
+                media_type="text/html",
+                headers={
+                    "Content-Disposition": f'attachment; filename="oduflow-upgrade-{path.name}-{attempt}.html"',
+                    "Cache-Control": "private, no-store",
+                    "X-Content-Type-Options": "nosniff",
+                },
+            )
+        except ValueError as exc:
+            return _error_text_response(exc)
+        except FlowError as exc:
+            return _error_response(exc)
+
     def api_templates(request: Request) -> JSONResponse:
         # Read-only: no lock, so listing templates never bounces off (or delays)
         # a publish. Mirrors the list_templates MCP tool.
@@ -7835,6 +7959,18 @@ def _build_routes(
         Route("/api/license/refresh", api_license_refresh, methods=["POST"]),
         Route("/api/license/checkout", api_license_checkout, methods=["POST"]),
         Route("/api/feedback/link", api_feedback_link, methods=["POST"]),
+        Route("/api/upgrades", api_upgrades, methods=["GET", "POST"]),
+        Route("/api/upgrades/{upgrade_id}", api_upgrades, methods=["GET", "DELETE"]),
+        Route(
+            "/api/upgrades/{upgrade_id}/runs/{attempt_id}/report",
+            api_upgrade_report,
+            methods=["GET"],
+        ),
+        Route(
+            "/api/upgrades/{upgrade_id}/runs/{attempt_id}",
+            api_upgrades,
+            methods=["GET"],
+        ),
         Route("/api/templates", api_templates, methods=["GET"]),
         Route(
             "/api/templates/{name}/sync",

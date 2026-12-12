@@ -56,6 +56,7 @@ from oduflow.docker_ops.system_ops import (
     scoped_dump_role,
 )
 from oduflow.errors import (
+    ConflictError,
     ExternalCommandError,
     NotFoundError,
     PrerequisiteNotMetError,
@@ -795,6 +796,45 @@ def restore_production(
     }
 
 
+def _check_data_restore_major(
+    client: Any,
+    settings: Settings,
+    container: Any,
+    image: str,
+    role: str,
+    live: str,
+    staged: str,
+) -> None:
+    from oduflow.odoo_version import detect_odoo_major, major_from_image_reference
+
+    def database_major(database: str) -> int | None:
+        value = _exec_sql(
+            client,
+            settings,
+            "SELECT substring(latest_version from '^[0-9]+') FROM public.ir_module_module WHERE name='base'",
+            db=database,
+            container_name=settings.prod_db_container,
+            user=role,
+        ).strip()
+        return int(value) if value.isascii() and value.isdecimal() else None
+
+    restored = database_major(staged)
+    runtime = major_from_image_reference(image)
+    if runtime is None and container is not None and container.status == "running":
+        runtime = detect_odoo_major(container, settings.image_label)
+    try:
+        current = database_major(live)
+    except ExternalCommandError:
+        # A damaged old database may still be repaired against a known runtime.
+        current = None
+    expected = {version for version in (runtime, current) if version is not None}
+    if restored is None or expected != {restored}:
+        raise ConflictError(
+            "The staged database and production must have the same verified Odoo major before a data-only restore. "
+            "Use a separate production for a major upgrade."
+        )
+
+
 def restore_production_from_environment(
     settings: Settings,
     team: TeamSettings,
@@ -821,6 +861,14 @@ def restore_production_from_environment(
     creds = production_ops.production_db_credentials(settings, team, name)
     client = get_client()
     source_env = production_ops._source_env_info(client, settings, team, source)
+    from oduflow.odoo_version import major_from_image_reference
+
+    source_major = major_from_image_reference(source_env.get("odoo_image", ""))
+    serving_major = major_from_image_reference(record.get("odoo_image", ""))
+    if source_major and serving_major and source_major != serving_major:
+        raise ConflictError(
+            "A data-only restore would pair different Odoo majors. Create a separate production from the verified upgrade template."
+        )
     env_name = prod_env_name(name)
     db_name = production_ops.prod_db_name(team, name)
     filestore_dir = production_ops.prod_filestore_dir(team, name)
@@ -894,6 +942,15 @@ def restore_production_from_environment(
             )
 
         odoo_image = record.get("odoo_image", "")
+        _check_data_restore_major(
+            client,
+            settings,
+            container,
+            odoo_image,
+            creds["pg_user"],
+            db_name,
+            restore_db,
+        )
         if odoo_image:
             uid_str, gid_str = get_odoo_uid_gid(client, odoo_image).split(":")
             chown_recursive(restore_dir, int(uid_str), int(gid_str), client, odoo_image)

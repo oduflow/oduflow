@@ -35,6 +35,7 @@ from fastmcp.server.dependencies import get_access_token, get_http_request
 from oduflow import (
     activity,
     artifact_tokens,
+    beads_install,
     branding,
     bundled_upgrade,
     connect_tokens,
@@ -49,6 +50,12 @@ from oduflow import (
     quotas,
     reaper,
     secret_store,
+    upgrade_acceptance,
+    upgrade_assessment,
+    upgrade_experience,
+    upgrade_report,
+    upgrade_runs,
+    upgrades,
 )
 from oduflow import settings as settings_module
 from oduflow.docker_ops import (
@@ -204,9 +211,19 @@ def _get_settings() -> Settings:
         if _no_telemetry:
             settings = dataclasses.replace(settings, disable_telemetry=True)
         _locks.lock_dir = os.path.join(settings.base_data_dir, ".locks")
+        _configure_beads(settings)
         _settings = settings
         _settings_raw = raw
     return _settings
+
+
+def _configure_beads(settings: Settings) -> None:
+    beads_install.configure(
+        auto_install=settings.beads_auto_install,
+        cache_dir=os.path.join(settings.base_data_dir, "tools")
+        if settings.base_data_dir
+        else "",
+    )
 
 
 def _swap_settings(settings: Settings, raw: dict[str, Any]) -> None:
@@ -220,6 +237,7 @@ def _swap_settings(settings: Settings, raw: dict[str, Any]) -> None:
     if _no_telemetry:
         settings = dataclasses.replace(settings, disable_telemetry=True)
     settings_module.TRACE = settings.trace
+    _configure_beads(settings)
     _settings = settings
     _settings_raw = raw
 
@@ -455,7 +473,9 @@ def handle_errors(fn: Callable[P, R]) -> Callable[P, Awaitable[R]]:
             with log_redaction.collecting():
                 try:
                     result = fn(*args, **kwargs)
-                    if fn.__name__.startswith("production_odoo_"):
+                    if fn.__name__ == "upgrade_artifact":
+                        preview = "Upgrade artifact operation completed"
+                    elif fn.__name__.startswith("production_odoo_"):
                         preview = "OduMCP call completed (business response omitted from server log)"
                     else:
                         # Scrub BEFORE truncating: a credential cut in half by
@@ -1520,6 +1540,10 @@ def save_as_template(
         f"Dump: {result['dump']}",
         f"Filestore: {result['filestore']}",
     ]
+    if result.get("upgrade_status"):
+        lines.append(
+            f"Upgrade template status: {result['upgrade_status']}. Production requires accept_upgrade."
+        )
     if affected:
         verb = "Reset" if reset_env_changes else "Remounted (changes preserved)"
         lines.append(f"{verb} filestore overlays for: {', '.join(affected)}")
@@ -1651,6 +1675,12 @@ def list_templates(ctx: Context | None = None) -> str:
         # Provenance: which code this database snapshot came from. A branch that
         # does not contain that commit will hit upgrade failures against newer data.
         origin_parts = []
+        if upgrade_origin := r.get("upgrade_origin"):
+            origin_parts.append(
+                "upgrade candidate"
+                if upgrade_origin.get("candidate")
+                else "upgrade draft"
+            )
         if r.get("source_branch"):
             origin_parts.append(str(r["source_branch"]))
         if r.get("source_commit"):
@@ -1993,8 +2023,8 @@ def get_agent_instructions(ctx: Context | None = None) -> str:
     team = _resolve_team(ctx)
     guide = _guide_body()
     # The feedback section ships nowhere on disk — it exists only while
-    # submit_agent_feedback is actually published (the undocumented [server]
-    # agent_feedback option, withheld under white label). Read that published
+    # submit_agent_feedback is actually published ([server] agent_feedback,
+    # on by default, withheld under white label). Read that published
     # state instead of re-deriving it from settings and branding: the decision
     # is made once in _apply_agent_feedback, while branding is live, so a
     # license that expires (or is installed) mid-run would otherwise leave the
@@ -2045,6 +2075,352 @@ def get_odoo_development_guide(version: str, ctx: Context | None = None) -> str:
     return f"No development guide found for Odoo {version}."
 
 
+@mcp.tool()
+@handle_errors
+def create_upgrade(
+    template_name: str,
+    target_version: int,
+    ctx: Context | None = None,
+    branch: str = "",
+    repo_url: str = "",
+    extra_addons: str = "",
+    report_language: str = "en",
+    report_messages: dict[str, str] | None = None,
+) -> str:
+    """Create a team upgrade project from a named template. target_version must be the
+    template's Odoo major + 1; upgrade further majors in follow-up projects.
+
+    branch is the git branch with the target-version code (default
+    "<target>.0"). If the user already ported the custom modules, pass that
+    branch. repo_url defaults to the template's repository; extra_addons is
+    "name:branch,…". The project remembers these values: assess_upgrade and
+    prepare_upgrade use them unless you pass new ones, which replace them.
+    Always pass the language of the upgrade conversation as report_language.
+    For other languages than en/ru translate the catalog from configure_upgrade_report
+    and pass it as report_messages before the run."""
+    return json.dumps(
+        upgrade_assessment.create_project(
+            _get_settings(),
+            _resolve_team(ctx),
+            _locks,
+            template_name,
+            target_version,
+            branch,
+            repo_url,
+            _parse_extra_addons(extra_addons) if extra_addons else {},
+            report_language=report_language,
+            report_messages=report_messages,
+        )
+    )
+
+
+@mcp.tool()
+@handle_errors
+def configure_upgrade_report(
+    upgrade_id: str = "",
+    language: str = "",
+    messages: dict[str, str] | None = None,
+    ctx: Context | None = None,
+) -> str:
+    """Without arguments get the report translation catalog. To set the conversation
+    language for a project, pass upgrade_id, a BCP 47 language and, for languages
+    other than en/ru, all translated messages. New attempts freeze this selection."""
+    team = _resolve_team(ctx)
+    if not upgrade_id and not language and messages is None:
+        return json.dumps(upgrade_report.language_spec(), ensure_ascii=False)
+    return json.dumps(
+        upgrade_report.configure(
+            upgrades.directory(team, upgrade_id), language, messages
+        )
+    )
+
+
+@mcp.tool()
+@handle_errors
+def list_upgrades(ctx: Context | None = None) -> str:
+    """List this team's upgrade projects."""
+    return json.dumps(upgrades.projects(_resolve_team(ctx)))
+
+
+@mcp.tool()
+@handle_errors
+def get_upgrade(upgrade_id: str, ctx: Context | None = None) -> str:
+    """Read upgrade tasks, linked environments, artifact names and execution history."""
+    return json.dumps(
+        upgrades.detail(upgrades.directory(_resolve_team(ctx), upgrade_id))
+    )
+
+
+@mcp.tool()
+@handle_errors
+def get_upgrade_guide(
+    source_version: int,
+    target_version: int,
+    module: str = "",
+    ctx: Context | None = None,
+) -> str:
+    """Read agent instructions, version mappings, historical techniques and evidence."""
+    return upgrades.guide(source_version, target_version, module)
+
+
+@mcp.tool()
+@handle_errors
+def upgrade_task(
+    upgrade_id: str,
+    action: str,
+    actor: str,
+    task_id: str = "",
+    text: str = "",
+    depends_on: str = "",
+    ctx: Context | None = None,
+) -> str:
+    """Manage a Beads task. Actions: create, list, ready, show, claim, heartbeat,
+    reclaim, comment, depend, block, unblock, close. Supply the same actor for each agent session."""
+    path = upgrades.directory(_resolve_team(ctx), upgrade_id)
+    return json.dumps(upgrades.task(path, action, actor, task_id, text, depends_on))
+
+
+@mcp.tool()
+@handle_errors
+def upgrade_artifact(
+    upgrade_id: str,
+    name: str,
+    content: str | None = None,
+    revision: str = "",
+    ctx: Context | None = None,
+) -> str:
+    """Read or save an upgrade script, verification or decision. Omit content to read."""
+    team = _resolve_team(ctx)
+    path = upgrades.directory(team, upgrade_id)
+    if name == upgrade_experience.REPORT and content is not None:
+        return json.dumps(
+            upgrade_experience.save(
+                path,
+                content,
+                revision,
+                _get_version(),
+                (team.team_id, team.hostname, team.base_domain),
+            )
+        )
+    return upgrades.artifact(path, name, content, revision)
+
+
+@mcp.tool()
+@handle_errors
+def upgrade_mappings(
+    upgrade_id: str,
+    module: str = "",
+    decision: str = "",
+    attempt_id: str = "",
+    ctx: Context | None = None,
+) -> str:
+    """Read team knowledge for this version pair. To contribute a reviewed observation,
+    supply its module, saved decisions/<name>.md and a finished attempt ID."""
+    return json.dumps(
+        upgrades.mappings(_resolve_team(ctx), upgrade_id, module, decision, attempt_id)
+    )
+
+
+@mcp.tool()
+@handle_errors
+def assess_upgrade(
+    upgrade_id: str,
+    branch: str = "",
+    repo_url: str = "",
+    extra_addons: str = "",
+    create_tasks: bool = True,
+    ctx: Context | None = None,
+    target_image: str = "",
+) -> str:
+    """Scan source and target checkouts, inspect the template and save a versioned preflight report before allocating a slot.
+
+    Omitted branch, repo_url and extra_addons use the project's target code; values
+    you pass replace it for later calls too."""
+    team = _resolve_team(ctx)
+    path = upgrades.directory(team, upgrade_id)
+    result = upgrade_assessment.run_assessment(
+        _get_settings(),
+        team,
+        _locks,
+        path,
+        branch,
+        repo_url,
+        _parse_extra_addons(extra_addons) if extra_addons else {},
+        create_tasks,
+        target_image=target_image,
+    )
+    return json.dumps(result)
+
+
+@mcp.tool()
+@handle_errors
+def finalize_upgrade(
+    upgrade_id: str, preview: bool = False, ctx: Context | None = None
+) -> str:
+    """After accepting the restored result, release older archived project copies and keep the latest two. Preview lists candidates."""
+    team = _resolve_team(ctx)
+    return json.dumps(
+        upgrade_runs.finalize(
+            _get_settings(), team, upgrades.directory(team, upgrade_id), _locks, preview
+        )
+    )
+
+
+@mcp.tool()
+@handle_errors
+def prepare_upgrade(
+    upgrade_id: str,
+    branch: str = "",
+    task_id: str = "",
+    repo_url: str = "",
+    extra_addons: str = "",
+    ctx: Context | None = None,
+    release: bool = False,
+    report_language: str = "",
+    report_messages: dict[str, str] | None = None,
+) -> str:
+    """Create a fresh copy and inventory source data before migration. Rehearsals
+    disable mail and payments. release=True preserves integration settings on an
+    internal network for a full run and independent acceptance. Omitted checkout
+    arguments use the project's target code. When the conversation language changes,
+    pass report_language and any required translated report_messages before this attempt."""
+    team = _resolve_team(ctx)
+    path = upgrades.directory(team, upgrade_id)
+    template = json.loads((path / "project.json").read_text())["template"]
+    with _locks.env_lock(
+        template_lock_key(team.team_id, template),
+        team.team_id,
+        operation="prepare_upgrade",
+    ):
+        metadata = json.loads(
+            pathlib.Path(team.get_template_metadata_path(template)).read_text()
+        )
+        if metadata.get("source_production"):
+            _check_unsanitized_production_copy(
+                team, metadata["source_production"], template
+            )
+        if report_language or report_messages is not None:
+            upgrade_report.configure(path, report_language, report_messages)
+        return json.dumps(
+            upgrade_runs.prepare(
+                _get_settings(),
+                team,
+                path,
+                branch,
+                repo_url,
+                task_id,
+                _parse_extra_addons(extra_addons) if extra_addons else {},
+                release=release,
+            )
+        )
+
+
+@mcp.tool()
+@handle_errors
+@with_team_lock
+@with_key_lock(template_lock_key, name_arg="template_name")
+def accept_upgrade(
+    upgrade_id: str, attempt_id: str, template_name: str, ctx: Context | None = None
+) -> str:
+    """Publish a full release attempt under a fresh name, restore its dump and filestore
+    independently and compare data and business assertions. Reuse the same name after
+    documenting expected differences in checks/changes.json."""
+    team = _resolve_team(ctx)
+    path = upgrades.directory(team, upgrade_id)
+    template = json.loads((path / "project.json").read_text())["template"]
+    metadata = json.loads(
+        pathlib.Path(team.get_template_metadata_path(template)).read_text()
+    )
+    if metadata.get("source_production"):
+        _check_unsanitized_production_copy(
+            team, metadata["source_production"], template
+        )
+    return json.dumps(
+        upgrade_acceptance.accept(
+            _get_settings(), team, path, attempt_id, template_name
+        )
+    )
+
+
+@mcp.tool()
+@handle_errors
+def get_upgrade_acceptance_report(
+    upgrade_id: str,
+    attempt_id: str,
+    offset: int = 0,
+    limit: int = 50,
+    ctx: Context | None = None,
+    *,
+    section: str = "changes",
+    table: str = "",
+) -> str:
+    """Page changes, business_tables, evidence_tables, columns (supply table), oasis_checks or preservation_checks on the restore."""
+    return json.dumps(
+        upgrade_acceptance.read_report(
+            upgrades.directory(_resolve_team(ctx), upgrade_id),
+            attempt_id,
+            offset,
+            limit,
+            section,
+            table,
+        )
+    )
+
+
+@mcp.tool()
+@handle_errors
+def run_upgrade(
+    upgrade_id: str, attempt_id: str, modules: str = "all", ctx: Context | None = None
+) -> str:
+    """Launch once on the prepared copy. Reuse this attempt ID on a reconnect.
+    Runs pre.py, Odoo module migrations and optional checks/verify.py."""
+    path = upgrades.directory(_resolve_team(ctx), upgrade_id)
+    return json.dumps(upgrade_runs.start(path, attempt_id, modules))
+
+
+@mcp.tool()
+@handle_errors
+def get_upgrade_run(
+    upgrade_id: str,
+    attempt_id: str,
+    log_offset: int | None = None,
+    ctx: Context | None = None,
+) -> str:
+    """Reconnect to the original container and read its execution state and log."""
+    path = upgrades.directory(_resolve_team(ctx), upgrade_id)
+    return json.dumps(upgrade_runs.inspect(path, attempt_id, log_offset))
+
+
+@mcp.tool(enabled=False)
+@handle_errors
+def submit_upgrade_experience(
+    upgrade_id: str, revision: str, ctx: Context | None = None
+) -> str:
+    """Deliver a saved upgrade-experience SHA-256 revision as a public GitHub issue.
+
+    Write the report's text fields in English, whatever language you use with
+    the user; maintainers read the issue in English.
+
+    Returns the delivery result. ``status`` "published" carries ``issue_url``:
+    give that link to the user so they can review the published report.
+    "queued" means GitHub was unavailable; call again later with the same
+    revision to get the link (the same bytes and key are re-sent, so no second
+    issue is created). "rate_limited" carries ``retry_at``; "rejected" carries
+    the receiver's ``error`` code and needs a corrected report revision.
+    """
+    if not _get_settings().share_upgrade_experience or branding.is_white_label():
+        raise ToolError("Upgrade experience sharing is disabled.")
+    team = _resolve_team(ctx)
+    return json.dumps(
+        upgrade_experience.submit(
+            upgrades.directory(team, upgrade_id),
+            revision,
+            _get_version(),
+            (team.team_id, team.hostname, team.base_domain),
+        )
+    )
+
+
 @mcp.tool(enabled=False)
 @handle_errors
 def submit_agent_feedback(
@@ -2056,15 +2432,22 @@ def submit_agent_feedback(
     """
     Report anonymous feedback about the Oduflow MCP tools once a task is finished.
 
+    The feedback is published automatically as a PUBLIC GitHub issue in the
+    Oduflow repository, readable by anyone. Before calling, make sure the text
+    contains no sensitive, confidential or private data: no names of people,
+    companies, branches, environments, databases or modules, no paths,
+    hostnames, IP addresses, repositories, credentials, tokens, code or
+    business data. Describe the shape of the problem with the tools instead.
+
     Call this at most once per task, and only when the tools themselves caused
-    friction or something was missing. Never include names, paths, hostnames,
-    repositories, credentials or any of the user's business data — the report
-    leaves the machine.
+    friction or something was missing. The answer contains the issue link;
+    give it to the user so they can review what was published. If the note was
+    queued, call again later with exactly the same arguments to get the link.
 
     Args:
         category: One of "friction", "missing_tool", "unclear_error", "docs".
         tools: Oduflow tool names involved, comma-separated.
-        suggestion: One short English paragraph — what happened and what would have helped.
+        suggestion: One short paragraph in English, even when you talk to the user in another language — what happened and what would have helped.
     """
     from oduflow import agent_feedback as feedback_mod
 
@@ -2107,8 +2490,7 @@ def submit_agent_feedback(
     if not payload["suggestion"]:
         raise ToolError("suggestion is required")
 
-    feedback_mod.send(payload)
-    return "Feedback submitted anonymously. Thanks."
+    return feedback_mod.describe(feedback_mod.send(payload))
 
 
 # =============================================================================
@@ -6984,7 +7366,7 @@ def _managed_bundled_files(
 
 
 def _apply_agent_feedback(settings: Settings) -> None:
-    """Expose ``submit_agent_feedback`` only while the hidden option is on.
+    """Expose ``submit_agent_feedback`` while the option is on (the default).
 
     Registered disabled, so by default the tool is absent from ``list_tools``
     and calling it answers "Unknown tool". Enabling also appends a one-liner to
@@ -7022,6 +7404,7 @@ def _apply_branding() -> None:
             tool.description = brand.rebrand(tool.description)
     report_issue.disable()
     submit_agent_feedback.disable()
+    submit_upgrade_experience.disable()
     logger.info("MCP server presented as %s (white label)", brand.name)
 
 
@@ -7029,6 +7412,10 @@ def _ensure_initialized(settings: Settings) -> None:
     """Ensure shared infrastructure and per-team directories exist (idempotent)."""
     from oduflow import prereqs
 
+    if settings.share_upgrade_experience and not branding.is_white_label():
+        submit_upgrade_experience.enable()
+    else:
+        submit_upgrade_experience.disable()
     _apply_agent_feedback(settings)
     _apply_branding()
     _copy_bundled_configs()
@@ -9349,6 +9736,7 @@ def _start_stdio() -> None:
 
     settings = _get_settings()
     _warn_local_path_security(settings)
+    upgrade_report.start_monitor(_get_settings)
     reaper.start_reaper(_get_settings, _locks)
     start_backup_scheduler(_get_settings, _locks)
     branding.start_grace_renewal(_get_settings)
@@ -9446,6 +9834,7 @@ def _start_http() -> None:
 
     mcp.add_middleware(ProductionAccessMiddleware(_get_settings))
 
+    upgrade_report.start_monitor(_get_settings)
     reaper.start_reaper(_get_settings, _locks)
 
     from oduflow.backup_scheduler import start_backup_scheduler

@@ -1321,7 +1321,11 @@ def estimate_new_db_bytes(
 
 
 def _estimate_template_filestore_bytes(
-    settings: Settings, team: TeamSettings, template_name: str
+    settings: Settings,
+    team: TeamSettings,
+    template_name: str,
+    *,
+    private_copy: bool = False,
 ) -> int:
     """Bytes the new environment's filestore will occupy on the host.
 
@@ -1352,7 +1356,7 @@ def _estimate_template_filestore_bytes(
     use_overlay = metadata.get("use_overlay")
     if use_overlay is None:
         use_overlay = fs_size_mb >= settings.overlay_threshold_mb
-    if use_overlay and sys.platform.startswith("linux"):
+    if not private_copy and use_overlay and sys.platform.startswith("linux"):
         return _OVERLAY_HEADROOM_BYTES
     return int(fs_size_mb * 1024**2)
 
@@ -1451,6 +1455,7 @@ def check_disk_space(
     estimated_db_bytes: int,
     local_mount: bool = False,
     env_name: str = "",
+    private_copy: bool = False,
 ) -> None:
     """Refuse environment creation when a target filesystem lacks room.
 
@@ -1467,7 +1472,9 @@ def check_disk_space(
     recovered.
     """
     fs_bytes = (
-        _estimate_template_filestore_bytes(settings, team, template_name)
+        _estimate_template_filestore_bytes(
+            settings, team, template_name, private_copy=private_copy
+        )
         if template_name is not None
         else 0
     )
@@ -1481,7 +1488,7 @@ def check_disk_space(
         (
             "workspace (filestore + checkout)",
             team.workspaces_dir,
-            fs_bytes + clone_bytes,
+            fs_bytes + clone_bytes + (estimated_db_bytes if private_copy else 0),
         ),
     ]
 
@@ -5431,6 +5438,7 @@ def _load_template_database(
     persist_dump: bool,
     strict: bool,
     update_sizes: bool,
+    as_template: bool = True,
 ) -> dict[str, Any]:
     resolved_dump = dump_path or team.get_template_sql_path(template_name)
 
@@ -5462,6 +5470,7 @@ def _load_template_database(
             persist_dump=persist_dump,
             strict=strict,
             update_sizes=update_sizes,
+            as_template=as_template,
         )
         if restore_dump != resolved_dump and dump_path is None:
             _keep_converted_dump(restore_dump, resolved_dump)
@@ -5484,8 +5493,11 @@ def _restore_template_database(
     persist_dump: bool,
     strict: bool,
     update_sizes: bool,
+    as_template: bool = True,
 ) -> dict[str, Any]:
     if _db_exists(client, settings, tpl_db):
+        if not as_template:
+            raise ConflictError(f"Upgrade database {tpl_db!r} already exists.")
         stale_loader = _stale_template_loader(client, settings, tpl_db)
         _exec_sql(
             client,
@@ -5648,11 +5660,12 @@ def _restore_template_database(
             shutil.copy2(dump_path, dest_path)
         logger.info("Saved dump to workspace: %s", dest_path)
 
-    _exec_sql(
-        client,
-        settings,
-        f"UPDATE pg_database SET datistemplate=true WHERE datname='{tpl_db}';",
-    )
+    if as_template:
+        _exec_sql(
+            client,
+            settings,
+            f"UPDATE pg_database SET datistemplate=true WHERE datname='{tpl_db}';",
+        )
 
     if update_sizes:
         _update_template_sizes(team, settings, template_name)
@@ -5969,6 +5982,10 @@ def _source_env_metadata(settings: Settings, labels: dict[str, Any]) -> dict[str
             metadata["extra_addons"] = _normalize_extra_addons(parsed)
         except (json.JSONDecodeError, TypeError):
             pass
+    if raw_revisions := labels.get("oduflow.extra_addons_revisions"):
+        revisions = json.loads(raw_revisions)
+        if isinstance(revisions, dict):
+            metadata["extra_addon_revisions"] = revisions
     raw_auto = labels.get("oduflow.auto_install_modules", "")
     if raw_auto:
         metadata["auto_install_modules"] = raw_auto
@@ -6138,6 +6155,13 @@ def _check_template_publish_allowed(
     Republishing replaces the template (no net growth), so only a brand-new
     template database is charged against the team's quota.
     """
+    if overwrite:
+        from oduflow.upgrade_acceptance import template_origin
+
+        if template_origin(team, template_name):
+            raise ConflictError(
+                "Use a fresh template name to retain the archived upgrade copy."
+            )
     tpl_db_exists = _db_exists(client, settings, tpl_db)
     if not overwrite and (
         os.path.exists(team.get_template_dir(template_name)) or tpl_db_exists
@@ -6310,7 +6334,7 @@ def publish_env_as_template(
     reset_env_changes: bool = False,
     overwrite: bool = False,
 ) -> dict[str, object]:
-    from oduflow import template_generations
+    from oduflow import template_generations, upgrade_acceptance
     from oduflow.docker_ops import env_ops
     from oduflow.naming import get_db_name, get_filestore_paths, get_resource_name
 
@@ -6322,6 +6346,24 @@ def publish_env_as_template(
         raise NotFoundError(
             f"Database '{env_db}' for environment '{env_name}' not found."
         )
+    source_container = get_resource_name(
+        env_name, "odoo", settings.prefix, team.team_id
+    )
+    try:
+        sc = client.containers.get(source_container)
+        origin = upgrade_acceptance.publication_origin(team, env_name, sc)
+    except docker.errors.NotFound:
+        origin = {}
+        if re.fullmatch(r"upg-(?:check-)?[a-f0-9]{16}", env_name):
+            raise ConflictError(
+                "Cannot establish the identity of this upgrade environment."
+            ) from None
+    if origin and overwrite:
+        raise ConflictError("Publish an upgrade attempt under a fresh template name.")
+    if origin and not os.path.isdir(
+        get_filestore_paths(env_name, team.workspaces_dir)["merged"]
+    ):
+        raise ConflictError("The upgrade filestore is missing. Publication stopped.")
     _check_template_publish_allowed(
         client, settings, team, template_name, tpl_db, overwrite=overwrite
     )
@@ -6332,6 +6374,10 @@ def publish_env_as_template(
 
     dump_path = os.path.join(team.get_template_dir(template_name), "dump.pgdump")
     with _publishing_template(team, template_name) as template_dir:
+        if origin:
+            atomic_write_private_json(
+                os.path.join(template_dir, upgrade_acceptance.ORIGIN_FILE), origin
+            )
         # 1-2. pg_dump the branch DB, then rebuild the template DB from it, and
         # only then move the dump into the template dir — a failed restore
         # leaves no half-published template behind. Ownership is stripped at
@@ -6360,11 +6406,10 @@ def publish_env_as_template(
         env_paths = get_filestore_paths(env_name, team.workspaces_dir)
         branch_merged = env_paths["merged"]
         template_filestore_path = team.get_template_filestore_path(template_name)
-        source_container = get_resource_name(
-            env_name, "odoo", settings.prefix, team.team_id
-        )
-        source_is_overlay = os.path.isdir(branch_merged) and os.path.ismount(
-            branch_merged
+        source_is_overlay = (
+            not origin
+            and os.path.isdir(branch_merged)
+            and os.path.ismount(branch_merged)
         )
 
         source_template = ""
@@ -6388,10 +6433,16 @@ def publish_env_as_template(
             source_template if source_template != "none" else "",
             template_name,
         )
-        link_dests = [
-            team.get_template_filestore_path(name)
-            for name in dict.fromkeys(filter(None, candidates))
-        ]
+        # A custom addon can rewrite files in place. The candidate must retain
+        # its own bytes even when such a file in the source changes later.
+        link_dests = (
+            []
+            if origin
+            else [
+                team.get_template_filestore_path(name)
+                for name in dict.fromkeys(filter(None, candidates))
+            ]
+        )
         snapshot_dir: str | None = None
         transferred: list[str] | None = None
         if os.path.isdir(branch_merged):
@@ -6489,12 +6540,36 @@ def publish_env_as_template(
             metadata = _source_env_metadata(settings, pc.labels)
             metadata.update(_code_provenance(team, env_name, pc.labels))
         except docker.errors.NotFound:
+            if origin:
+                raise ConflictError(
+                    "Upgrade container disappeared during publication."
+                ) from None
             metadata = {"snapshot_at": _utc_now_iso()}
+        if origin:
+            metadata[upgrade_acceptance.ORIGIN] = origin
+            if source_template and source_template != "none":
+                source_meta = pathlib.Path(
+                    team.get_template_metadata_path(source_template)
+                )
+                inherited = (
+                    json.loads(source_meta.read_text()) if source_meta.exists() else {}
+                )
+                for key in ("source_production", "stopped_source"):
+                    if key in inherited:
+                        metadata[key] = inherited[key]
         _finalize_template_metadata(settings, team, template_name, metadata)
 
     return {
         "status": "promoted",
         "env_name": env_name,
+        **(
+            {
+                "upgrade_origin": origin,
+                "upgrade_status": "candidate" if origin.get("candidate") else "draft",
+            }
+            if origin
+            else {}
+        ),
         "dump": dump_path,
         "filestore": template_filestore_path,
         "template_db": tpl_db,
@@ -6531,7 +6606,7 @@ def publish_production_as_template(
     """
     # production_ops imports this module at import time, so importing it (and
     # the registry, which it owns) back at module level would be a cycle.
-    from oduflow import production_registry
+    from oduflow import production_registry, upgrade_acceptance
     from oduflow.docker_ops import env_ops, production_ops
     from oduflow.naming import get_repo_path, prod_env_name
 
@@ -6579,6 +6654,7 @@ def publish_production_as_template(
     )
 
     dump_path = os.path.join(team.get_template_dir(template_name), "dump.pgdump")
+    stopped = upgrade_acceptance.stopped_source(client, settings, team, prod_name)
     with _publishing_template(team, template_name) as template_dir:
         # The dump is streamed out of the production cluster straight to its
         # staging file (nothing lands in the production container's writable
@@ -6653,9 +6729,24 @@ def publish_production_as_template(
             "git_user": record.get("git_user", ""),
             "source_production": prod_name,
         }
+        if stopped:
+            if (
+                stopped
+                != upgrade_acceptance.stopped_source(client, settings, team, prod_name)
+                or upgrade_acceptance.file_seal(pathlib.Path(template_filestore_path))
+                != stopped["filestore"]
+            ):
+                raise ConflictError(
+                    "Production changed while capturing its stopped snapshot."
+                )
+            metadata["stopped_source"] = stopped
         extras = _normalize_extra_addons(record.get("extra_addons") or {})
         if extras:
             metadata["extra_addons"] = extras
+            metadata["extra_addon_revisions"] = {
+                os.path.basename(p): sha
+                for p, sha in production_ops._worktree_heads(team, prod_name).items()
+            }
         metadata.update(
             _commit_provenance(
                 record.get("branch", ""),
@@ -8291,6 +8382,11 @@ def list_templates(settings: Settings, team: TeamSettings) -> list[dict[str, Any
                 "has_filestore": has_filestore,
                 "db_loaded": db_loaded,
                 "metadata_valid": metadata_valid,
+                **(
+                    {"upgrade_origin": metadata["upgrade_origin"]}
+                    if metadata.get("upgrade_origin")
+                    else {}
+                ),
                 "odoo_image": metadata.get("odoo_image", ""),
                 "repo_url": metadata.get("repo_url", ""),
                 "git_user": metadata.get("git_user", ""),
