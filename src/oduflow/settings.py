@@ -792,6 +792,14 @@ class Settings:
             )
 
         validate_team_ids(self.teams)
+        if type(self.port) is not int or not 1 <= self.port <= 65535:
+            raise ValueError("[server] port must be an integer from 1 to 65535")
+        for key in ("auto_stop_hours", "auto_delete_hours", "prod_purge_hours"):
+            hours = getattr(self, key)
+            if type(hours) is not int or hours < 0:
+                raise ValueError(
+                    f"[lifecycle] {key} must be an integer >= 0 (0 disables)"
+                )
         if self.routing_mode not in ("port", "traefik"):
             raise ValueError("routing_mode must be 'port' or 'traefik'")
 
@@ -813,6 +821,7 @@ class Settings:
                 raise ValueError(
                     f"Team '{team.team_id}': hostname must be set explicitly."
                 )
+            _validate_hostname(team.hostname, f"Team '{team.team_id}': hostname")
             if team.base_domain:
                 if self.routing_mode != "traefik":
                     raise ValueError(
@@ -842,10 +851,16 @@ class Settings:
             self._validate_public_scheme(
                 team.public_scheme_setting, prefix=f"Team '{team.team_id}': "
             )
-            if team.port_range_start >= team.port_range_end:
+            # The end is exclusive, so 65536 lets the allocator use 65535.
+            if (
+                type(team.port_range_start) is not int
+                or type(team.port_range_end) is not int
+                or not 1 <= team.port_range_start < team.port_range_end <= 65536
+            ):
                 raise ValueError(
                     f"Team '{team.team_id}': invalid port range "
-                    f"{team.port_range_start}-{team.port_range_end}"
+                    f"{team.port_range_start}-{team.port_range_end}. "
+                    "Expected 1 <= start < end <= 65536 (end exclusive)."
                 )
             if team.db_quota_gb < 0 or team.disk_quota_gb < 0:
                 raise ValueError(
@@ -934,21 +949,29 @@ class Settings:
         for route in self.extra_routes:
             if not route.host:
                 raise ValueError(f"Route '{route.name}': host must be set.")
-            if "/" in route.host:
-                # A path component would land in Traefik's Host() rule, which
-                # matches on hostname only — the route would silently never
-                # match. Fail loudly instead.
-                raise ValueError(
-                    f"Route '{route.name}': host must be a plain hostname, not a "
-                    f"URL with a path (got {route.host!r})."
-                )
+            _validate_hostname(route.host, f"Route '{route.name}': host")
             if not route.url:
                 raise ValueError(f"Route '{route.name}': url must be set.")
             if not route.url.startswith(("http://", "https://")):
                 raise ValueError(
-                    f"Route '{route.name}': url must start with http:// or https:// "
-                    f"(got {route.url!r})."
+                    f"Route '{route.name}': url must start with http:// or https://"
                 )
+            try:
+                upstream = urlsplit(route.url)
+                # Reading .port validates nonnumeric and out-of-range values.
+                if (
+                    not upstream.hostname
+                    or upstream.port == 0
+                    or upstream.netloc.endswith(":")
+                    or "\\" in upstream.netloc
+                    or any(c.isspace() for c in route.url)
+                ):
+                    raise ValueError
+            except ValueError:
+                raise ValueError(
+                    f"Route '{route.name}': url must include a valid upstream "
+                    "host and optional port in the range 1..65535."
+                ) from None
             normalized_route_host = route.host.lower()
             if normalized_route_host in seen_hosts:
                 raise ValueError(
@@ -1100,6 +1123,18 @@ class Settings:
                 raise ValueError(f"[{section}] must be a table")
 
         server = raw.get("server", {})
+        _check_scalar_types(
+            server,
+            "[server]",
+            booleans=(
+                "trace",
+                "disable_telemetry",
+                "agent_feedback",
+                "allow_local_path",
+                "allow_insecure_http",
+            ),
+            integers=("port",),
+        )
         routing = raw.get("routing", {})
         admin = raw.get("admin", {})
         tls = routing.get("tls", True)
@@ -1108,6 +1143,11 @@ class Settings:
         database = raw.get("database", {})
         storage = raw.get("storage", {})
         lifecycle = raw.get("lifecycle", {})
+        _check_scalar_types(
+            lifecycle,
+            "[lifecycle]",
+            integers=("auto_stop_hours", "auto_delete_hours", "prod_purge_hours"),
+        )
         agent = raw.get("agent", {})
         production = raw.get("production", {})
         if "postgres_image" in production:
@@ -1217,30 +1257,25 @@ class Settings:
                 raise ValueError(f"[team.{team_id}] must be a table")
             team_data_dir = os.path.join(base_data_dir, f"team_{team_id}")
 
-            port_range = team_cfg.get("port_range")
-            if port_range is None:
-                port_start, port_end = 50000, 50100
-            elif isinstance(port_range, list) and len(port_range) == 2:
-                try:
-                    port_start, port_end = int(port_range[0]), int(port_range[1])
-                except (TypeError, ValueError) as exc:
-                    raise ValueError(
-                        f"Team '{team_id}': port_range must be two integers, "
-                        f"got {port_range!r}"
-                    ) from exc
-            else:
+            port_range = team_cfg.get("port_range", [50000, 50100])
+            if (
+                not isinstance(port_range, list)
+                or len(port_range) != 2
+                or any(type(port) is not int for port in port_range)
+            ):
                 raise ValueError(
-                    f"Team '{team_id}': port_range must be [start, end], "
-                    f"got {port_range!r}"
+                    f"Team '{team_id}': port_range must be two integers [start, end]"
                 )
+            port_start, port_end = port_range
 
             raw_base_domain = str(team_cfg.get("base_domain", ""))
             base_domain = (
                 re.sub(r"^https?://", "", raw_base_domain).strip().lower().rstrip(".")
             )
 
-            raw_hostname = str(team_cfg.get("hostname", ""))
-            hostname = re.sub(r"^https?://", "", raw_hostname).strip()
+            hostname = _parse_hostname(
+                team_cfg.get("hostname", ""), f"Team '{team_id}': hostname"
+            )
             if not hostname and base_domain:
                 # The dashboard's default home in a team zone. An explicit
                 # hostname still wins.
@@ -1261,13 +1296,23 @@ class Settings:
                 )
             image_registry = _parse_image_registry_section(team_id, image_registry_raw)
 
-            for option in (
-                "allow_privileged_services",
-                "allow_host_mode",
-                "allow_external_volumes",
-            ):
-                if not isinstance(team_cfg.get(option, False), bool):
-                    raise ValueError(f"Team '{team_id}': {option} must be a boolean")
+            _check_scalar_types(
+                team_cfg,
+                f"Team '{team_id}':",
+                booleans=(
+                    "allow_privileged_services",
+                    "allow_host_mode",
+                    "allow_external_volumes",
+                    "agent_enabled",
+                ),
+                integers=(
+                    "auto_stop_hours",
+                    "environment_slots",
+                    "service_slots",
+                    "db_quota_gb",
+                    "disk_quota_gb",
+                ),
+            )
             teams[team_id] = TeamSettings(
                 team_id=team_id,
                 hostname=hostname,
@@ -1281,28 +1326,28 @@ class Settings:
                 ),
                 ui_password=_env_or(
                     ("team", team_id, "ui_password"), team_cfg.get("ui_password", "")
-                ),
+                ).strip(),
                 port_range_start=port_start,
                 port_range_end=port_end,
                 data_dir=team_data_dir,
                 port_registry_path=os.path.join(team_data_dir, "ports.json"),
                 hostname_registry_path=os.path.join(team_data_dir, "hostnames.json"),
-                environment_slots=int(team_cfg.get("environment_slots", 20)),
+                environment_slots=team_cfg.get("environment_slots", 20),
                 environment_hostname_mode=str(
                     team_cfg.get("environment_hostname_mode", "branch")
                 )
                 .strip()
                 .lower()
                 or "branch",
-                service_slots=int(team_cfg.get("service_slots", 10)),
+                service_slots=team_cfg.get("service_slots", 10),
                 allow_privileged_services=team_cfg.get(
                     "allow_privileged_services", False
                 ),
                 allow_host_mode=team_cfg.get("allow_host_mode", False),
                 allow_external_volumes=team_cfg.get("allow_external_volumes", False),
-                db_quota_gb=int(team_cfg.get("db_quota_gb", 50)),
-                disk_quota_gb=int(team_cfg.get("disk_quota_gb", 0)),
-                agent_enabled=bool(team_cfg.get("agent_enabled", False)),
+                db_quota_gb=team_cfg.get("db_quota_gb", 50),
+                disk_quota_gb=team_cfg.get("disk_quota_gb", 0),
+                agent_enabled=team_cfg.get("agent_enabled", False),
                 agent_default=str(team_cfg.get("agent_default", "claude"))
                 .strip()
                 .lower()
@@ -1312,9 +1357,7 @@ class Settings:
                 public_scheme_setting=str(team_cfg.get("public_scheme", ""))
                 .strip()
                 .lower(),
-                auto_stop_hours=_optional_team_hours(
-                    team_id, "auto_stop_hours", team_cfg.get("auto_stop_hours")
-                ),
+                auto_stop_hours=team_cfg.get("auto_stop_hours"),
             )
 
         # Parse static extra routes ([route.<name>] → host + upstream url).
@@ -1330,8 +1373,9 @@ class Settings:
                 raise ValueError(
                     f"Route '{route_name}': must be a table ([route.{route_name}])"
                 )
-            raw_host = str(route_cfg.get("host", "")).strip()
-            host = re.sub(r"^https?://", "", raw_host).strip().rstrip("/")
+            host = _parse_hostname(
+                route_cfg.get("host", ""), f"Route '{route_name}': host"
+            )
             extra_routes.append(
                 ExtraRoute(
                     name=route_name,
@@ -1340,16 +1384,14 @@ class Settings:
                 )
             )
 
-        trace = bool(server.get("trace", False))
-
         return Settings(
             bind_host=bind_host,
-            port=int(server.get("port", 8000)),
-            trace=trace,
-            disable_telemetry=bool(server.get("disable_telemetry", False)),
-            agent_feedback=bool(server.get("agent_feedback", False)),
-            allow_local_path=bool(server.get("allow_local_path", True)),
-            allow_insecure_http=bool(server.get("allow_insecure_http", False)),
+            port=server.get("port", 8000),
+            trace=server.get("trace", False),
+            disable_telemetry=server.get("disable_telemetry", False),
+            agent_feedback=server.get("agent_feedback", False),
+            allow_local_path=server.get("allow_local_path", True),
+            allow_insecure_http=server.get("allow_insecure_http", False),
             admin_password=_env_or(
                 ("admin", "password"), admin.get("password", "")
             ).strip(),
@@ -1377,9 +1419,9 @@ class Settings:
             agent_codex_model=str(agent.get("codex_model", "")).strip(),
             agent_opencode_model=opencode_model,
             agent_opencode_provider=opencode_provider,
-            auto_stop_hours=int(lifecycle.get("auto_stop_hours", 48)),
-            auto_delete_hours=int(lifecycle.get("auto_delete_hours", 0)),
-            prod_purge_hours=int(lifecycle.get("prod_purge_hours", 0)),
+            auto_stop_hours=lifecycle.get("auto_stop_hours", 48),
+            auto_delete_hours=lifecycle.get("auto_delete_hours", 0),
+            prod_purge_hours=lifecycle.get("prod_purge_hours", 0),
             prod_enabled=prod_enabled,
             prod_odumcp_repo_url=str(
                 production.get(
@@ -1405,16 +1447,42 @@ class Settings:
         )
 
 
-def _optional_team_hours(team_id: str, key: str, value: Any) -> int | None:
-    """Parse an optional per-team hour count; absent means "use the global"."""
-    if value is None:
-        return None
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise ValueError(
-            f"Team '{team_id}': {key} must be a whole number of hours "
-            f"(0 disables), got {value!r}"
+def _check_scalar_types(
+    raw: dict[str, Any],
+    label: str,
+    *,
+    booleans: tuple[str, ...] = (),
+    integers: tuple[str, ...] = (),
+) -> None:
+    """Keep TOML types intact: bool("false") and int(1.75) change policy."""
+    for key in booleans:
+        if key in raw and not isinstance(raw[key], bool):
+            raise ValueError(f"{label} {key} must be a boolean")
+    for key in integers:
+        if key in raw and type(raw[key]) is not int:
+            raise ValueError(f"{label} {key} must be an integer")
+
+
+def _parse_hostname(value: object, label: str) -> str:
+    """Accept an origin pasted into a hostname field, including its root slash."""
+    if not isinstance(value, str):
+        raise ValueError(f"{label} must be a plain hostname")
+    host = re.sub(r"^https?://", "", value.strip(), flags=re.IGNORECASE)
+    return host.removesuffix("/").removesuffix(".")
+
+
+def _validate_hostname(host: str, label: str) -> None:
+    # Single labels such as localhost are valid on developer machines.
+    from oduflow.naming import validate_domain, validate_env_hostname
+
+    try:
+        normalized = (
+            validate_domain(host) if "." in host else validate_env_hostname(host)
         )
-    return value
+    except ValueError:
+        raise ValueError(f"{label} must be a plain hostname") from None
+    if normalized != host.lower():
+        raise ValueError(f"{label} must be a plain hostname")
 
 
 def _parse_image_registry_section(

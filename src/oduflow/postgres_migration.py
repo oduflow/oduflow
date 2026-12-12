@@ -217,9 +217,32 @@ def validate_configuration(settings: Settings) -> None:
     cluster's data requests an upgrade only when ``[database].image`` is set
     explicitly; Oduflow never downgrades a cluster.
     """
-    image = settings.postgres_image
     client = get_client()
     major = _configured_major(client, settings)
+    _validate_supported_major(settings, major)
+    _validate_cluster_majors(client, settings, major)
+
+
+def validate_image_change(settings: Settings, running: Settings | None) -> None:
+    """Check a console candidate without pulling or executing images.
+
+    Only recognized tags encode a reliable major. Other images still need
+    the startup binary probe. Consult existing cluster data only on changes
+    to the image or its explicit opt-in to a major upgrade.
+    """
+    major = _image_major(settings.postgres_image)
+    if major is None:
+        return
+    _validate_supported_major(settings, major)
+    if running is not None and (
+        settings.postgres_image != running.postgres_image
+        or settings.postgres_image_explicit != running.postgres_image_explicit
+    ):
+        _validate_cluster_majors(get_client(), settings, major)
+
+
+def _validate_supported_major(settings: Settings, major: int) -> None:
+    image = settings.postgres_image
     toml = settings.toml_path or "oduflow.toml"
     if major not in _SUPPORTED_MAJORS:
         raise PrerequisiteNotMetError(
@@ -227,6 +250,13 @@ def validate_configuration(settings: Settings) -> None:
             f"[database].image '{image}' is PostgreSQL {major}. Update it in "
             f"{toml}. The configuration has not been changed."
         )
+
+
+def _validate_cluster_majors(
+    client: DockerClient, settings: Settings, major: int
+) -> None:
+    image = settings.postgres_image
+    toml = settings.toml_path or "oduflow.toml"
     for _, name, _, _, data_major in _initialized(client, settings):
         if data_major > major:
             raise PrerequisiteNotMetError(

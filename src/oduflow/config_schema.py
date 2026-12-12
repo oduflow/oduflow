@@ -345,8 +345,8 @@ GROUPS: tuple[Group, ...] = (
                 "PostgreSQL image",
                 default=DEFAULT_POSTGRES_IMAGE,
                 apply=LOCKED,
-                note="Existing clusters are never recreated from a new image; "
-                "a major version change needs the documented migration.",
+                note="On restart, a newer major version triggers a cluster upgrade. "
+                "Review the migration guide and verify backups first.",
             ),
         ),
     ),
@@ -1142,8 +1142,8 @@ def coerce(f: Field, value: Any) -> Any:
         if not isinstance(value, list) or len(value) != 2:
             raise CoercionError(f"{label}: expected [start, end]")
         start, end = (_as_int(v, label) for v in value)
-        if not (1 <= start < end <= 65535):
-            raise CoercionError(f"{label}: expected 1 <= start < end <= 65535")
+        if not (1 <= start < end <= 65536):
+            raise CoercionError(f"{label}: expected 1 <= start < end <= 65536")
         return [start, end]
     if kind == "str_list":
         if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
@@ -1151,6 +1151,10 @@ def coerce(f: Field, value: Any) -> Any:
         items = [v.strip() for v in value if v.strip()]
         return items or None
     if kind == "tls":
+        # The console sends JSON booleans. Also accept the textual choices
+        # used by clients that round-trip display_value().
+        if isinstance(value, bool):
+            return value
         text = str(value).strip()
         if text == "true":
             return True

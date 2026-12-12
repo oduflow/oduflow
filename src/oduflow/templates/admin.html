@@ -463,6 +463,7 @@
 const API = '/admin/api';
 var STATE = null;           // /admin/api/state
 var DRAFT = new Map();      // JSON(path) -> {path, value, unset}
+var DRAFT_REVISION = null;  // pinned until every form edit is saved or discarded
 var SECTION = 'server';     // current section id
 var DETAIL = null;          // team id when a team is open
 var REVEALED = {};          // JSON(path) -> revealed secret value
@@ -673,6 +674,8 @@ function draftPut(path, value, unset) {
 }
 function draftDrop(path) { DRAFT.delete(pkey(path)); updateSaveBar(); }
 function updateSaveBar() {
+  // Reload, Raw TOML and history can refresh STATE while the form is dirty.
+  DRAFT_REVISION = DRAFT.size ? (DRAFT_REVISION ?? STATE.revision) : null;
   var bar = document.getElementById('save-bar');
   bar.hidden = DRAFT.size === 0;
   document.getElementById('draft-count').textContent =
@@ -834,13 +837,18 @@ function renderField(f, path, opts) {
     control = secretControl(f, path, val, false);
   } else if (f.kind === 'port_range') {
     var pr = Array.isArray(val) ? val : ['', ''];
-    control = '<div class="port-pair"><input class="text-input mono" type="number" id="' + id + '" aria-label="Start port" value="' + esc(pr[0]) + '" placeholder="' + esc((f.default || [])[0]) + '" onchange="onPorts(\'' + id + '\', ' + esc(JSON.stringify(path)) + ')">' +
-      '<span>to</span><input class="text-input mono" type="number" id="' + id + '-end" aria-label="End port" value="' + esc(pr[1]) + '" placeholder="' + esc((f.default || [])[1]) + '" onchange="onPorts(\'' + id + '\', ' + esc(JSON.stringify(path)) + ')"></div>';
+    var portAttrs = ' aria-describedby="' + id + '-error" oninput="onPorts(\'' + id + '\', ' + esc(JSON.stringify(path)) + ')"';
+    control = '<div class="port-pair"><input class="text-input mono" type="number" id="' + id + '" aria-label="Start port" value="' + esc(pr[0]) + '" placeholder="' + esc((f.default || [])[0]) + '"' + portAttrs + '>' +
+      '<span>to</span><input class="text-input mono" type="number" id="' + id + '-end" aria-label="End port" value="' + esc(pr[1]) + '" placeholder="' + esc((f.default || [])[1]) + '"' + portAttrs + '></div>';
   } else if (f.kind === 'str_list') {
     var list = Array.isArray(val) ? val : [];
     control = '<textarea class="text-input mono" rows="3" id="' + id + '" placeholder="' + esc((f.default || []).join('\n')) + '" onchange="onList(this, ' + esc(JSON.stringify(path)) + ')">' + esc(list.join('\n')) + '</textarea>';
   } else if (f.kind === 'env_map') {
     control = envMapControl(f, path, val);
+  }
+  if (!env && !locked && (f.kind === 'port_range' || f.kind === 'env_map')) {
+    control += '<div class="field-help field-error" id="' + id + '-error" role="status">' +
+      esc((DRAFT.get(pkey(path)) || {}).error) + '</div>';
   }
   return '<div class="field' + (edited ? ' edited' : '') + '">' +
     '<div class="field-label"><label for="' + id + '">' + esc(f.label) + (f.required ? ' <span class="field-key">required</span>' : '') + '</label>' +
@@ -877,9 +885,9 @@ function secretControl(f, path, val, locked) {
 }
 function envMapControl(f, path, val) {
   var drafted = DRAFT.get(pkey(path));
-  var rows = [];
-  var source = drafted ? (drafted.unset ? {} : drafted.value) : (fileValue(path) || {});
-  Object.keys(source).forEach(function (name) { rows.push({ name: name, value: source[name] }); });
+  var rows = (drafted && drafted.rows) || Object.keys(val || {}).map(function (name) {
+    return { name: name, value: val[name] };
+  });
   var id = fieldId(path);
   var html = '<div class="env-rows" id="' + id + '">';
   rows.forEach(function (row, i) {
@@ -940,12 +948,27 @@ function onEnum(el, path) {
   markEdited(el, path);
 }
 function tlsValue(s) { return s === 'true' ? true : s === 'false' ? false : {}; }
+const PORT_ERROR = 'Enter two whole numbers from 1 to 65536. The end must exceed the start and is excluded.';
+function readPorts(start, end) {
+  if (![start, end].every(function (el) {
+    return el.validity.valid && Number.isSafeInteger(el.valueAsNumber) && isWholeNumberText(el.value);
+  })) return null;
+  var a = start.valueAsNumber, b = end.valueAsNumber;
+  return 1 <= a && a < b && b <= 65536 ? [a, b] : null;
+}
 function onPorts(id, path) {
-  var a = document.getElementById(id).value.trim(), b = document.getElementById(id + '-end').value.trim();
-  if (a === '' && b === '') { draftPut(path, null, true); }
-  else if (a === '' || b === '') { return; }
-  else draftPut(path, [parseInt(a, 10), parseInt(b, 10)], false);
-  markEdited(document.getElementById(id), path);
+  var a = document.getElementById(id), b = document.getElementById(id + '-end');
+  var range = readPorts(a, b);
+  var unset = !a.value && !b.value && !a.validity.badInput && !b.validity.badInput;
+  if (range || unset) draftPut(path, range, unset);
+  else {
+    // Keep an incomplete pair visible across navigation without allowing
+    // review of a stale range that no longer matches the controls.
+    DRAFT.set(pkey(path), { path: path, value: [a.value, b.value], error: PORT_ERROR });
+    updateSaveBar();
+  }
+  document.getElementById(id + '-error').textContent = range || unset ? '' : PORT_ERROR;
+  markEdited(a, path);
 }
 function onList(el, path) {
   var items = el.value.split('\n').map(function (s) { return s.trim(); }).filter(Boolean);
@@ -1001,24 +1024,35 @@ function envRows(path) {
 // Collect rows into {NAME: value | {keep: true}}, optionally skipping one row
 // (Remove). Returns null — and complains — on an unusable variable name.
 function collectEnv(path, skip) {
-  var out = {};
-  var bad = '';
+  var out = Object.create(null);
+  var rows = [], error = '';
   envRows(path).forEach(function (row) {
     if (row === skip) return;
     var inputs = row.querySelectorAll('input');
     var name = inputs[0].value.trim();
-    if (!name) return;
-    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) bad = name;
     var v = inputs[1].value;
-    out[name] = (inputs[1].dataset.keep && v === '') ? { keep: true } : v;
+    var value = (inputs[1].dataset.keep && v === '') ? { keep: true } : v;
+    rows.push({ name: name, value: value });
+    if (!name) return;
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) error = 'Invalid variable name: ' + name;
+    if (name in out) error = 'Duplicate variable name: ' + name;
+    out[name] = value;
   });
-  if (bad) { showToast('Invalid variable name: ' + bad, true); return null; }
+  document.getElementById(fieldId(path) + '-error').textContent = error;
+  if (error) {
+    if (!skip) {
+      DRAFT.set(pkey(path), { path: path, rows: rows, error: error });
+      updateSaveBar();
+    }
+    showToast(error, true);
+    return null;
+  }
   return out;
 }
 function applyEnv(path, v) {
   var stored = fileValue(path) || {};
   var unchanged = Object.keys(v).length === Object.keys(stored).length && Object.keys(v).every(function (k) {
-    return k in stored && v[k] && v[k].keep === true;
+    return Object.hasOwn(stored, k) && v[k] && v[k].keep === true;
   });
   if (unchanged) draftDrop(path);
   else if (!Object.keys(v).length) draftPut(path, null, true);
@@ -1205,9 +1239,11 @@ function submitAdd() {
   if (!host) { addError('Hostname is required.'); return; }
   if (_addKind === 'team') {
     if (teamIds().indexOf(id) !== -1) { addError('Team ' + id + ' already exists.'); return; }
+    var ports = readPorts(document.getElementById('add-p0'), document.getElementById('add-p1'));
+    if (!ports) { addError(PORT_ERROR); return; }
     var value = {
       hostname: host,
-      port_range: [parseInt(document.getElementById('add-p0').value, 10), parseInt(document.getElementById('add-p1').value, 10)],
+      port_range: ports,
       ui_password: document.getElementById('add-ui').value.trim(),
       auth_token: document.getElementById('add-token').value.trim()
     };
@@ -1283,6 +1319,7 @@ function reviewRaw() {
 async function renderHistory(main) {
   main.innerHTML = '<section class="panel"><div class="panel-head"><h2>History</h2></div><p class="empty"><span class="spinner"></span> Loading…</p></section>';
   var data = await api('/history');
+  if (SECTION !== 'history') return;
   if (!data.ok) { showToast(data.error || 'Cannot load history', true); return; }
   var rows = data.entries.map(function (e) {
     var when = new Date(e.ts * 1000);
@@ -1300,6 +1337,7 @@ async function renderHistory(main) {
 }
 async function showHistory(id) {
   var data = await api('/history/' + encodeURIComponent(id));
+  if (SECTION !== 'history') return;
   if (!data.ok) { showToast(data.error || 'Cannot load the change', true); return; }
   document.getElementById('diff-title').textContent = data.entry.note;
   document.getElementById('diff-body').innerHTML = diffHtml(data.diff);
@@ -1490,10 +1528,16 @@ function diffHtml(diff) {
   }).join('\n') + '</pre>';
 }
 function reviewDraft() {
-  var changes = Array.from(DRAFT.values()).map(function (d) {
+  var drafts = Array.from(DRAFT.values());
+  var invalid = drafts.find(function (d) { return d.error; });
+  if (invalid) {
+    showToast(invalid.path.join('.') + ' — ' + invalid.error, true);
+    return;
+  }
+  var changes = drafts.map(function (d) {
     return d.unset ? { path: d.path, unset: true } : { path: d.path, value: d.value };
   });
-  startReview({ changes: changes, revision: STATE.revision }, 'form');
+  startReview({ changes: changes, revision: DRAFT_REVISION }, 'form');
 }
 async function startReview(body, source) {
   var btn = document.getElementById('review-save');
@@ -1519,7 +1563,7 @@ async function startReview(body, source) {
   }
   if (data.diff) html += '<details style="margin-top:12px"' + (data.ok ? '' : ' open') + '><summary class="field-help" style="cursor:pointer">File diff (secrets masked)</summary>' + diffHtml(data.diff) + '</details>';
   document.getElementById('review-body').innerHTML = html;
-  btn.disabled = !data.ok || !data.changes || !data.changes.length;
+  btn.disabled = !data.ok || !(data.changes.length || (source !== 'form' && data.diff));
   btn.textContent = 'Save';
 }
 async function saveReviewed() {

@@ -209,6 +209,16 @@ def build_admin_routes(
     )
 
     limiter = _LoginRateLimiter()
+    # Serialize the complete read/write/swap transaction in worker threads.
+    # The file lock alone only protects the on-disk replacement.
+    config_lock = threading.RLock()
+    restarting = False
+
+    def _mutate(action: Callable[..., dict[str, Any]], *args: Any) -> dict[str, Any]:
+        with config_lock:
+            if restarting:
+                raise BusyError("A server restart is pending.")
+            return action(*args)
 
     def config_path() -> str:
         settings = get_settings()
@@ -340,7 +350,7 @@ def build_admin_routes(
         file_raw: dict[str, Any] = {}
         try:
             file_raw = config_store.parse_text(snapshot.text)
-            config_store.validate_text(snapshot.text, path)
+            config_store.validate_text(snapshot.text, path, running=get_settings())
         except ConfigError as exc:
             file_error = str(exc)
         pending = (
@@ -405,7 +415,9 @@ def build_admin_routes(
         diff = config_store.masked_diff(snapshot.text, text)
         old_raw = _parse_or_empty(snapshot.text)
         try:
-            new_settings, new_raw = config_store.validate_text(text, path)
+            new_settings, new_raw = config_store.validate_text(
+                text, path, running=get_settings()
+            )
             config_store.check_console_policy(old_raw, new_raw)
         except ConfigError as exc:
             return {"ok": False, "error": str(exc), "diff": diff}
@@ -450,7 +462,7 @@ def build_admin_routes(
             raise ConfigError("Missing the revision the change was made against.")
         snapshot = config_store.read_snapshot(path)
         text, note, source = _candidate(body, snapshot.text)
-        _, new_raw = config_store.validate_text(text, path)
+        _, new_raw = config_store.validate_text(text, path, running=get_settings())
         old_raw = _parse_or_empty(snapshot.text)
         config_store.check_console_policy(old_raw, new_raw)
         changes = config_store.diff_raw(old_raw, new_raw, _boot_settings())
@@ -482,14 +494,14 @@ def build_admin_routes(
     async def api_apply(request: Request) -> Response:
         body = await _json_body(request)
         actor = f"admin@{_client_ip(request)}"
-        return JSONResponse(await run_in_threadpool(_apply, body, actor))
+        return JSONResponse(await run_in_threadpool(_mutate, _apply, body, actor))
 
     def _reload() -> dict[str, Any]:
         if runtime is None:
             raise ConfigError("Live reload is only available in HTTP mode.")
         path = config_path()
         snapshot = config_store.read_snapshot(path)
-        _, raw = config_store.validate_text(snapshot.text, path)
+        _, raw = config_store.validate_text(snapshot.text, path, running=get_settings())
         applied, problem = config_store.apply_live(runtime, raw)
         return {
             "ok": True,
@@ -501,7 +513,7 @@ def build_admin_routes(
         }
 
     async def api_reload(request: Request) -> Response:
-        return JSONResponse(await run_in_threadpool(_reload))
+        return JSONResponse(await run_in_threadpool(_mutate, _reload))
 
     def _reveal(body: dict[str, Any], ip: str) -> dict[str, Any]:
         path = body.get("path")
@@ -625,6 +637,39 @@ def build_admin_routes(
         body = await _json_body(request)
         return JSONResponse(await run_in_threadpool(_pitr, body, _client_ip(request)))
 
+    def _schedule_restart(ip: str) -> dict[str, Any]:
+        nonlocal restarting
+        if runtime is None or runtime.restart is None:
+            raise ConfigError("Restart is only available in HTTP mode.")
+        path = config_path()
+        snapshot = config_store.read_snapshot(path)
+        config_store.validate_text(snapshot.text, path, running=get_settings())
+        if locks is not None:
+            locks.reserve_restart()
+        restarting = True
+        restart = runtime.restart
+
+        def invoke() -> None:
+            nonlocal restarting
+            try:
+                restart()
+            except Exception:
+                logger.exception("Could not request server restart")
+                with config_lock:
+                    restarting = False
+                    if locks is not None:
+                        locks.cancel_restart()
+
+        try:
+            threading.Timer(0.5, invoke).start()
+        except BaseException:
+            restarting = False
+            if locks is not None:
+                locks.cancel_restart()
+            raise
+        logger.warning("Server settings console: restart requested from %s", ip)
+        return {"ok": True, "boot_id": runtime.boot_id}
+
     async def api_restart(request: Request) -> Response:
         if runtime is None or runtime.restart is None:
             return _json_error("Restart is only available in HTTP mode.", 400)
@@ -636,12 +681,9 @@ def build_admin_routes(
                 409,
                 busy=busy,
             )
-        logger.warning(
-            "Server settings console: restart requested from %s", _client_ip(request)
+        return JSONResponse(
+            await run_in_threadpool(_mutate, _schedule_restart, _client_ip(request))
         )
-        # Answer first; the restart closes this connection.
-        threading.Timer(0.5, runtime.restart).start()
-        return JSONResponse({"ok": True, "boot_id": runtime.boot_id})
 
     return [
         Route(PREFIX, page, methods=["GET"]),
