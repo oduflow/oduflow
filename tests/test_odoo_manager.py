@@ -4987,47 +4987,54 @@ class TestRunCommandInEnvironment:
     """Docker exec has no shell — pipes and redirections would reach the program
     as literal argv entries. Commands go through `sh -c` unless asked otherwise."""
 
-    def test_shell_by_default(self, mock_docker_client):
-        container = MagicMock()
-        container.exec_run.return_value = (0, b"2\n")
-        mock_docker_client.containers.get.return_value = container
+    @pytest.fixture(autouse=True)
+    def _sdk_container(self, mock_docker_client):
+        mock_docker_client.containers.get.return_value = (
+            docker.models.containers.Container(
+                attrs={"Id": "id"}, client=mock_docker_client
+            )
+        )
+        mock_docker_client.api.exec_create.return_value = {"Id": "exec"}
+        mock_docker_client.api.exec_start.return_value = iter([b"2\n"])
+        mock_docker_client.api.exec_inspect.return_value = {
+            "Running": False,
+            "ExitCode": 0,
+        }
 
+    def test_shell_by_default(self, mock_docker_client):
         odoo_ops.run_command_in_environment(
             TEST_SETTINGS, TEST_TEAM, "main", "ls /mnt/extra-addons | wc -l"
         )
 
-        assert container.exec_run.call_args[0][0] == [
-            "timeout",
-            "--verbose",
-            "--kill-after=5s",
-            "60m",
-            "sh",
-            "-c",
-            "ls /mnt/extra-addons | wc -l",
-        ]
-        assert container.exec_run.call_args.kwargs["user"] == "odoo"
+        create = mock_docker_client.api.exec_create.call_args
+        assert create.args[1][:4] == ["timeout", "-k", "5", "3600"]
+        assert create.args[1][-3:] == ["sh", "-c", "ls /mnt/extra-addons | wc -l"]
+        assert create.kwargs["user"] == "odoo"
 
     def test_shell_false_preserves_quoted_arguments(self, mock_docker_client):
-        container = MagicMock()
-        container.exec_run.return_value = (0, b"")
-        mock_docker_client.containers.get.return_value = container
-
         odoo_ops.run_command_in_environment(
             TEST_SETTINGS, TEST_TEAM, "main", "printf '%s' 'a | b'", shell=False
         )
 
-        assert container.exec_run.call_args[0][0] == [
-            "timeout",
-            "--verbose",
-            "--kill-after=5s",
-            "60m",
-            "printf",
-            "%s",
-            "a | b",
-        ]
+        cmd = mock_docker_client.api.exec_create.call_args.args[1]
+        assert cmd[:4] == ["timeout", "-k", "5", "3600"]
+        assert cmd[-3:] == ["printf", "%s", "a | b"]
 
 
 class TestRunOdooShell:
+    @patch(
+        "oduflow.docker_ops.odoo_ops.load_credentials",
+        return_value={"pg_user": "u_1_main", "pg_password": "test-pw"},
+    )
+    def test_timeout_removes_script(self, mock_load_creds, mock_docker_client):
+        container = mock_docker_client.containers.get.return_value
+        container.exec_run.side_effect = [FlowError("deadline exceeded"), (0, b"")]
+        with pytest.raises(FlowError, match="deadline exceeded"):
+            odoo_ops.run_odoo_shell(TEST_SETTINGS, TEST_TEAM, "main", "print(1)")
+        container.exec_run.assert_called_with(
+            ["rm", "-f", "/tmp/_oduflow_shell_script.py"]
+        )
+
     @patch(
         "oduflow.docker_ops.odoo_ops.load_credentials",
         return_value={"pg_user": "u_1_main", "pg_password": "test-pw"},

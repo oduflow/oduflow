@@ -646,14 +646,7 @@ def run_command_in_environment(
         },
     )
     argv = ["sh", "-c", command] if shell else shlex.split(command)
-    # Bound the exec itself, not just the time Docker spends waiting for it.
-    # The default timeout process group also covers ordinary pipeline children.
-    exit_code, output = execute(
-        container,
-        ["timeout", "--verbose", "--kill-after=5s", "60m", *argv],
-        seconds=3610,
-        user=user,
-    )
+    exit_code, output = execute(container, argv, seconds=3600, user=user)
     output_str = (
         output.decode("utf-8", errors="replace")
         if isinstance(output, bytes)
@@ -1234,20 +1227,21 @@ def run_odoo_shell(
     )
     # Pass the per-env DB password via PGPASSWORD (libpq reads it) rather than
     # `-w` on the odoo CLI, keeping it out of the container's process argv (`ps`).
-    exit_code, output = execute(
-        container,
-        ["sh", "-c", cmd],
-        user="odoo",
-        environment={"PGPASSWORD": creds["pg_password"]},
-    )
+    try:
+        exit_code, output = execute(
+            container,
+            ["sh", "-c", cmd],
+            user="odoo",
+            environment={"PGPASSWORD": creds["pg_password"]},
+        )
+    finally:
+        # execute waits for the writer to exit even when the stream times out.
+        execute(container, ["rm", "-f", script_path])
     output_str = (
         output.decode("utf-8", errors="replace")
         if isinstance(output, bytes)
         else str(output)
     )
-
-    # Cleanup temp file
-    execute(container, ["rm", "-f", script_path])
 
     return {
         "exit_code": exit_code,

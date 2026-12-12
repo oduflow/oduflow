@@ -2,15 +2,18 @@
 
 import asyncio
 import threading
+import time
 import urllib.error
 from unittest.mock import MagicMock, patch
 
 import pytest
 from docker.models.containers import Container
 from fastmcp.exceptions import ToolError
+from requests.exceptions import ConnectionError as RequestConnectionError
 
 from oduflow import activity, health, migrations, server
 from oduflow.docker_ops import bounded, odoo_ops, system_ops
+from oduflow.docker_ops.client import get_client
 from oduflow.domains import NameIndex, find_owner
 from oduflow.errors import BusyError, FlowError, NotFoundError
 from oduflow.locking import LockManager
@@ -156,6 +159,163 @@ def test_sdk_stream_limit_and_demux():
     with pytest.raises(FlowError, match="exceeds"):
         bounded.execute(container, ["test"], limit=4)
     stream.close.assert_called_once()
+
+
+def test_exec_deadline_holds_environment_until_docker_confirms_exit(tmp_path):
+    client = MagicMock()
+    container = Container(attrs={"Id": "id"}, client=client)
+    api = client.api
+    api.exec_create.return_value = {"Id": "e"}
+    reading = threading.Event()
+    finish = threading.Event()
+    locks = LockManager(str(tmp_path))
+    other = LockManager(str(tmp_path))
+
+    def stream():
+        reading.set()
+        assert finish.wait(5)
+        yield b""
+
+    def inspect(ident):
+        assert ident == "e"
+        assert reading.is_set()
+        with pytest.raises(BusyError):
+            other.acquire_env("app", "team")
+        if api.exec_inspect.call_count == 1:
+            raise RequestConnectionError("temporary outage")
+        if api.exec_inspect.call_count == 2:
+            return {"Running": True, "ExitCode": None}
+        finish.set()
+        return {"Running": False, "ExitCode": 137}
+
+    api.exec_start.return_value = stream()
+    api.exec_inspect.side_effect = inspect
+    try:
+        with pytest.raises(FlowError, match="exceeded"):
+            with locks.env_lock("app", "team"):
+                bounded.execute(container, "printf 'a b'", seconds=0.1)
+        assert finish.is_set()
+        assert api.exec_inspect.call_count == 3
+        argv = api.exec_create.call_args.args[1]
+        assert argv[:4] == ["timeout", "-k", "5", "0.1"]
+        assert argv[-2:] == ["printf", "a b"]
+        with other.env_lock("app", "team"):
+            pass
+    finally:
+        finish.set()
+
+
+def test_exec_create_finishing_after_deadline_never_starts_command():
+    client = MagicMock()
+    container = Container(attrs={"Id": "id"}, client=client)
+    api = client.api
+    blocked = threading.Event()
+    release = threading.Event()
+    slot = threading.BoundedSemaphore(1)
+
+    def create(*args):
+        blocked.set()
+        assert release.wait(5)
+        return {"Id": "late"}
+
+    api.exec_create.side_effect = create
+    token = bounded.team_io.set(slot)
+    try:
+        with pytest.raises(FlowError, match="exceeded"):
+            bounded.execute(container, ["test"], seconds=0.1)
+        assert blocked.is_set()
+    finally:
+        bounded.team_io.reset(token)
+        release.set()
+    assert slot.acquire(timeout=3)
+    api.exec_start.assert_not_called()
+    api.exec_inspect.assert_not_called()
+
+
+def test_unstarted_exec_is_not_mistaken_for_a_finished_one():
+    client = MagicMock()
+    container = Container(attrs={"Id": "id"}, client=client)
+    api = client.api
+    api.exec_create.return_value = {"Id": "pending"}
+    release = threading.Event()
+    reading = threading.Event()
+
+    def start(*args, **kwargs):
+        assert release.wait(5)
+
+        def stream():
+            reading.set()
+            yield b""
+
+        return stream()
+
+    def inspect(ident):
+        if not release.is_set():
+            # Docker took the snapshot before launching the command, but
+            # the response arrives after the stream opens.
+            release.set()
+            assert reading.wait(5)
+            return {"Running": False, "ExitCode": None}
+        return {"Running": False, "ExitCode": 137}
+
+    api.exec_start.side_effect = start
+    api.exec_inspect.side_effect = inspect
+    try:
+        with pytest.raises(FlowError, match="exceeded"):
+            bounded.execute(container, ["test"], seconds=0.1)
+        assert api.exec_inspect.call_count == 2
+    finally:
+        release.set()
+
+
+@pytest.mark.parametrize("overflow", [True, False])
+def test_exec_stream_failure_also_waits_for_exit(overflow):
+    client = MagicMock()
+    container = Container(attrs={"Id": "id"}, client=client)
+    api = client.api
+    api.exec_create.return_value = {"Id": "e"}
+
+    def stream():
+        if overflow:
+            yield b"too much"
+        raise OSError("disconnected")
+
+    api.exec_start.return_value = stream()
+    api.exec_inspect.side_effect = [
+        {"Running": True, "ExitCode": None},
+        {"Running": False, "ExitCode": 1},
+    ]
+    with pytest.raises(
+        FlowError if overflow else OSError, match="exceeds|disconnected"
+    ):
+        bounded.execute(container, ["test"], limit=4)
+    assert api.exec_inspect.call_count == 2
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("image", ["debian:bookworm-slim", "alpine:3.22"])
+def test_exec_timeout_stops_writers_before_unlock(image, tmp_path):
+    """Exercise both GNU and BusyBox timeout, including a TERM-resistant child."""
+    client = get_client()
+    container = client.containers.run(
+        image, ["sleep", "60"], detach=True, network_disabled=True
+    )
+    try:
+        command = (
+            "touch /tmp/started; "
+            """sh -c 'trap "" TERM; sleep 2; touch /tmp/child' & """
+            "sleep 2; touch /tmp/parent; wait"
+        )
+        with pytest.raises(FlowError, match="exceeded"):
+            with LockManager(str(tmp_path)).env_lock("app", "team"):
+                bounded.execute(container, ["sh", "-c", command], seconds=1)
+        with LockManager(str(tmp_path)).env_lock("app", "team"):
+            container.reload()
+            assert not container.attrs["ExecIDs"]
+            time.sleep(2)
+            assert container.exec_run(["ls", "/tmp"]).output == b"started\n"
+    finally:
+        container.remove(force=True, v=True)
 
 
 def test_http_status_is_returned_without_following_redirects():

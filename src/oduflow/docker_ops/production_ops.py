@@ -3166,7 +3166,8 @@ def start_production(
     logger.info("Production started", extra={"env_name": prod_env_name(name)})
     result = {"name": name, "odoo_container": container.name, "status": "running"}
     if defer_health:
-        return {**result, "needs_health_check": bool(record.get("unhealthy"))}
+        # Cluster recovery checks every restarted production in a second pass.
+        return result
     return _rejudge_unhealthy(client, settings, team, name, record, result)
 
 

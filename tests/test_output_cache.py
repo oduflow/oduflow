@@ -210,10 +210,16 @@ def test_cli_cache_expires_and_evicts_across_invocations(monkeypatch, tmp_path):
     assert reader.get(third.output_id) is None
 
 
-def test_compact_line_index_matches_splitlines():
-    text = "one\r\n\n\v\t\x1e\r\x85second\u2028third\u2029last\n\n"
+@pytest.mark.parametrize(
+    "text",
+    [
+        "one\r\n\n\v\t\x1e\r\x85second\u2028third\u2029last\n\n",
+        "value-\n--\r\n-\x1cgroup-\x1drecord-\x1e\fend--",
+    ],
+)
+def test_compact_line_index_matches_splitlines(text):
     entry = OutputCache().store(text, "logs", "")
     assert list(entry.lines) == text.splitlines()
-    assert entry.lines[-1] == ""
+    assert entry.lines[-1] == text.splitlines()[-1]
     assert entry.lines[::-2] == text.splitlines()[::-2]
     assert entry.lines.text is text

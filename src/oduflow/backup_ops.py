@@ -1286,38 +1286,35 @@ def restore_cluster_pitr(
         def _restart_stopped(suffix: str = "") -> None:
             from concurrent.futures import ThreadPoolExecutor
 
-            flagged: list[tuple[TeamSettings, str]] = []
             for entry in stopped:
                 team_id, prod_name = entry.split("/", 1)
                 try:
                     team = settings.teams[team_id]
-                    started = production_ops.start_production(
+                    production_ops.start_production(
                         settings, team, prod_name, defer_health=True
                     )
                     restarted.append(entry)
-                    if started.get("needs_health_check"):
-                        flagged.append((team, prod_name))
                 except Exception as exc:
                     failed.append(entry)
                     logger.warning(
                         "Could not restart production %s%s: %s", entry, suffix, exc
                     )
 
-            def check(target: tuple[TeamSettings, str]) -> None:
-                team, name = target
+            def check(entry: str) -> None:
+                team_id, name = entry.split("/", 1)
                 try:
                     if not production_ops.recheck_production_health(
-                        client, settings, team, name
+                        client, settings, settings.teams[team_id], name
                     ):
-                        unhealthy.append(f"{team.team_id}/{name}")
+                        unhealthy.append(entry)
                 except Exception:
-                    unhealthy.append(f"{team.team_id}/{name}")
-                    logger.exception(
-                        "Could not check restarted production %s/%s", team.team_id, name
-                    )
+                    unhealthy.append(entry)
+                    logger.exception("Could not check restarted production %s", entry)
 
+            # Start all apps before waiting. A restored database can break even
+            # an app that served traffic normally before the recovery.
             with ThreadPoolExecutor(max_workers=4) as pool:
-                list(pool.map(check, flagged))
+                list(pool.map(check, restarted))
 
         try:
             # The stop loop is inside the guarded block: a failure on the Nth

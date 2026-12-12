@@ -31,7 +31,8 @@ _TRUNCATION_MARKER = (
 )
 
 
-_LINE_BREAK = re.compile(r"\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]")
+_LINE_BREAK_CHARS = "\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"
+_LINE_BREAK = re.compile(rf"\r\n|[{re.escape(_LINE_BREAK_CHARS)}]")
 
 
 class _IndexedLines(Sequence[str]):
@@ -63,7 +64,7 @@ class _IndexedLines(Sequence[str]):
         end = self.ends[key]
         i = key if key >= 0 else len(self) + key
         start = self.ends[i - 1] if i else 0
-        return self.text[start:end].rstrip("\n\r\v\f\x1c-\x1e\x85\u2028\u2029")
+        return self.text[start:end].rstrip(_LINE_BREAK_CHARS)
 
 
 @dataclass

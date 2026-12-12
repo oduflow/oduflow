@@ -2827,20 +2827,31 @@ class TestGetServiceLogs:
 
 
 class TestRunCommandInService:
-    def test_runs_through_a_shell_by_default(self, mock_docker_client):
-        container = _service_container()
-        container.exec_run.return_value = (0, b"PONG\n")
+    @pytest.mark.parametrize("options", [{}, {"shell": False}])
+    def test_runs_through_a_shell_by_default(self, mock_docker_client, options):
+        container = docker.models.containers.Container(
+            attrs={"Id": "id", "Config": {"Labels": _service_labels()}},
+            client=mock_docker_client,
+        )
+        api = mock_docker_client.api
+        api.exec_create.return_value = {"Id": "exec"}
+        api.exec_start.return_value = iter([b"PONG\n"])
+        api.exec_inspect.return_value = {"Running": False, "ExitCode": 0}
         mock_docker_client.containers.get.return_value = container
 
         result = service_ops.run_command_in_service(
-            TEST_SETTINGS, TEST_TEAM, "redis", "redis-cli ping"
+            TEST_SETTINGS, TEST_TEAM, "redis", "redis-cli ping", **options
         )
 
         assert result == {"exit_code": 0, "output": "PONG\n"}
         mock_docker_client.containers.get.assert_called_once_with("oduflow-1-svc-redis")
-        container.exec_run.assert_called_once_with(
-            ["timeout", "-k", "5", "3600", "sh", "-c", "redis-cli ping"], user="root"
-        )
+        cmd = api.exec_create.call_args.args[1]
+        assert cmd[:4] == ["timeout", "-k", "5", "3600"]
+        if options.get("shell", True):
+            assert cmd[-3:] == ["sh", "-c", "redis-cli ping"]
+        else:
+            assert cmd[4:] == ["redis-cli", "ping"]
+        assert api.exec_create.call_args.kwargs["user"] == "root"
 
     def test_not_found(self, mock_docker_client):
         mock_docker_client.containers.get.side_effect = docker.errors.NotFound("nf")

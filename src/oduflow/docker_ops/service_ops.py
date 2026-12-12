@@ -1691,7 +1691,7 @@ def run_command_in_service(
 
     argv = ["sh", "-c", command] if shell else shlex.split(command)
     exit_code, output = execute(
-        container, ["timeout", "-k", "5", "3600", *argv], user=user, seconds=3610
+        container, argv, user=user, seconds=3600, shellless=not shell
     )
     output_str = (
         output.decode("utf-8", errors="replace")

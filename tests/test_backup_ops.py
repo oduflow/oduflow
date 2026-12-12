@@ -578,7 +578,7 @@ class TestClusterPitr:
 
     def test_failed_restore_restarts_stopped_productions(self, tmp_path):
         container = MagicMock(status="running")
-        restarted: list[str] = []
+        settings = self._settings_with_backup(tmp_path)
 
         with (
             patch.object(backup_ops, "get_client", return_value=MagicMock()),
@@ -590,13 +590,8 @@ class TestClusterPitr:
             patch.object(
                 backup_ops.production_ops, "_get_container", return_value=container
             ),
-            patch.object(
-                backup_ops.production_ops,
-                "start_production",
-                side_effect=lambda s, t, n, **kw: (
-                    restarted.append(n) or {"needs_health_check": False}
-                ),
-            ),
+            patch.object(production_ops, "start_production") as start,
+            patch.object(production_ops, "recheck_production_health") as check,
             patch(
                 "oduflow.walg.pitr_restore_cluster",
                 side_effect=PrerequisiteNotMetError("wal-g exploded"),
@@ -604,7 +599,7 @@ class TestClusterPitr:
         ):
             with pytest.raises(PrerequisiteNotMetError, match="wal-g exploded"):
                 backup_ops.restore_cluster_pitr(
-                    self._settings_with_backup(tmp_path),
+                    settings,
                     self._locks(),
                     confirm="RESTORE-CLUSTER",
                 )
@@ -612,27 +607,34 @@ class TestClusterPitr:
         # The production we stopped was brought back up before the error
         # surfaced, instead of every team being left offline.
         container.stop.assert_called_once()
-        assert restarted == ["erp"]
+        start.assert_called_once_with(
+            settings, settings.teams["1"], "erp", defer_health=True
+        )
+        check.assert_called_once()
 
     def test_all_stopped_productions_start_before_health_checks(
         self, tmp_path, monkeypatch
     ):
-        from oduflow import walg
+        from oduflow import production_registry, walg
 
         settings = self._settings_with_backup(tmp_path)
-        started = []
+        team = settings.teams["1"]
+        containers = {
+            name: MagicMock(status="running") for name in ("crm", "erp", "web")
+        }
+        containers["crm"].start.side_effect = RuntimeError("start failed")
+        for name in containers:
+            production_registry.create_production(
+                team, name, {"unhealthy": name == "erp"}
+            )
         checked = []
-        names = ["erp", "crm", "web"]
         monkeypatch.setattr(backup_ops, "get_client", MagicMock())
+        monkeypatch.setattr(production_ops, "get_client", MagicMock())
+        monkeypatch.setattr(production_ops, "ensure_prod_infra", MagicMock())
         monkeypatch.setattr(
-            backup_ops.production_registry,
-            "list_productions",
-            lambda team: dict.fromkeys(names),
-        )
-        monkeypatch.setattr(
-            backup_ops.production_ops,
+            production_ops,
             "_get_container",
-            lambda *args: MagicMock(status="running"),
+            lambda client, settings, team, name: containers[name],
         )
         monkeypatch.setattr(
             walg,
@@ -640,24 +642,22 @@ class TestClusterPitr:
             lambda *a, **kw: {"target_time": "", "displaced_data_dir": "previous"},
         )
 
-        def start(settings, team, name, *, defer_health):
-            assert defer_health
-            started.append(name)
-            return {"needs_health_check": name != "web"}
-
         def check(client, settings, team, name):
-            assert started == names
+            assert all(container.start.called for container in containers.values())
             checked.append(name)
-            return True
+            # The restored database can break an app that was healthy before PITR.
+            return name != "web"
 
-        monkeypatch.setattr(backup_ops.production_ops, "start_production", start)
-        monkeypatch.setattr(
-            backup_ops.production_ops, "recheck_production_health", check
-        )
-        backup_ops.restore_cluster_pitr(
+        monkeypatch.setattr(production_ops, "wait_production_healthy", check)
+        result = backup_ops.restore_cluster_pitr(
             settings, self._locks(), confirm="RESTORE-CLUSTER"
         )
-        assert sorted(checked) == ["crm", "erp"]
+        assert sorted(checked) == ["erp", "web"]
+        assert result["restarted"] == ["1/erp", "1/web"]
+        assert result["failed"] == ["1/crm"]
+        assert result["unhealthy"] == ["1/web"]
+        assert production_registry.get_production(team, "web")["unhealthy"] is True
+        assert production_registry.get_production(team, "erp")["unhealthy"] is False
 
     def test_failed_stop_loop_restarts_already_stopped_productions(self, tmp_path):
         # Two productions: the first stops cleanly, the second fails to stop.
@@ -667,7 +667,7 @@ class TestClusterPitr:
         ok = MagicMock(status="running")
         broken = MagicMock(status="running")
         broken.stop.side_effect = RuntimeError("stop exploded")
-        restarted: list[str] = []
+        settings = self._settings_with_backup(tmp_path)
 
         with (
             patch.object(backup_ops, "get_client", return_value=MagicMock()),
@@ -679,25 +679,23 @@ class TestClusterPitr:
             patch.object(
                 backup_ops.production_ops, "_get_container", side_effect=[ok, broken]
             ),
-            patch.object(
-                backup_ops.production_ops,
-                "start_production",
-                side_effect=lambda s, t, n, **kw: (
-                    restarted.append(n) or {"needs_health_check": False}
-                ),
-            ),
+            patch.object(production_ops, "start_production") as start,
+            patch.object(production_ops, "recheck_production_health") as check,
             patch("oduflow.walg.pitr_restore_cluster") as restore,
         ):
             with pytest.raises(RuntimeError, match="stop exploded"):
                 backup_ops.restore_cluster_pitr(
-                    self._settings_with_backup(tmp_path),
+                    settings,
                     self._locks(),
                     confirm="RESTORE-CLUSTER",
                 )
 
         restore.assert_not_called()
         ok.stop.assert_called_once()
-        assert restarted == ["erp"]
+        start.assert_called_once_with(
+            settings, settings.teams["1"], "erp", defer_health=True
+        )
+        check.assert_called_once()
 
     def test_missing_backup_section_fails_before_stopping(self, tmp_path):
         container = MagicMock(status="running")
