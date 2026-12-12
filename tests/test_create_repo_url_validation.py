@@ -195,6 +195,7 @@ class TestRecreateChecksBeforeItDestroys:
 
     def test_a_live_mounted_environment_still_recreates(self, tmp_path, monkeypatch):
         """Its recorded repo value is the host path, which never gets cloned."""
+        (tmp_path / "checkout").mkdir()
         team = _team(tmp_path)
         self._stub_prechecks(
             monkeypatch,

@@ -89,7 +89,7 @@ the new name in every later call.
 Do not delete and recreate an environment to fix an application error or run
 a migration. It recreates the same starting state and discards useful test
 data. Environments auto-stop when idle and container-level tools wake them
-automatically; a wake-up `Note:` is informational. Use `protect_environment`
+automatically; a wake-up `Note:` is informational. Use the dashboard’s Protect action
 only when an environment must survive the configured idle lifecycle.
 
 When a rebuild genuinely is needed (database or filestore beyond repair, fresh

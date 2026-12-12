@@ -390,7 +390,7 @@ class TestCreateEnvironment:
     @patch("oduflow.docker_ops.env_ops._ensure_system_ready")
     @patch("oduflow.docker_ops.env_ops.get_odoo_uid_gid", return_value="100:101")
     @patch("oduflow.docker_ops.env_ops._exec_sql")
-    @patch("oduflow.docker_ops.env_ops._db_exists", return_value=True)
+    @patch("oduflow.docker_ops.env_ops._db_exists", return_value=False)
     @patch("oduflow.docker_ops.env_ops._mount_filestore")
     @patch("oduflow.docker_ops.env_ops._get_used_ports", return_value=set())
     @patch(
@@ -467,7 +467,7 @@ class TestCreateEnvironment:
             assert "local_port" not in result
         assert result["database"] == "oduflow_1_feature-payments"
         assert result["odoo_container"] == "oduflow-1-feature-payments-odoo"
-        assert mock_sql.call_count == (3 if local else 2)
+        assert mock_sql.call_count == (2 if local else 1)
         mock_creds.assert_called_once()
         mock_role.assert_called_once()
         creates = mock_docker_client.containers.create.call_args_list
@@ -511,7 +511,7 @@ class TestCreateEnvironment:
                     return_value="100:101",
                 ),
                 patch("oduflow.docker_ops.env_ops._exec_sql"),
-                patch("oduflow.docker_ops.env_ops._db_exists", return_value=True),
+                patch("oduflow.docker_ops.env_ops._db_exists", return_value=False),
                 patch("oduflow.docker_ops.env_ops._mount_filestore"),
                 patch("oduflow.docker_ops.env_ops._get_used_ports", return_value=set()),
                 patch(
@@ -594,7 +594,7 @@ class TestCreateEnvironment:
     @patch("oduflow.docker_ops.env_ops.reassign_db_ownership")
     @patch("oduflow.docker_ops.env_ops.drop_signaling_sequences")
     @patch("oduflow.docker_ops.env_ops._exec_sql")
-    @patch("oduflow.docker_ops.env_ops._db_exists", return_value=True)
+    @patch("oduflow.docker_ops.env_ops._db_exists", return_value=False)
     @patch("oduflow.docker_ops.env_ops._mount_filestore")
     @patch("oduflow.docker_ops.env_ops._get_used_ports", return_value=set())
     @patch(
@@ -644,20 +644,20 @@ class TestCreateEnvironment:
             )
 
         # Rollback: the allocated port is released and the environment teardown
-        # runs (in addition to the pre-create cleanup at the top of the function).
+        # runs only on rollback.
         mock_restore_port.assert_called_once_with(
             TEST_TEAM.port_registry_path,
             "feature/payments",
             env_ops.PortReservation(50000, None),
         )
-        assert mock_cleanup.call_count == 2
+        assert mock_cleanup.call_count == 1
 
     @staticmethod
     def _template_create_patches(configure, exec_sql=None):
         """Patches that carry a template create_environment up to the setup
         step, which *configure* replaces."""
         return [
-            patch("oduflow.docker_ops.env_ops._db_exists", return_value=True),
+            patch("oduflow.docker_ops.env_ops._db_exists", return_value=False),
             patch("oduflow.docker_ops.env_ops._ensure_system_ready"),
             patch("oduflow.docker_ops.env_ops.ensure_team_network"),
             patch("oduflow.docker_ops.env_ops._cleanup_old_environment"),
@@ -1000,9 +1000,9 @@ class TestCreateEnvironment:
 
         assert result["url"] == "http://localhost:50001"
         assert result["database"] == "oduflow_1_feature-no-tpl"
-        # Should create empty DB (no TEMPLATE clause)
+        # Should create empty DB from the pristine template0 database
         create_db_call = mock_sql.call_args_list[0]
-        assert "TEMPLATE" not in create_db_call[0][2]
+        assert "TEMPLATE template0" in create_db_call[0][2]
         # Should NOT mount filestore
         mock_mount.assert_not_called()
         # Greenfield init runs `-i base` in a SEPARATE isolated container,
@@ -2249,7 +2249,7 @@ class TestUpdateEnvironment:
         )
 
         run_kwargs = mock_docker_client.containers.run.call_args.kwargs
-        assert run_kwargs["image"] == "odoo:17.0"
+        assert run_kwargs["image"] == "sha256:new"
         assert run_kwargs["environment"] == {
             "HOST": TEST_SETTINGS.shared_db_container,
             "USER": "u_1_main",
@@ -2763,10 +2763,14 @@ class TestUpdateEnvironment:
 
         container = self._make_container()
         mock_docker_client.containers.get.return_value = container
-        mock_docker_client.images.pull.side_effect = RuntimeError("network down")
+        mock_docker_client.images.pull.side_effect = docker.errors.APIError(
+            "network down"
+        )
         mock_docker_client.images.get.side_effect = docker.errors.ImageNotFound("nf")
 
-        with pytest.raises(PrerequisiteNotMetError, match="could not be pulled"):
+        with pytest.raises(
+            PrerequisiteNotMetError, match="Could not pull Docker image"
+        ):
             env_ops.update_environment(
                 TEST_SETTINGS, TEST_TEAM, "main", image_override="odoo:99.0"
             )
@@ -2815,7 +2819,7 @@ class TestUpdateEnvironment:
 
         run_kwargs = mock_docker_client.containers.run.call_args.kwargs
         # No image override → current image is reused and re-pulled
-        assert run_kwargs["image"] == "odoo:15.0"
+        assert run_kwargs["image"] == "sha256:old"
         mock_docker_client.images.pull.assert_called_once_with("odoo:15.0")
         assert run_kwargs["labels"][TEST_SETTINGS.image_label] == "odoo:15.0"
         # No env override → env restored from the persisted label
@@ -3548,20 +3552,26 @@ class TestDeleteEnvironment:
         container.labels = {"oduflow.team": "1"}
         mock_docker_client.containers.get.return_value = container
 
-        with patch("oduflow.docker_ops.env_ops.env_share.remove") as remove_share:
+        with (
+            patch("oduflow.docker_ops.env_ops.env_share.remove") as remove_share,
+            patch.object(env_ops, "_forget_agent_environment") as forget_agent,
+        ):
             env_ops.delete_environment(
                 TEST_SETTINGS,
                 TEST_TEAM,
                 "feature/payments",
                 preserve_access=preserve_access,
             )
+        assert forget_agent.called == (not preserve_access)
 
         container.stop.assert_called_once()
         container.remove.assert_called_once()
         mock_drop_role.assert_called_once_with(
             mock_docker_client, TEST_SETTINGS, "u_1_feature-payments"
         )
-        mock_sql.assert_called_once()
+        assert mock_sql.call_count == 2
+        assert "pg_tablespace" in mock_sql.call_args_list[0].args[2]
+        assert mock_sql.call_args.args[2].startswith("DROP DATABASE")
         mock_rmtree.assert_called_once()
         if preserve_access:
             mock_release.assert_not_called()
@@ -4836,7 +4846,7 @@ class TestRunEnvironmentTests:
             TEST_SETTINGS,
             TEST_TEAM,
             "main",
-            "sale",
+            " sale, stock ",
             test_tags="/sale:TestInvoice.test_total",
         )
 
@@ -4844,7 +4854,7 @@ class TestRunEnvironmentTests:
         # --test-tags=VALUE, not a separate token: an exclusion expression like
         # '-slow' would otherwise be parsed as a CLI flag.
         assert "--test-tags=/sale:TestInvoice.test_total" in args
-        assert "-u sale" in args  # upgrade still on by default
+        assert "-u sale,stock" in args  # normalized, upgrade still on by default
 
     @patch(
         "oduflow.docker_ops.odoo_ops.load_credentials",
@@ -4977,47 +4987,54 @@ class TestRunCommandInEnvironment:
     """Docker exec has no shell — pipes and redirections would reach the program
     as literal argv entries. Commands go through `sh -c` unless asked otherwise."""
 
-    def test_shell_by_default(self, mock_docker_client):
-        container = MagicMock()
-        container.exec_run.return_value = (0, b"2\n")
-        mock_docker_client.containers.get.return_value = container
+    @pytest.fixture(autouse=True)
+    def _sdk_container(self, mock_docker_client):
+        mock_docker_client.containers.get.return_value = (
+            docker.models.containers.Container(
+                attrs={"Id": "id"}, client=mock_docker_client
+            )
+        )
+        mock_docker_client.api.exec_create.return_value = {"Id": "exec"}
+        mock_docker_client.api.exec_start.return_value = iter([b"2\n"])
+        mock_docker_client.api.exec_inspect.return_value = {
+            "Running": False,
+            "ExitCode": 0,
+        }
 
+    def test_shell_by_default(self, mock_docker_client):
         odoo_ops.run_command_in_environment(
             TEST_SETTINGS, TEST_TEAM, "main", "ls /mnt/extra-addons | wc -l"
         )
 
-        assert container.exec_run.call_args[0][0] == [
-            "timeout",
-            "--verbose",
-            "--kill-after=5s",
-            "60m",
-            "sh",
-            "-c",
-            "ls /mnt/extra-addons | wc -l",
-        ]
-        assert container.exec_run.call_args.kwargs["user"] == "odoo"
+        create = mock_docker_client.api.exec_create.call_args
+        assert create.args[1][:4] == ["timeout", "-k", "5", "3600"]
+        assert create.args[1][-3:] == ["sh", "-c", "ls /mnt/extra-addons | wc -l"]
+        assert create.kwargs["user"] == "odoo"
 
     def test_shell_false_preserves_quoted_arguments(self, mock_docker_client):
-        container = MagicMock()
-        container.exec_run.return_value = (0, b"")
-        mock_docker_client.containers.get.return_value = container
-
         odoo_ops.run_command_in_environment(
             TEST_SETTINGS, TEST_TEAM, "main", "printf '%s' 'a | b'", shell=False
         )
 
-        assert container.exec_run.call_args[0][0] == [
-            "timeout",
-            "--verbose",
-            "--kill-after=5s",
-            "60m",
-            "printf",
-            "%s",
-            "a | b",
-        ]
+        cmd = mock_docker_client.api.exec_create.call_args.args[1]
+        assert cmd[:4] == ["timeout", "-k", "5", "3600"]
+        assert cmd[-3:] == ["printf", "%s", "a | b"]
 
 
 class TestRunOdooShell:
+    @patch(
+        "oduflow.docker_ops.odoo_ops.load_credentials",
+        return_value={"pg_user": "u_1_main", "pg_password": "test-pw"},
+    )
+    def test_timeout_removes_script(self, mock_load_creds, mock_docker_client):
+        container = mock_docker_client.containers.get.return_value
+        container.exec_run.side_effect = [FlowError("deadline exceeded"), (0, b"")]
+        with pytest.raises(FlowError, match="deadline exceeded"):
+            odoo_ops.run_odoo_shell(TEST_SETTINGS, TEST_TEAM, "main", "print(1)")
+        container.exec_run.assert_called_with(
+            ["rm", "-f", "/tmp/_oduflow_shell_script.py"]
+        )
+
     @patch(
         "oduflow.docker_ops.odoo_ops.load_credentials",
         return_value={"pg_user": "u_1_main", "pg_password": "test-pw"},
@@ -5262,7 +5279,9 @@ class TestGetLogs:
         )
 
         assert "log line 1" in output
-        container.logs.assert_called_with(tail=50, stdout=True, stderr=True)
+        container.logs.assert_called_with(
+            stream=True, follow=False, tail=50, stdout=True, stderr=True
+        )
 
 
 class TestApplyActionsConf:
@@ -7281,7 +7300,7 @@ class TestOdooUrlComposition:
         "oduflow.docker_ops.env_ops.get_env_base_url",
         return_value=("http://localhost:50000", "localhost"),
     )
-    @patch("urllib.request.urlopen")
+    @patch("oduflow.url_safety.safe_urlopen")
     def test_http_request_hits_the_requested_path(self, mock_open, mock_base):
         mock_open.return_value = self._response()
 

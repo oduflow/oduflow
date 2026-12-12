@@ -188,13 +188,15 @@ def create_database(
         # The production cluster has no team tablespaces and is not under the
         # development disk quota (mirroring production Odoo databases).
         if cluster == "prod":
-            create_database_sql = f'CREATE DATABASE "{database}" OWNER "{username}";'
+            create_database_sql = (
+                f'CREATE DATABASE "{database}" OWNER "{username}" TEMPLATE template0;'
+            )
         else:
             check_db_quota(client, settings, team)
             tablespace = ensure_team_tablespace(client, settings, team)
             create_database_sql = (
                 f'CREATE DATABASE "{database}" OWNER "{username}" '
-                f'TABLESPACE "{tablespace}";'
+                f'TABLESPACE "{tablespace}" TEMPLATE template0;'
             )
         safe_password = _sql_literal(password)
         safe_comment = _sql_literal(f"Service database team={team.team_id} name={name}")
@@ -205,7 +207,7 @@ def create_database(
                 client,
                 settings,
                 f'CREATE ROLE "{username}" WITH LOGIN NOSUPERUSER NOCREATEDB '
-                f"NOCREATEROLE NOREPLICATION PASSWORD '{safe_password}';",
+                f"NOCREATEROLE NOREPLICATION PASSWORD '{safe_password}' CONNECTION LIMIT 16;",
                 container_name=container_name,
             )
             role_created = True

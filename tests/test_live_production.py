@@ -17,11 +17,12 @@ import subprocess
 import sys
 import time
 import zipfile
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import pytest
 from botocore.exceptions import ClientError, EndpointConnectionError
+from live_git import serve_repo
 
 import docker
 from oduflow import (
@@ -72,6 +73,12 @@ def _commit(repo, message):
     return _git(repo, "rev-parse", "HEAD")
 
 
+@dataclass(frozen=True)
+class _Repo:
+    path: Path
+    url: str
+
+
 @pytest.fixture
 def repo(tmp_path):
     origin = tmp_path / "origin"
@@ -92,7 +99,8 @@ def repo(tmp_path):
     )
     (addon / "probe.xml").write_text("<odoo/>\n")
     _commit(origin, "Initial working addon")
-    return origin
+    with serve_repo(origin) as url:
+        yield _Repo(origin, url)
 
 
 @pytest.fixture
@@ -115,16 +123,16 @@ def production_settings(live_environment, repo):
         prod_workers_cap=2,
         # The optional OduMCP connector is not part of these data contracts.
         # Missing series follows the normal warning path without fetching GitHub.
-        prod_odumcp_repo_url=repo.as_uri(),
+        prod_odumcp_repo_url=repo.url,
     )
     try:
         yield settings, team
     finally:
-        # destroy_system correctly refuses to destroy any registered production.
-        # Remove ours first, even if PITR failed with PostgreSQL offline. The
-        # outer fixture then removes this isolated cluster and its entire volume.
+        # A soft deletion leaves a protected tombstone. Explicitly drop only
+        # this disposable production so the outer fixture can destroy its cluster.
         if NAME in production_registry.list_productions(team):
-            assert not prod.delete_production(settings, team, NAME)["warnings"]
+            deleted = prod.delete_production(settings, team, NAME, drop_database=True)
+            assert deleted["database_dropped"] and not deleted["warnings"]
 
 
 @pytest.fixture
@@ -218,13 +226,13 @@ def _create(settings, team, repo, source=None):
         settings,
         team,
         NAME,
-        "" if source else repo.as_uri(),
+        "" if source else repo.url,
         "" if source else "main",
         DOMAIN,
         "" if source else IMAGE,
         from_environment=source,
     )
-    assert info["commit"] == _git(repo, "rev-parse", "HEAD")
+    assert info["commit"] == _git(repo.path, "rev-parse", "HEAD")
     assert prod.wait_production_healthy(get_client(), settings, team, NAME)
     return info
 
@@ -329,9 +337,7 @@ print('FILE=' + row.store_fname + ' BYTES=' + row.raw.hex())
 def test_promotion_copy_and_lifecycle(production_settings, repo):
     settings, team = production_settings
     system_ops.init_system(settings)
-    env_ops.create_environment(
-        settings, team, "main", repo.as_uri(), IMAGE, env_name="dev"
-    )
+    env_ops.create_environment(settings, team, "main", repo.url, IMAGE, env_name="dev")
     _attachment(settings, team, "dev", b"source", write=True)
     info = _create(settings, team, repo, source="dev")
     _attachment(settings, team, PROD, b"source")
@@ -351,7 +357,7 @@ def test_promotion_copy_and_lifecycle(production_settings, repo):
         settings,
         team,
         "main",
-        repo.as_uri(),
+        repo.url,
         IMAGE,
         env_name="copy",
         template_name="prod-erp",
@@ -387,14 +393,14 @@ def test_failed_upgrade_and_manual_code_rollback(production_settings, repo):
     settings, team = production_settings
     system_ops.init_system(settings)
     initial = _create(settings, team, repo)["commit"]
-    (repo / "README.md").write_text("Deploy the probe addon.\n")
-    good = _commit(repo, "Install working version")
+    (repo.path / "README.md").write_text("Deploy the probe addon.\n")
+    good = _commit(repo.path, "Install working version")
     success = prod.update_production(settings, team, NAME, install=["live_probe"])
     assert success["deploy"]["status"] == "success" and success["commit"] == good
     _attachment(settings, team, PROD, b"keep me", write=True)
 
-    (repo / "live_probe" / "probe.xml").write_text("<odoo><unclosed></odoo>")
-    bad = _commit(repo, "Invalid module data")
+    (repo.path / "live_probe" / "probe.xml").write_text("<odoo><unclosed></odoo>")
+    bad = _commit(repo.path, "Invalid module data")
     result = prod.update_production(settings, team, NAME, upgrade=["live_probe"])
     assert (result["action"], result["failed_commit"]) == ("rolled_back", bad)
     info = prod.get_production_info(settings, team, NAME)
@@ -540,13 +546,20 @@ def test_cluster_pitr_replays_only_through_target(
     assert prod.wait_production_healthy(client, settings, team, NAME)
 
 
-def test_pitr_fetch_failure_keeps_original_cluster(backed_up_settings, repo):
+def test_pitr_fetch_failure_keeps_original_cluster(
+    backed_up_settings, repo, monkeypatch
+):
     settings, team = backed_up_settings
     system_ops.init_system(settings)
     _create(settings, team, repo)
     _attachment(settings, team, PROD, b"keep on fetch failure", write=True)
-    # This private bucket has no base backup. Let the real fetch fail after
-    # the helper has mounted PGDATA, then restart from the original files.
+    # Simulate a base that disappeared after the archive inventory was read.
+    # An empty inventory would now abort before PGDATA is even mounted.
+    monkeypatch.setattr(
+        walg,
+        "_select_pitr_base_backup",
+        lambda *_: ("base_000000010000000000000001", 1),
+    )
     with pytest.raises(ExternalCommandError, match="backup-fetch"):
         backup_ops.restore_cluster_pitr(
             settings, LockManager(), confirm="RESTORE-CLUSTER"
@@ -609,9 +622,7 @@ def test_s3_template_import_archive_and_prefix(backed_up_settings, repo, tmp_pat
     settings, team = backed_up_settings
     settings = replace(settings, prod_enabled=False)
     system_ops.init_system(settings)
-    env_ops.create_environment(
-        settings, team, "main", repo.as_uri(), IMAGE, env_name="seed"
-    )
+    env_ops.create_environment(settings, team, "main", repo.url, IMAGE, env_name="seed")
     _attachment(settings, team, "seed", b"remote template", write=True)
     system_ops.publish_env_as_template(settings, team, "seed", "exported")
     backup = settings.backup
@@ -649,7 +660,7 @@ def test_s3_template_import_archive_and_prefix(backed_up_settings, repo, tmp_pat
             settings,
             team,
             "main",
-            repo.as_uri(),
+            repo.url,
             IMAGE,
             env_name=name,
             template_name=name,

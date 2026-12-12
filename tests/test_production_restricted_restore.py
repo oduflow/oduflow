@@ -331,7 +331,7 @@ def test_a_load_database_is_created_for_its_owner_in_the_named_cluster(tmp_path)
             PROD,
             SUPERUSER,
             "postgres",
-            'CREATE DATABASE "db__restore" OWNER "odoo";',
+            'CREATE DATABASE "db__restore" OWNER "odoo" TEMPLATE template0;',
         ),
         # Before the owner loads anything: no other role of the cluster may
         # connect to the staged copy of a production.
@@ -640,7 +640,9 @@ def test_a_snapshot_is_restored_by_the_productions_role(tmp_path):
     #    the role fills it, and only then is anything live renamed.
     order = [
         docker.index("sql", f'DROP DATABASE IF EXISTS "{staged}" WITH (FORCE);'),
-        docker.index("sql", f'CREATE DATABASE "{staged}" OWNER "{SUPERUSER}";'),
+        docker.index(
+            "sql", f'CREATE DATABASE "{staged}" OWNER "{SUPERUSER}" TEMPLATE template0;'
+        ),
         docker.index("sql", f'ALTER SCHEMA public OWNER TO "{role}";'),
         docker.index("client"),
         docker.index("client-removed"),
@@ -819,7 +821,9 @@ def test_an_environment_is_promoted_as_the_productions_role(tmp_path):
 
     order = [
         docker.index("sql", f'DROP DATABASE IF EXISTS "{staged}" WITH (FORCE);'),
-        docker.index("sql", f'CREATE DATABASE "{staged}" OWNER "{SUPERUSER}";'),
+        docker.index(
+            "sql", f'CREATE DATABASE "{staged}" OWNER "{SUPERUSER}" TEMPLATE template0;'
+        ),
         docker.index("sql", f'ALTER SCHEMA public OWNER TO "{role}";'),
         docker.index("exec", "pg_dump"),
         docker.index("client"),

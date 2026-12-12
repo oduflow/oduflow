@@ -78,7 +78,8 @@ def test_raw_key_is_stored_under_the_managed_name(env):
     assert creds.store_value == "RAW"
     # Nothing is written until the caller persists it.
     assert _names(team) == set()
-    template_import.store_source_secret(team, creds)
+    with template_import._publishing_credentials(team, creds, {}):
+        pass
     assert _names(team) == {"s3-template-acme"}
 
 
@@ -172,8 +173,8 @@ def test_rotating_the_key_reuses_the_same_managed_secret(env):
         team, "acme", access_key="AK", secret_key="ROTATED", carried=carried
     )
     assert creds.secret_ref == "secret:s3-template-acme"
-    template_import.store_source_secret(team, creds)
-    template_import.release_replaced_secret(team, creds, carried)
+    with template_import._publishing_credentials(team, creds, carried):
+        pass
     # One secret, holding the new value — no orphan left behind.
     assert _names(team) == {"s3-template-acme"}
     assert (
@@ -358,6 +359,50 @@ def test_failed_fresh_import_leaves_no_orphan_secret(monkeypatch, env):
         )
 
     assert _names(team) == set()
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_metadata_write_failure_restores_prior_secret(env, existing):
+    team, _ = env
+    previous = {}
+    if existing:
+        secret_store.set_secret(team, "s3-template-acme", "original")
+        previous = {
+            "source_secret_key": "secret:s3-template-acme",
+            "source_secret_managed": True,
+        }
+    creds = template_import.resolve_source_credentials(
+        team, "acme", access_key="AK", secret_key="new", carried=previous
+    )
+    with pytest.raises(OSError, match="metadata write"):
+        with template_import._publishing_credentials(team, creds, previous):
+            raise OSError("metadata write failed")
+    if existing:
+        assert secret_store.resolve_env_secrets(team, {"K": creds.secret_ref}) == {
+            "K": "original"
+        }
+    else:
+        assert _names(team) == set()
+
+
+def test_failed_resync_with_new_managed_secret_preserves_external_secret(
+    monkeypatch, env
+):
+    team, settings = env
+    _patch_import(monkeypatch)
+    secret_store.set_secret(team, "external", "original")
+    source = {"url": "s3://bucket/acme", "template_name": "acme", "access_key": "AK"}
+    template_import.import_from_s3_prefix(
+        settings, team, **source, secret_key="secret:external"
+    )
+    _patch_import(monkeypatch, reload_fails=True)
+    with pytest.raises(RuntimeError, match="restore blew up"):
+        template_import.import_from_s3_prefix(
+            settings, team, **source, overwrite=True, secret_key="new"
+        )
+    assert _names(team) == {"external"}
+    with open(team.get_template_metadata_path("acme")) as handle:
+        assert json.load(handle)["source_secret_key"] == "secret:external"
 
 
 def test_failed_resync_keeps_the_secret_the_template_still_needs(monkeypatch, env):

@@ -2,7 +2,22 @@
 
 ## Unreleased
 
+### Upgrade notes
+
+- Review [team IDs and service permissions](security.md) before restarting. Ambiguous team IDs are rejected. Host networking, external volumes, privileged mode and added capabilities require explicit team permissions. Images with reserved Oduflow or Traefik labels must be rebuilt without those labels.
+- In port routing mode, sign in again or reopen your shared link. [API clients](web-api.md) must keep the `X-Oduflow-Session` header alongside the session cookie. OAuth refresh tokens expire after 90 days without rotation.
+- Service command execution requires `timeout` with the `-k` option in the image. Commands have a one-hour limit.
+- Publish the pinned coder image through the main branch workflow before deploying this release. Rotating Git credentials may restart the coder.
+
 ### Bug Fixes
+
+- Team and environment checks now cover cached output, Docker volumes, database cleanup and alternate spellings of branch names. Stack checks retained storage and protected services before applying changes.
+- Backup pruning stops when it cannot verify snapshot references. Point-in-time recovery checks WAL history and requests a fresh base backup after recovery.
+
+- Environment recreation preserves the agent login, checkout and conversation. Deleting an environment retires its identity. Only startup migration 0012 imports legacy MCP tokens from Docker labels.
+- Production Odoo configuration files and retune backups are private from creation. Cluster restore starts all previously running productions before waiting on their health checks.
+- Template imports through CLI and MCP can stage downloads while unrelated environments are busy. S3 credential rotation also applies to unchanged archives. Scheduled sync reports cleanup failures in its log, checks cron file ownership and monitors workers independently of template mutations.
+- The coder installs and verifies each Claude Code update in a separate directory before switching new sessions to it.
 
 - **Finish large Odoo.sh imports in one run** — the import token used to expire 15 minutes after it was generated, even while the upload was running, so a large filestore failed mid-transfer with 400 and then 404. The 15 minutes now count only time without requests, up to 24 hours in total. If a token does expire, the importer says so, does not retry with it, and explains how to continue with a new command for the same template and the same options. The import resumes from the parts already uploaded. When the outcome is uncertain — an unknown token, or a finalize reply lost on the way — the importer asks you to check the Templates tab first, so a finished import is not run again. A reply cut off after HTTP 2xx is no longer taken as success, and a 401 from a proxy in front of Oduflow is no longer blamed on the token. (#412)
 

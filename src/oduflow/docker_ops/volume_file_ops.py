@@ -16,7 +16,7 @@ from typing import Any
 
 import docker
 from oduflow.docker_ops.client import get_client, run_for_output
-from oduflow.docker_ops.volume_ops import docker_volume_name
+from oduflow.docker_ops.volume_ops import assert_volume_owner, docker_volume_name
 from oduflow.errors import ConflictError, NotFoundError
 from oduflow.settings import Settings, TeamSettings
 
@@ -28,12 +28,14 @@ _FILE_SIZE_LIMIT = 100 * 1024  # 100 KB
 _WRITE_FILE_LIMIT = 1_000_000  # 1 MB
 
 
-def _validate_volume(team: TeamSettings, name: str) -> tuple[str, docker.DockerClient]:
+def _validate_volume(
+    settings: Settings, team: TeamSettings, name: str
+) -> tuple[str, docker.DockerClient]:
     """Validate that a volume exists and return its Docker name and client."""
     client = get_client()
     docker_name = docker_volume_name(team, name)
     try:
-        client.volumes.get(docker_name)
+        assert_volume_owner(client.volumes.get(docker_name), team, name, settings)
     except docker.errors.NotFound:
         raise NotFoundError(f"Volume '{name}' not found.")
     return docker_name, client
@@ -69,7 +71,7 @@ def read_file_in_volume(
     max_bytes: int = _FILE_SIZE_LIMIT,
 ) -> dict[str, Any]:
     """Read a text file or list a directory inside a Docker volume."""
-    docker_name, client = _validate_volume(team, name)
+    docker_name, client = _validate_volume(settings, team, name)
     full_path = _safe_path(path)
 
     # Validate read_range early (before spinning up a container).
@@ -138,7 +140,11 @@ fi
             else str(stderr)
         }
 
-    raw = output.decode("utf-8") if isinstance(output, bytes) else str(output)
+    raw = (
+        output.decode("utf-8", errors="replace")
+        if isinstance(output, bytes)
+        else str(output)
+    )
     lines = raw.split("\n", 3)  # split header lines
     type_line = lines[0] if lines else ""
 
@@ -175,6 +181,13 @@ fi
             if content_start_idx >= 0
             else ""
         )
+        # Measure the bytes read: each invalid byte decodes to 3 UTF-8 bytes.
+        data = output if isinstance(output, bytes) else raw.encode()
+        marker = data.find(b"CONTENT_START\n")
+        if marker >= 0 and len(data) - marker - len(b"CONTENT_START\n") > max_bytes:
+            return {
+                "error": f"Requested range exceeds {max_bytes} bytes. Select fewer lines."
+            }
         result: dict[str, Any] = {"type": "file", "output": content, "size": file_size}
         if read_range:
             result["range"] = read_range
@@ -202,16 +215,19 @@ def write_file_in_volume(
             f"Content exceeds {_WRITE_FILE_LIMIT} byte limit.",
         )
 
-    docker_name, client = _validate_volume(team, name)
+    docker_name, client = _validate_volume(settings, team, name)
     full_path = _safe_path(path)
     parent = full_path.rsplit("/", 1)[0] if "/" in full_path else "/"
     filename = full_path.rsplit("/", 1)[-1]
 
     logger.info("Writing file in volume %s: %s (%d bytes)", name, path, len(data))
 
+    from oduflow.docker_ops.stats import default_env_limits
+
     container = client.containers.run(
         _HELPER_IMAGE,
         "sleep 30",
+        **default_env_limits(),
         entrypoint="",
         user="root",
         detach=True,
@@ -219,7 +235,11 @@ def write_file_in_volume(
         volumes={docker_name: {"bind": _MOUNT_POINT, "mode": "rw"}},
     )
     try:
-        container.exec_run(["mkdir", "-p", parent], user="root")
+        from oduflow.docker_ops.bounded import execute
+
+        status, _ = execute(container, ["mkdir", "-p", parent], user="root", seconds=15)
+        if status != 0:
+            raise ConflictError("Cannot create the parent directory in the volume.")
 
         tar_stream = io.BytesIO()
         with tarfile.open(
@@ -258,7 +278,7 @@ def search_in_volume(
     max_results: int = 50,
 ) -> dict[str, Any]:
     """Search for a pattern in files inside a Docker volume."""
-    docker_name, client = _validate_volume(team, name)
+    docker_name, client = _validate_volume(settings, team, name)
     search_path = _safe_path(path) if path else _MOUNT_POINT
 
     # The helper image ships busybox grep, which has no GNU `--include` (it
@@ -312,7 +332,11 @@ def search_in_volume(
             return {"matches": 0, "output": "", "truncated": False}
         raise
 
-    output_str = output.decode("utf-8") if isinstance(output, bytes) else str(output)
+    output_str = (
+        output.decode("utf-8", errors="replace")
+        if isinstance(output, bytes)
+        else str(output)
+    )
 
     # Strip the mount-point prefix from paths so output is relative to volume root
     output_str = output_str.replace(_MOUNT_POINT + "/", "")
@@ -339,7 +363,7 @@ def delete_file_in_volume(
     path: str,
 ) -> dict[str, Any]:
     """Delete a file or directory inside a Docker volume."""
-    docker_name, client = _validate_volume(team, name)
+    docker_name, client = _validate_volume(settings, team, name)
     full_path = _safe_path(path)
 
     if full_path == _MOUNT_POINT:
@@ -376,7 +400,9 @@ fi
         return {"error": f"Failed to delete: {msg}"}
 
     result_str = (
-        output.decode("utf-8") if isinstance(output, bytes) else str(output)
+        output.decode("utf-8", errors="replace")
+        if isinstance(output, bytes)
+        else str(output)
     ).strip()
 
     if result_str == "NOTFOUND":

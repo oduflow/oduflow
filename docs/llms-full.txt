@@ -63,7 +63,7 @@ auto_delete_hours = 0                 # auto-delete N hours after stop; 0 disabl
 
 # Per-team coding agent (dashboard Agent Chat / Agent CLI); opt-in, off by default.
 # [agent]
-# image = "oduist/oduflow-coder:0.4.1"
+# image = "oduist/oduflow-coder:0.4.2"
 # opencode_model = ""               # optional provider/model override
 
 [team.1]
@@ -1044,7 +1044,7 @@ prod_purge_hours = 0        # purge DB/files kept by a production deletion after
 # from the dashboard (Agent Chat / Agent CLI). Opt-in per team via
 # agent_enabled below.
 # [agent]
-# image = "oduist/oduflow-coder:0.4.1"
+# image = "oduist/oduflow-coder:0.4.2"
 # claude_model = ""         # optional Claude model override; empty = CLI default
 # codex_model = ""          # optional Codex model override; empty = CLI default
 # opencode_model = ""       # optional provider/model override; empty = OpenCode default
@@ -1167,7 +1167,7 @@ The global `[agent]` section holds deployment-wide settings for the per-team cod
 
 | Key | Default | Description |
 |---|---|---|
-| `[agent].image` | `oduist/oduflow-coder:0.4.1` | Immutable image for the per-team coding-agent container (Claude Code + OpenAI Codex + OpenCode); the default is coupled to the Oduflow release |
+| `[agent].image` | `oduist/oduflow-coder:0.4.2` | Immutable image for the per-team coding-agent container (Claude Code + OpenAI Codex + OpenCode); the default is coupled to the Oduflow release |
 | `[agent].claude_model` | *(empty)* | Optional Claude model override for the agent; empty = CLI default |
 | `[agent].codex_model` | *(empty)* | Optional Codex model override for the agent; empty = CLI default |
 | `[agent].opencode_model` | *(empty)* | Optional OpenCode model override in `provider/model` format; empty = OpenCode default |
@@ -1210,6 +1210,7 @@ and `secret_key` are all required; remove the whole section to disable backups.
 
 | Key | Default | Description |
 |---|---|---|
+| `[backup].pitr_timeout_seconds` | `21600` | Timeout for fetching the base backup during a cluster restore, in seconds. Minimum 60. WAL replay after the fetch is not limited by it. |
 | `[backup].bucket` | *(required)* | S3-compatible bucket name |
 | `[backup].access_key` | *(required)* | S3 access key. Overridden by `ODUFLOW_BACKUP_ACCESS_KEY` |
 | `[backup].secret_key` | *(required)* | S3 secret key. Overridden by `ODUFLOW_BACKUP_SECRET_KEY` |
@@ -1232,6 +1233,9 @@ Each `[team.*]` section defines an isolated team with its own workspaces, templa
 | `base_domain` | *(empty — legacy layout)* | The team's DNS zone (traefik mode only), e.g. `demo.example.com`. When set, environments and services get hostnames directly under it (`feature.demo.example.com`), `hostname` defaults to `oduflow.{base_domain}` (the dashboard), and production domains must be the zone apex or a subdomain of it (the apex is the default for the team's first production; client-owned domains go in a production's `extra_domains`). The zone is exclusive: another team's hostname or base_domain may not live inside it. Requires `*.{base_domain}` DNS pointing at this server. Existing environments move into the zone on their next update |
 | `environment_slots` | `20` | Maximum concurrent development environments for the team in port or Traefik mode. Stopped environments count; deleting one frees its reservation. `0` disables the cap |
 | `environment_hostname_mode` | `branch` | Traefik public hostname strategy. `branch` keeps environment-derived names such as `feature.dev.example.com`; `slots` reuses `dev1.example.com` through `devN.example.com` and requires `environment_slots > 0` |
+| `allow_host_mode` | `false` | Permit services to use the host network. Required for host-mode FreeSWITCH. |
+| `allow_privileged_services` | `false` | Permit privileged services and extra Linux capabilities. Enable only for teams trusted to administer this machine. |
+| `allow_external_volumes` | `false` | Allow services to mount external Docker volumes. This gives the team access to other workloads' data. |
 | `service_slots` | `10` | Maximum number of managed auxiliary services for the team. Stopped services count; deleting a service frees its slot. `0` disables the cap |
 | `production_token` | *(empty)* | Separate 32..512 character Bearer credential for `/production`; required for new production creation and synchronized to the Odoo administrator by OduMCP. Must differ from every dev and production token. Overridden by `ODUFLOW_TEAM_<ID>_PRODUCTION_TOKEN` |
 | `auth_token` | *(generated in fresh config)* | Bearer token for MCP HTTP auth and OAuth client secret. Empty disables MCP auth only when explicitly allowed with `[server].allow_insecure_http = true`; otherwise HTTP startup refuses it. Overridden by `ODUFLOW_TEAM_<ID>_AUTH_TOKEN` |
@@ -1815,7 +1819,7 @@ aws s3 sync ~/.local/share/Odoo/filestore/mydb/ s3://mybucket/backups/mydb/files
 oduflow import-template s3://mybucket/backups/mydb/ --template-name prod
 ```
 
-Files are downloaded in parallel and one-to-one; an interrupted import resumes where it stopped. Re-running with `--overwrite` re-syncs an existing template incrementally: only changed filestore files are downloaded, and an unchanged dump skips the database reload entirely. Credentials come from `--s3-access-key`/`--s3-secret-key` (plus `--s3-endpoint` for MinIO and friends), or the `[backup]` settings when the bucket matches, or anonymous access for a public bucket. See [Template Management](templates.md#importing-from-an-s3-prefix) for details.
+Files are downloaded in parallel and one-to-one; an interrupted import resumes where it stopped. Re-running with `--overwrite` re-syncs an existing template incrementally: only changed filestore files are downloaded, and an unchanged dump skips the database reload entirely. Credentials come from `--s3-access-key`/`--s3-secret-key` (plus `--s3-endpoint` for MinIO and friends), or the `[backup]` settings on a single-team server when the bucket matches, or anonymous access for a public bucket. See [Template Management](templates.md#importing-from-an-s3-prefix) for details.
 
 If the database dump and filestore are delivered separately, import with `--without-filestore` first, then run `oduflow attach-filestore <template> <source>` when the filestore archive, local directory, or rsync/SSH source is ready. See [Database Dump and Separate Filestore](templates.md#database-dump-and-separate-filestore) for the full sequence.
 
@@ -2045,7 +2049,9 @@ oduflow attach-filestore prod odoo@example.com:/srv/odoo/.local/share/Odoo/files
 oduflow attach-filestore prod rsync://backup.example.com/odoo/filestore/odoo19-mirage
 ```
 
-Archives may be `.zip`, `.tar`, `.tar.gz`, `.tgz`, `.tar.bz2`, `.tbz2`, `.tar.xz`, or `.txz`. Local directories and remote sources are copied with `rsync -a --delete`, so `rsync` must be installed on the Oduflow host and reachable over SSH for `user@host:/path` sources.
+Run this command on the Oduflow host. The equivalent MCP tool requires stdio transport because it accesses host files and SSH credentials.
+
+Archives may be `.zip`, `.tar`, `.tar.gz`, `.tgz`, `.tar.bz2`, `.tbz2`, `.tar.xz`, or `.txz`. Local directories and remote sources are copied with `rsync -rt --delete` (regular files and directories only), so `rsync` must be installed on the Oduflow host and reachable over SSH for `user@host:/path` sources.
 
 Oduflow detects the wrapper prefix automatically by looking for Odoo filestore paths shaped like `XX/<40-character sha1>`. For example, an archive containing `odoo19-mirage/60/609e7ca59cc05bf0de7233c6781a381b742a2931` is installed as `filestore/60/609e7ca59cc05bf0de7233c6781a381b742a2931`. If a source has multiple possible wrappers, pass the prefix explicitly:
 
@@ -2117,7 +2123,7 @@ How it behaves, in the order it matters at scale:
 - **Credentials, remembered.** `--s3-access-key`/`--s3-secret-key` (with
   `--s3-endpoint` for MinIO or other S3-compatible stores, and `--s3-region`
   when required) win; otherwise the secret remembered for this template is
-  reused; otherwise the `[backup]` settings when the bucket matches;
+  reused; otherwise the `[backup]` settings on a single-team server when the bucket matches;
   otherwise the bucket is read anonymously (public bucket).
 
     **The secret key is never written into template metadata.** A raw value is
@@ -2362,7 +2368,8 @@ socket and mount namespace. The container must run as root to write
 root-owned cron files. The host needs cron and the Docker CLI at that path;
 no cron daemon is started inside the Oduflow server/container. **Do not run a
 separate worker container**: overlay mounts must be created in the same mount
-namespace as the server. The native installation uses the configured Python
+namespace as the server. Native installations also require root to publish
+files in the system cron directory. Their worker uses the configured Python
 executable directly.
 
 ## How a dump is loaded
@@ -3028,7 +3035,7 @@ Environments managed by a [Stack](stacks.md) are refused as well — there the
 name comes from the stack definition.
 
 After the switch, Oduflow diffs the two branch tips and applies the same logic
-as [Smart Pull](#smart-pull--intelligent-change-detection). Pass
+as [Smart Pull](#smart-pull-intelligent-change-detection). Pass
 `install` / `upgrade` / `restart` when you know what changed, or leave them empty
 to let Oduflow classify the difference:
 
@@ -3131,8 +3138,8 @@ background sweep inside the Oduflow server keeps the fleet tidy:
   (container, database, filestore, workspace). Manual stops count too: a
   stopped environment is on the deletion clock.
 
-**Keeping an environment alive.** Protected environments (`protect_environment`
-or the Protect action in the dashboard) are exempt from both auto-stop and
+**Keeping an environment alive.** Environments protected through
+the dashboard’s Protect action are exempt from both auto-stop and
 auto-delete — protect anything you hand to customers for testing. Keeping an
 environment running (any activity resets the idle clock) also keeps it safe
 from deletion, since only stopped environments are ever deleted.
@@ -3785,6 +3792,7 @@ region = "eu-central-1"
 # basebackup_time = "03:30"    (daily WAL-G base backup)
 # keep = ["30:180", "7:30", "1:7"]  (snapshot retention: interval:age days)
 # walg_keep_full = 7           (base backups retained)
+# pitr_timeout_seconds = 21600 (WAL-G fetch timeout in seconds)
 # upload_threads = 16          (parallel filestore chunk uploads; buffers
 #                               up to max(64 MiB, threads x 4 MiB) in RAM)
 ```
@@ -4464,8 +4472,8 @@ Free space requirements:
 - about **twice the dump size** in `<team-data>/tmp` (the download, checked
   before anything starts);
 - a **full copy of the filestore** on the volume that holds the production
-  workspace, because the old and new filestore coexist until the swap. This
-  one is not pre-checked.
+  workspace, plus the WAL free-space reserve. When both paths share a
+  volume, the restore checks the combined requirement before staging.
 
 A production that was stopped before the restore stays stopped afterwards and
 is not health-probed. If a rollback inside the swap itself fails, Odoo is
@@ -4539,11 +4547,13 @@ Add `"0:365"` to drop everything older than a year. Retention is decided once,
 from the manifests. Each deleted snapshot loses its manifest and dump, and the
 chunkstore keeps exactly the revisions that surviving manifests reference.
 Unreferenced chunks are deleted in two steps. First they are renamed to
-*fossils*. A later prune deletes them permanently, once every production has
-produced a newer revision and at least an hour has passed, or brings them back
-if something still needs them.
+*fossils*. A later prune holds the team backup lock and checks all surviving
+references. It restores any fossil still in use and can delete unreferenced
+fossils after one hour, even if a production no longer takes snapshots.
+A missing or invalid manifest aborts pruning. The same job removes orphaned
+dumps and abandoned multipart uploads older than one day.
 
-Snapshots of a **deleted** production are not pruned: they stay in the bucket,
+By default, snapshots of a **deleted** production are retained: they stay in the bucket,
 with every filestore revision they reference. A production created later
 with the same name sees them in `list_production_snapshots(refresh=true)`.
 
@@ -4554,12 +4564,13 @@ The `[backup]` credentials need, on the bucket and `<prefix>/*`:
 - `s3:ListBucket`;
 - `s3:GetObject`, `s3:PutObject` and `s3:DeleteObject`. Prune's rename is a
   copy plus a delete;
-- `s3:AbortMultipartUpload`, so that a failed dump upload does not leave
+- `s3:ListBucketMultipartUploads` for cleanup after an interrupted dump upload,
+  and `s3:AbortMultipartUpload`, so that a failed dump upload does not leave
   billable orphaned parts.
 
-The chunkstore checks whether a chunk exists with a `HEAD` request, and treats
-`403` the same as "missing". Credentials without read access do not fail
-loudly: they re-upload every chunk on every snapshot. WAL-G uses the same
+The chunkstore checks for a chunk with a `HEAD` request. Only
+`404` means the chunk is missing. A `403` stops the snapshot so you
+can correct the bucket permissions. WAL-G uses the same
 credentials under `<prefix>/walg/`. S3-compatible stores without conditional
 writes (`If-None-Match`) work: Oduflow falls back to check-then-write and logs
 a warning.
@@ -4571,25 +4582,31 @@ handling.
 
 `oduflow restore-cluster` and **/admin → Cluster DR** run under the system lock:
 
-1. Pick the base backup **before** touching anything: the newest one at or
-   before `--target-time`, or the latest without a target. An unparseable
-   target, an unreadable inventory, or a target older than every base backup
-   fails here, while the cluster is still intact.
-2. Stop every production Odoo container of every team, then stop and remove
-   the production PostgreSQL container. Its volume stays.
-3. In a helper container, move the current data directory aside to
-   `.pitr-old-<timestamp>/` inside the volume (nothing is deleted). Then
-   `wal-g backup-fetch` the base backup and configure recovery: WAL fetch, and
-   when given, the target time with promote.
-4. Recreate PostgreSQL, wait until WAL replay finishes and the cluster
-   promotes, re-enable archiving, and start the productions again.
+1. Stop the production Odoo containers that are running. Before stopping
+   PostgreSQL, inspect `wal-g wal-show --detailed-json` and select the newest
+   eligible base completed by `--target-time`, or the newest eligible base
+   if no time was given. Recovery follows the running cluster's WAL timeline.
+   With PostgreSQL offline, the archive must have a single unambiguous tip.
+   A parent timeline's backup is eligible only if it finished before or at
+   the fork. Oduflow refuses to proceed if the needed WAL history is incomplete
+   or if backups identify more than one cluster.
+2. Stop and remove the production PostgreSQL container, keeping its volume.
+   Fetch the backup into a new staging directory in that volume, then write
+   the recovery settings there, including the selected timeline. Allow enough
+   space for both clusters.
+   `[backup].pitr_timeout_seconds` limits the fetch to six hours by default.
+3. Move the current data directory to `pg_log/.pitr-old-<timestamp>/` in the
+   volume. Move the staged data into place and recreate PostgreSQL. WAL-G
+   excludes `pg_log` from future base backups.
+4. After WAL replay and promotion, clear the recovery settings, re-enable
+   archiving and request a new base backup on this timeline. Restart the
+   productions stopped in step 1 and report any failed health checks.
 
-If the restore fails, Oduflow tries to start the productions it stopped. A
-failure in step 1, or while stopping PostgreSQL, leaves the data directory
-untouched. After the data directory has been moved aside, recovery is manual:
-check `docker logs` of the production PostgreSQL container, and keep in mind
-that the previous data is intact in `.pitr-old-<timestamp>/`. Remove that
-directory by hand once the restored cluster is confirmed good.
+If recovery fails, Oduflow tries to restart the productions it stopped.
+A failed fetch leaves the original data in place. If cutover has already
+started, inspect the volume and the PostgreSQL container logs before
+recovering manually. Remove `pg_log/.pitr-old-<timestamp>/` only after
+verifying the restored cluster.
 
 ### WAL-G certificates and storage health
 
@@ -4851,7 +4868,18 @@ status bar shows the same checks as chips.
 `delete_production` (or **Delete** in the dashboard) removes the container and
 the registry record, but **keeps the database and the workspace** (filestore,
 repo, deploy history) on disk — productions are precious, deleting bytes is
-opt-in. Pass `drop_database=true` over MCP/CLI to remove everything at once.
+opt-in. Pass `drop_database=true` over MCP/CLI to remove the database and
+workspace immediately.
+
+**S3 snapshots are retained by default**, independently of `drop_database`.
+To remove all snapshots stored under this production name, call the MCP
+tool with `purge_backups=true` and `confirm="PURGE-BACKUPS/<name>"`.
+This includes snapshots from earlier uses of the same name. The purge runs
+before production deletion. If it fails, some snapshots may already be gone.
+The production stays registered so you can retry. Shared filestore chunks
+and cluster-wide WAL-G backups are retained. The next eligible prune
+reclaims unreferenced chunks. If your bucket uses versioning, its lifecycle
+policy governs older object versions.
 
 Kept leftovers are *tombstoned* (a `deleted.json` marker in the workspace) so
 they can be reclaimed later:
@@ -4997,7 +5025,7 @@ enablement and credentials live in the `[team.*]` sections:
 ```toml
 # Deployment-wide (optional)
 [agent]
-image = "oduist/oduflow-coder:0.4.1"
+image = "oduist/oduflow-coder:0.4.2"
 # claude_model = ""     # optional Claude model override; empty = CLI default
 # codex_model = ""      # optional Codex model override; empty = CLI default
 # opencode_model = ""   # optional provider/model override; empty = OpenCode default
@@ -5221,6 +5249,17 @@ are installed at first container start onto the persistent home volume —
 downloaded directly from npm by the end user's container — and refreshed in the
 background on every later container start.
 
+
+### Refreshing credentials and workspaces
+
+Changing the team's Git credential store can recreate its coding-agent
+container. Reopen active sessions after a rotation. The new container seeds
+each environment's private home from the updated store. Refresh only advances
+a local branch when it can fast-forward. Check the server log for warnings
+about unpushed commits, detached checkouts or local modifications. Oduflow
+leaves tracked `.mcp.json` files to the repository and preserves custom
+servers in an untracked file. Existing Codex configuration is retained.
+
 ---
 
 # Auxiliary Services
@@ -5228,6 +5267,27 @@ background on every later container start.
 ![Services Dashboard](img/services.png)
 
 Oduflow can manage sidecar containers for auxiliary services your Odoo instance depends on — Redis, Meilisearch, Elasticsearch, RabbitMQ, or any other Docker-based service.
+
+## Operator permissions
+
+Service creation, restore and update use the team settings from `oduflow.toml`.
+These permissions default to `false`. Enable only those a trusted team needs,
+then restart Oduflow. For existing services review the settings before updating.
+
+| Team setting | Allows |
+| --- | --- |
+| `allow_host_mode` | Host networking, including the FreeSWITCH example below |
+| `allow_privileged_services` | Privileged containers and extra Linux capabilities such as `NET_ADMIN` |
+| `allow_external_volumes` | Mounts of named Docker volumes outside Oduflow's managed namespace |
+
+In multi-team port mode, published service ports must fall within the team's
+configured range. Oduflow applies the environment memory and process limits
+to services, including a best-effort migration for existing containers.
+On migration failure, recreate the affected service to apply the limits.
+
+Oduflow reserves image labels starting with `traefik.` or `oduflow.`
+(case-insensitive) for routing and resource ownership. Remove those labels from
+the image before deploying. Oduflow starts containers by the inspected image ID.
 
 ## Creating a Service
 
@@ -5459,7 +5519,8 @@ the background (`worker &`, `nohup ...`) are not stopped, the same as after
 leaving a `docker exec` session; stop them yourself before closing. The
 button is disabled while the service is not running, and an image that ships no
 `sh` (scratch/distroless) reports the exec error instead of a prompt; use
-`run_service_command` with `shell=false` there. Protection does not block the
+`run_service_command` with `shell=false` if the image has `timeout` with
+the `-k` option. Both modes of that tool limit execution to one hour. Protection does not block the
 shell. A shared single-environment link cannot reach it, like every other
 team-wide surface.
 
@@ -5490,7 +5551,7 @@ The `update_service` operation:
 4. Pulls the target image (the override, or the current one)
 5. Decides whether to recreate:
     - If neither the image digest nor any setting changed → reports "already up-to-date"
-    - If the image digest changed, any setting was overridden, or a legacy Traefik TLS service lacks the implicit ACME mount → stops the old container, removes it, and creates a new one with the merged settings
+    - If the image digest changed, any setting was overridden, or a legacy Traefik TLS service lacks the implicit ACME mount → stops and renames the old container, then starts its replacement. If startup fails, Oduflow restores the previous name and running state. It removes the previous container after the replacement starts
 6. Updates the saved preset so subsequent `restore_service` calls use the new configuration
 
 Overrides are optional: calling `update_service` with only `name` pulls the current image and recreates only when its digest changed or the implicit ACME mount is missing.
@@ -6671,6 +6732,15 @@ HTTP-only session cookie; HTTP Basic credentials are rejected. See
 [UI 2FA](security.md#enable-authenticator-app-2fa) for setup and recovery. State-changing cookie-auth
 requests and all WebSocket handshakes are protected by Origin/Referer checks.
 This authentication is separate from MCP Bearer authentication.
+
+In port routing mode, save the `X-Oduflow-Session` response header from a
+successful `POST /login`, `POST /admin/login` or share-link exchange together
+with its cookie. Capture it before following a redirect. Send it back as
+`X-Oduflow-Session` on API calls to that same origin. Browser WebSockets offer
+`oduflow` and `proof.<value>` in `Sec-WebSocket-Protocol` and negotiate
+`oduflow`. Keep both headers private. In this mode, `connect-open` sets the
+Odoo cookie and returns `{"ok": true, "url": ...}` for the client to navigate to.
+Traefik uses separate hostnames and keeps the existing cookie and redirect flow.
 
 Most REST handlers return JSON containing `ok`. Three public surfaces use their
 own security model:
@@ -8747,7 +8817,7 @@ filestore overlays. Fresh imports can run alongside environment operations.
 :   *bool · default `False`* — With no source, restore from the template's own files and refresh metadata and overlays. Requires explicit permission.
 
 `s3_endpoint`, `s3_access_key`, `s3_secret_key`, `s3_region`
-:   *str · default empty* — S3 source connection settings. Supply access and secret keys together. `s3_secret_key` also accepts `secret:<name>` to sign with an existing team secret; a raw value is stored as the team secret `s3-template-<template>` and the template records only the reference, so a re-sync needs no key. Credentials resolve most-explicit-first: these parameters, then the secret remembered for this template, then matching `[backup]` settings, then anonymous access. The key is required again when the endpoint or access key changes.
+:   *str · default empty* — S3 source connection settings. Supply access and secret keys together. `s3_secret_key` also accepts `secret:<name>` to sign with an existing team secret; a raw value is stored as the team secret `s3-template-<template>` and the template records only the reference, so a re-sync needs no key. Credentials resolve most-explicit-first: these parameters, then the secret remembered for this template, then matching `[backup]` settings on a single-team server, then anonymous access. The key is required again when the endpoint or access key changes.
 
 **Use it when**
 
@@ -8786,7 +8856,8 @@ Lock: team + template. Destructive when `reset_env_changes=True`.
 ### `attach_filestore`
 
 Attach or replace a template's filestore from a directory, an archive, or a
-remote rsync source.
+remote rsync source. All sources require local CLI or stdio MCP. Only
+trusted local clients should have access to host files and SSH credentials.
 
 Archive and directory sources are normalized to the Odoo filestore layout
 (`XX/<sha1>`). Live environments' changes are preserved by default.
@@ -8800,7 +8871,7 @@ Lock: template throughout; the team lock only for the remount-and-swap, so stagi
 :   *str · required* — Template profile to attach the filestore to.
 
 `source`
-:   *str · required* — A local directory or archive (local CLI or stdio MCP only), an `rsync://` URL, or an SSH-style rsync source such as `user@host:/path`. Use stdio MCP only with trusted local clients: file access uses the Oduflow process's host permissions, not the team's token.
+:   *str · required* — A local directory or archive, an `rsync://` URL, or an SSH-style rsync source such as `user@host:/path`.
 
 `reset_env_changes`
 :   *bool · default `False`* — Discard environments' filestore deltas (destructive).
@@ -9041,7 +9112,9 @@ Retrieve recent logs from a managed service container.
 
 ### `run_service_command`
 
-Execute a shell command inside a service container. The command runs through
+Execute a command inside a service container for up to one hour. The image
+must provide `timeout` with the `-k` option, including for `shell=false`.
+By default the command runs through
 `sh -c`, so pipes, redirections and `&&` work as written.
 
 Lock: service.
@@ -10034,7 +10107,7 @@ prod_purge_hours` after deletion (`0` = keep forever, the default), and
 The name stays taken while leftovers are kept: `create_production` refuses it
 until they are purged.
 
-Lock: production. Destructive.
+Lock: production, plus the team backup store when purging snapshots. Destructive.
 { .odu-tool-meta }
 
 **Parameters**
@@ -10043,10 +10116,13 @@ Lock: production. Destructive.
 :   *str · required* — The production name.
 
 `confirm`
-:   *str · required in practice* — Must equal the production name (safety check).
+:   *str · required in practice* — Use the production name for ordinary deletion or `PURGE-BACKUPS/<name>` with `purge_backups=true`.
 
 `drop_database`
 :   *bool · default `False`* — Also drop the database and delete the workspace.
+
+`purge_backups`
+:   *bool · default `False`* — Remove all S3 snapshots under this production name before deleting it. A partial failure leaves the production registered for retry. Cluster-wide WAL-G backups remain available. See [Deleting a production](production.md#deleting-a-production).
 
 **Use it when**
 
@@ -10297,9 +10373,9 @@ filestore chunk store immediately. This also runs weekly on schedule (Sunday
 04:30, server-local); see [Schedule and retention](production.md#schedule-and-retention)
 for how `keep` pairs are interpreted.
 
-Pruning uses safe two-step fossil collection: chunks are only permanently
-deleted on a *later* prune, after every production has produced a newer
-revision.
+Pruning retains unreferenced chunks as fossils for at least one hour.
+A later prune checks the references again while holding the backup lock
+before permanently deleting the unused chunks.
 
 Lock: backup store.
 { .odu-tool-meta }
@@ -11778,6 +11854,32 @@ team credentials; a console session does not open a team dashboard either.
 While the password is empty, `/admin` answers 404. Secrets reach the browser
 only through an explicit, logged **Reveal**.
 
+## Team IDs and upgrades
+
+Use 1–31 lowercase letters, digits, hyphens or underscores, starting with a
+letter or digit. Choose IDs that keep Docker and PostgreSQL resource names
+unambiguous. For example, `acme` cannot coexist with `acme-dev`, `acme_dev`
+or `team_acme`. The names `template` and `service`, including names beginning
+with `template_` or `service_`, are reserved. Check existing IDs before
+upgrading. A change of ID also changes the names of stored resources.
+Migrate those resources before changing a team's configuration.
+
+Service access to the host network, privileged containers, extra Linux
+capabilities and external Docker volumes requires explicit operator settings.
+Review [service permissions](services.md) before recreating existing services.
+In a deployment with multiple teams, configure separate S3 credentials for
+each team's template imports.
+
+Oduflow creates empty PostgreSQL databases from `template0`. It revokes
+public connection privileges on `template1` and `postgres` at startup,
+when provisioning the production cluster and after cluster recovery.
+The official Odoo image and Odoo itself connect to `postgres` at startup.
+Oduflow grants individual Odoo logins, including temporary template builders,
+only `CONNECT` on that database. Service and restore logins receive no such
+grant. Oduflow also revokes public access to create objects in the `public`
+schema or to create large objects in `postgres`. Use the database assigned
+to the environment for tenant data.
+
 ## Credentials from environment variables
 
 Any of these secrets can come from an environment variable of the Oduflow
@@ -11879,7 +11981,7 @@ Dynamic Client Registration (`/register`) is **disabled** — clients must use t
 
 4. Claude.ai performs the OAuth flow against your Oduflow instance, receives an access token, and connects.
 
-The issued access token is an independent, expiring token bound to that team (not the `auth_token`), so each team's claude.ai connector ends up scoped to its own workspaces, templates, and credentials while Claude never stores the master secret. Claude.ai transparently uses its refresh token to obtain a new access token when the old one expires; the connection also survives an Oduflow restart because minted tokens are persisted.
+Refresh tokens expire after 90 days without a rotation. Existing grants receive a full grace period at upgrade. The issued access token is an independent, expiring token bound to that team (not the `auth_token`), so each team's claude.ai connector ends up scoped to its own workspaces, templates, and credentials while Claude never stores the master secret. Claude.ai transparently uses its refresh token to obtain a new access token when the old one expires; the connection also survives an Oduflow restart because minted tokens are persisted.
 
 ### Connecting from Claude Desktop
 
@@ -12045,6 +12147,16 @@ link survives recreating the environment. Deleting an environment drops its
 share; renaming one carries it over.
 
 ## Web Dashboard Auth
+
+In port routing mode, a browser sends cookies for one host to all its ports.
+The dashboard, shared view and Server settings each require a second credential
+for every API call and WebSocket. The browser stores it in local storage on
+the dashboard origin, isolated from Odoo on other ports. Users upgrading from
+a cookie-only session need to sign in again or reopen the original share link.
+Use a trusted dashboard origin, enable local storage and avoid logging the
+request headers listed in [Web API authentication](web-api.md#authentication-and-responses).
+Connect As continues to issue the Odoo session cookie on the shared host.
+
 
 The browser login form checks the team's `ui_password` and, when enabled, its
 TOTP authenticator code. It creates a signed, seven-day HTTP-only session cookie

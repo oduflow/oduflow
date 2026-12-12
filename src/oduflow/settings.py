@@ -19,7 +19,7 @@ logger = logging.getLogger("oduflow")
 
 TRACE: bool = False
 
-DEFAULT_AGENT_IMAGE = "oduist/oduflow-coder:0.4.1"
+DEFAULT_AGENT_IMAGE = "oduist/oduflow-coder:0.4.2"
 DEFAULT_POSTGRES_IMAGE = "pgvector/pgvector:0.8.7-pg16-trixie"
 _LEGACY_AGENT_IMAGE = "oduist/oduflow-coder:latest"
 # Retired keys already reported: settings are re-parsed for every console
@@ -223,6 +223,9 @@ class TeamSettings:
     environment_hostname_mode: str = "branch"
     # Hard cap on managed auxiliary service containers. 0 disables the cap.
     service_slots: int = 10
+    allow_privileged_services: bool = False
+    allow_host_mode: bool = False
+    allow_external_volumes: bool = False
     # Quotas; 0 disables. db_quota_gb caps the combined size of the team's
     # PostgreSQL databases (environments + templates) and is checked before
     # operations that create a new database. disk_quota_gb caps the team's
@@ -423,6 +426,7 @@ class BackupSettings:
     keep: tuple[str, ...] = ("30:180", "7:30", "1:7")
     # Number of WAL-G base backups retained (wal-g delete retain FULL n).
     walg_keep_full: int = 7
+    pitr_timeout_seconds: int = 6 * 3600
     # Concurrent chunk uploads (HEAD+PUT) during filestore snapshots;
     # 1 = sequential. Also sets the snapshot's in-flight plaintext budget
     # (max(64 MiB, threads x 4 MiB average chunk)), i.e. the extra memory a
@@ -787,6 +791,7 @@ class Settings:
                 "At least one team is required."
             )
 
+        validate_team_ids(self.teams)
         if self.routing_mode not in ("port", "traefik"):
             raise ValueError("routing_mode must be 'port' or 'traefik'")
 
@@ -1205,6 +1210,7 @@ class Settings:
             )
 
         teams: dict[str, TeamSettings] = {}
+        validate_team_ids({str(key): value for key, value in teams_raw.items()})
         for team_id_raw, team_cfg in teams_raw.items():
             team_id = str(team_id_raw)
             if not isinstance(team_cfg, dict):
@@ -1255,6 +1261,13 @@ class Settings:
                 )
             image_registry = _parse_image_registry_section(team_id, image_registry_raw)
 
+            for option in (
+                "allow_privileged_services",
+                "allow_host_mode",
+                "allow_external_volumes",
+            ):
+                if not isinstance(team_cfg.get(option, False), bool):
+                    raise ValueError(f"Team '{team_id}': {option} must be a boolean")
             teams[team_id] = TeamSettings(
                 team_id=team_id,
                 hostname=hostname,
@@ -1282,6 +1295,11 @@ class Settings:
                 .lower()
                 or "branch",
                 service_slots=int(team_cfg.get("service_slots", 10)),
+                allow_privileged_services=team_cfg.get(
+                    "allow_privileged_services", False
+                ),
+                allow_host_mode=team_cfg.get("allow_host_mode", False),
+                allow_external_volumes=team_cfg.get("allow_external_volumes", False),
                 db_quota_gb=int(team_cfg.get("db_quota_gb", 50)),
                 disk_quota_gb=int(team_cfg.get("disk_quota_gb", 0)),
                 agent_enabled=bool(team_cfg.get("agent_enabled", False)),
@@ -1607,6 +1625,9 @@ def _parse_backup_section(backup_raw: dict[str, object]) -> BackupSettings | Non
         basebackup_time=str(backup_raw.get("basebackup_time", "03:30")).strip(),
         keep=tuple(str(p).strip() for p in keep_raw),
         walg_keep_full=int(str(backup_raw.get("walg_keep_full", 7))),
+        pitr_timeout_seconds=max(
+            60, int(str(backup_raw.get("pitr_timeout_seconds", 21600)))
+        ),
         upload_threads=max(1, int(str(backup_raw.get("upload_threads", 16)))),
     )
 
@@ -1663,6 +1684,22 @@ def resolve_etc_dir(explicit: str, toml_path: str) -> str:
     if toml_path:
         return os.path.dirname(os.path.abspath(toml_path))
     return _resolve_etc_dir()
+
+
+def validate_team_ids(teams: dict[str, TeamSettings]) -> None:
+    """Keep legacy IDs where their Docker and SQL prefixes are unambiguous."""
+    for name in teams:
+        if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,30}", name) or name.split("_")[
+            0
+        ] in {"template", "service"}:
+            raise ValueError(
+                f"Invalid or reserved team ID '{name}'. Use lowercase letters and digits."
+            )
+        for other in teams:
+            if name == "team_" + other or name.startswith((other + "-", other + "_")):
+                raise ValueError(
+                    f"Ambiguous team IDs '{name}' and '{other}' share a resource prefix."
+                )
 
 
 def validate_etc_dir(etc_dir: str) -> None:

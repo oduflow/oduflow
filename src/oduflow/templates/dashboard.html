@@ -3152,10 +3152,24 @@ function scopedPagePath() {
 // password, so send them back to their own page, which asks for the link.
 (function () {
   const _fetch = window.fetch;
-  window.fetch = function () {
-    return _fetch.apply(this, arguments).then(function (resp) {
+  // HTTP-only cookies are shared across ports. Only this origin gets the
+  // second credential. Pin it to this tab's page for the lifetime of the UI.
+  if (__PORT_AUTH__) {
+    window.oduflowProof = localStorage.getItem(__SHARE_SESSION__ ? 'oduflow-share' : 'oduflow-team');
+  }
+  window.oduflowSocket = function(url) {
+    var proofs = window.oduflowProof;
+    return proofs ? new WebSocket(url, ['oduflow', 'proof.' + proofs]) : new WebSocket(url);
+  };
+  window.fetch = function (url, opts) {
+    if (window.oduflowProof && typeof url === 'string' && url.startsWith('/api/')) {
+      opts = Object.assign({}, opts, {redirect:'error'});
+      opts.headers = new Headers(opts.headers);
+      opts.headers.set('x-oduflow-session', window.oduflowProof);
+    }
+    return _fetch.call(this, url, opts).then(function (resp) {
       if (resp.status === 401) {
-        window.location.href = SCOPED_ENV ? scopedPagePath() : '/login';
+        window.location.href = (__SHARE_SESSION__ ? scopedPagePath() : '/login') + '?again=1';
       }
       return resp;
     });
@@ -3174,6 +3188,10 @@ if (SCOPED_ENV) {
 }
 
 function logout() {
+  if (__PORT_AUTH__) {
+    localStorage.removeItem('oduflow-share');
+    if (!__SHARE_SESSION__) localStorage.removeItem('oduflow-team');
+  }
   const form = document.createElement('form');
   form.method = 'POST';
   form.action = '/logout';
@@ -3203,7 +3221,7 @@ let currentDatabaseEnvironment = '';
 let _prevStatuses = {};
 // Bulk cleanup selection: survives re-renders, supports shift-click ranges.
 let selectedEnvs = new Set();
-let _lastSelectIdx = null;
+let _lastSelectBranch = null;
 // branch -> {op: 'Stopping'|'Updating'|..., started: epoch ms}; consulted by
 // renderEnvironments so busy state survives polling re-renders.
 let busyOps = {};
@@ -3363,7 +3381,7 @@ async function openPtyTerminal(modalId, params) {
   term.write('\x1b[90m# ' + BRAND_NAME.toLowerCase() + ' ' + spec.banner(params) + '\x1b[0m\r\n');
 
   var proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  var ws = new WebSocket(proto + '//' + location.host + spec.wsPath(params));
+  var ws = window.oduflowSocket(proto + '//' + location.host + spec.wsPath(params));
 
   ws.onopen = function() {
     ws.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }));
@@ -4186,9 +4204,12 @@ function renderEnvironments(envs, force) {
 function envSelectClick(e, branch, idx) {
   e.stopPropagation();
   var checked = e.target.checked;
-  if (e.shiftKey && _lastSelectIdx !== null) {
-    var lo = Math.min(_lastSelectIdx, idx);
-    var hi = Math.max(_lastSelectIdx, idx);
+  var anchor = cachedEnvs.findIndex(function(env) { return env.branch === _lastSelectBranch; });
+  idx = cachedEnvs.findIndex(function(env) { return env.branch === branch; });
+  if (idx === -1) return;
+  if (e.shiftKey && anchor !== -1) {
+    var lo = Math.min(anchor, idx);
+    var hi = Math.max(anchor, idx);
     for (var i = lo; i <= hi; i++) {
       var env = cachedEnvs[i];
       if (!env || env.protected) continue;
@@ -4200,13 +4221,13 @@ function envSelectClick(e, branch, idx) {
     if (checked) selectedEnvs.add(branch);
     else selectedEnvs.delete(branch);
   }
-  _lastSelectIdx = idx;
+  _lastSelectBranch = branch;
   updateBulkBar();
 }
 
 function updateBulkBar() {
   // Drop branches that no longer exist
-  var live = new Set(cachedEnvs.map(function(e) { return e.branch; }));
+  var live = new Set(cachedEnvs.filter(function(e) { return !e.protected; }).map(function(e) { return e.branch; }));
   selectedEnvs.forEach(function(b) { if (!live.has(b)) selectedEnvs.delete(b); });
   var bar = document.getElementById('bulk-bar');
   var n = selectedEnvs.size;
@@ -4219,15 +4240,9 @@ function updateBulkBar() {
 
 function clearSelection() {
   selectedEnvs.clear();
-  _lastSelectIdx = null;
+  _lastSelectBranch = null;
   renderEnvironments(cachedEnvs, true);
   updateBulkBar();
-}
-
-function _bulkNames() {
-  var names = Array.from(selectedEnvs);
-  if (names.length <= 5) return names.join(', ');
-  return names.slice(0, 5).join(', ') + ' and ' + (names.length - 5) + ' more';
 }
 
 async function _runBulk(branches, action, opLabel, doneLabel) {
@@ -4259,7 +4274,7 @@ async function bulkStop() {
   if (!branches.length) return;
   if (!(await confirmDialog({
     title: 'Stop ' + branches.length + ' environments',
-    message: 'Stop the containers of: ' + _bulkNames() + '?',
+    message: 'Stop the containers of: ' + branches.join(', ') + '?',
     confirmLabel: 'Stop ' + branches.length + ' environments'
   }))) return;
   await _runBulk(branches, 'stop', 'Stopping', 'Stopped');
@@ -4270,7 +4285,7 @@ async function bulkDelete() {
   if (!branches.length) return;
   if (!(await confirmDialog({
     title: 'Delete ' + branches.length + ' environments',
-    message: 'Remove containers, databases and workspaces of: ' + _bulkNames() + '?',
+    message: 'Remove containers, databases and workspaces of: ' + branches.join(', ') + '?',
     confirmLabel: 'Delete ' + branches.length + ' environments',
     danger: true
   }))) return;
@@ -4540,7 +4555,9 @@ async function deleteNote() {
   await _putNote(_noteBranch, '', 'Note deleted');
 }
 
+var _openMcpAccessSeq = 0;
 async function openMcpAccess(branch) {
+  var seq = ++_openMcpAccessSeq;
   document.getElementById('mcp-access-title').textContent = 'MCP Access — ' + branch;
   var tokenEl = document.getElementById('mcp-access-token');
   // Reset the secret to its masked state every time the modal opens.
@@ -4556,6 +4573,7 @@ async function openMcpAccess(branch) {
   try {
     var r = await fetch(API + '/' + encodeURIComponent(branch) + '/mcp-access');
     var data = await readResult(r);
+    if (seq !== _openMcpAccessSeq) return;
     if (!data.ok) { showToast(data.error || 'Failed to load MCP access', true); return; }
     document.getElementById('mcp-access-url').value = data.result.url || '';
     if (data.result.token) {
@@ -4565,6 +4583,7 @@ async function openMcpAccess(branch) {
       document.getElementById('mcp-access-missing').style.display = '';
     }
   } catch (e) {
+    if (seq !== _openMcpAccessSeq) return;
     showToast('Connection error: ' + e.message, true);
   }
 }
@@ -4779,7 +4798,7 @@ function fillConnectSelects(users, errMsg) {
   if (errMsg) showToast(errMsg, true);
   var opt = function(u, selected) {
     var label = u.name ? (u.name + ' — ' + u.login) : u.login;
-    return '<option value="' + escAttr(u.login) + '"' +
+    return '<option value="' + escHtmlAttr(u.login) + '"' +
       (selected ? ' selected' : '') + '>' + esc(label) + '</option>';
   };
   var internal = users.filter(function(u) { return !u.share; });
@@ -4808,7 +4827,9 @@ function fillConnectSelects(users, errMsg) {
   portalSel.onchange = function() { if (portalSel.value) internalSel.value = ''; };
 }
 
+var _openConnectSeq = 0;
 async function openConnect(branch) {
+  var seq = ++_openConnectSeq;
   _connectBranch = branch;
   document.getElementById('connect-title').textContent = 'Connect As — ' + branch;
   var internalSel = document.getElementById('connect-user-internal');
@@ -4823,12 +4844,14 @@ async function openConnect(branch) {
   try {
     var r = await fetch(API + '/' + encodeURIComponent(branch) + '/users');
     var data = await readResult(r);
+    if (seq !== _openConnectSeq) return;
     if (!data.ok) {
       fillConnectSelects([], data.error || 'Failed to load users');
     } else {
       fillConnectSelects((data.result && data.result.users) || []);
     }
   } catch (e) {
+    if (seq !== _openConnectSeq) return;
     fillConnectSelects([], 'Connection error: ' + e.message);
   }
   submit.disabled = false;
@@ -4849,15 +4872,28 @@ function submitConnect() {
   var user = document.getElementById('connect-user-internal').value ||
     document.getElementById('connect-user-portal').value;
   if (!user) { showToast('Select an internal or portal user', true); return; }
-  window.open(API + '/' + encodeURIComponent(_connectBranch) +
-    '/connect-open?user=' + encodeURIComponent(user), '_blank', 'noopener');
+  var url = API + '/' + encodeURIComponent(_connectBranch) + '/connect-open?user=' + encodeURIComponent(user);
+  if (window.oduflowProof) {
+    var tab = window.open('about:blank', '_blank');
+    if (tab) tab.opener = null;
+    fetch(url).then(readResult).then(function(data) {
+      if (!data.ok) throw new Error(data.error || 'Connect failed');
+      (tab || window).location.href = data.url;
+    }).catch(function(e) {
+      if (tab) tab.close();
+      showToast(e.message || 'Connect failed', true);
+    });
+  } else window.open(url, '_blank', 'noopener');
   hideModal('connect-modal');
 }
 
+var _loadEnvironmentsSeq = 0;
 async function loadEnvironments(force) {
+  var seq = ++_loadEnvironmentsSeq;
   try {
     const r = await fetch(API);
     const data = await readResult(r);
+    if (seq !== _loadEnvironmentsSeq) return;
     if (data.ok) {
       var environments = data.environments || [];
       cachedEnvs = SCOPED_ENV
@@ -4868,6 +4904,7 @@ async function loadEnvironments(force) {
       showToast(data.error || 'Failed to load', true);
     }
   } catch (e) {
+    if (seq !== _loadEnvironmentsSeq) return;
     showToast('Connection error: ' + e.message, true);
   }
 }
@@ -5234,7 +5271,7 @@ function renderUpgradeModules() {
   } else {
     list.innerHTML = shown.map(function(m) {
       return '<label class="module-row">' +
-        '<input type="checkbox" value="' + escAttr(m.name) + '"' +
+        '<input type="checkbox" value="' + escHtmlAttr(m.name) + '"' +
           (_upgradeSelected.has(m.name) ? ' checked' : '') +
           ' onchange="toggleUpgradeModule(this)">' +
         '<span class="module-name">' + esc(m.name) + '</span>' +
@@ -5526,7 +5563,9 @@ async function showLogs(branch) {
   await fetchLogs();
 }
 
+var _fetchLogsSeq = 0;
 async function fetchLogs() {
+  var seq = ++_fetchLogsSeq;
   var n = document.getElementById('logs-lines').value;
   try {
     var url;
@@ -5541,6 +5580,7 @@ async function fetchLogs() {
     }
     var r = await fetch(url);
     var data = await readResult(r);
+    if (seq !== _fetchLogsSeq) return;
     if (data.ok) {
       _logsState.lines = (data.logs || '').split('\n');
       renderLogs();
@@ -5548,6 +5588,7 @@ async function fetchLogs() {
       document.getElementById('logs-content').textContent = 'Error: ' + (data.error || 'Failed to load logs');
     }
   } catch (e) {
+    if (seq !== _fetchLogsSeq) return;
     document.getElementById('logs-content').textContent = 'Connection error: ' + e.message;
   }
 }
@@ -7070,7 +7111,7 @@ async function loadTemplateSync(fill) {
       (state.error ? ' | ' + state.error : '') +
       (state.failed_envs && Object.keys(state.failed_envs).length ? ' | Failed environments: ' + JSON.stringify(state.failed_envs) : '') +
       (state.skipped_envs && state.skipped_envs.length ? ' | Protected: ' + state.skipped_envs.join(', ') : '') +
-      (data.cron_installed ? '' : ' | Cron job is not installed');
+      (data.cron_installed ? '' : ' | ' + (data.cron_error || 'Cron job is not installed'));
     document.getElementById('template-sync-log').textContent = data.log || '(no log yet)';
   } catch (e) { error.textContent = e.message; error.style.display = 'block'; }
   finally {
@@ -7297,7 +7338,7 @@ function openCreateFromTemplate(templateName) {
     var sel = document.getElementById('cr-git-user');
     sel.innerHTML = '<option value="">— None —</option>';
     (cachedCredentials || []).forEach(function(c) {
-      sel.innerHTML += '<option value="' + escAttr(c.username) + '">' + esc(c.username) + ' (' + esc(c.host) + ')</option>';
+      sel.innerHTML += '<option value="' + escHtmlAttr(c.username) + '">' + esc(c.username) + ' (' + esc(c.host) + ')</option>';
     });
     if (tpl && tpl.git_user) sel.value = tpl.git_user;
   });
@@ -7317,11 +7358,11 @@ function openCreateFromTemplate(templateName) {
       var checked = (r.name in tplExtras) ? ' checked' : '';
       var defaultBranch = tplExtras[r.name] || '';
       return '<label class="check-item">' +
-        '<input type="checkbox" class="cr-extra-cb" value="' + escAttr(r.name) + '"' + checked + '>' +
+        '<input type="checkbox" class="cr-extra-cb" value="' + escHtmlAttr(r.name) + '"' + checked + '>' +
         esc(r.name) + ' <span class="hint" style="margin-top:0;">(' + esc(r.repo_url) + ')</span>' +
-        '<input type="text" class="cr-extra-branch-input branch-input" data-repo="' + escAttr(r.name) + '"' +
-        ' placeholder="branch" value="' + escAttr(defaultBranch) + '"' +
-        ' list="extra-branches-' + escAttr(r.name) + '">' +
+        '<input type="text" class="cr-extra-branch-input branch-input" data-repo="' + escHtmlAttr(r.name) + '"' +
+        ' placeholder="branch" value="' + escHtmlAttr(defaultBranch) + '"' +
+        ' list="extra-branches-' + escHtmlAttr(r.name) + '">' +
         extraRepoBranchDatalist(r) +
       '</label>';
     }).join('');
@@ -7379,7 +7420,7 @@ function openCreateModal(fromProduction) {
     var sel = document.getElementById('cr-git-user');
     sel.innerHTML = '<option value="">— None —</option>';
     (cachedCredentials || []).forEach(function(c) {
-      sel.innerHTML += '<option value="' + escAttr(c.username) + '">' + esc(c.username) + ' (' + esc(c.host) + ')</option>';
+      sel.innerHTML += '<option value="' + escHtmlAttr(c.username) + '">' + esc(c.username) + ' (' + esc(c.host) + ')</option>';
     });
     if (prod && prod.git_user) sel.value = prod.git_user;
   });
@@ -7398,11 +7439,11 @@ function openCreateModal(fromProduction) {
     container.innerHTML = cachedExtraRepos.map(function(r) {
       var checked = (r.name in prodExtras) ? ' checked' : '';
       return '<label class="check-item">' +
-        '<input type="checkbox" class="cr-extra-cb" value="' + escAttr(r.name) + '"' + checked + '>' +
+        '<input type="checkbox" class="cr-extra-cb" value="' + escHtmlAttr(r.name) + '"' + checked + '>' +
         esc(r.name) + ' <span class="hint" style="margin-top:0;">(' + esc(r.repo_url) + ')</span>' +
-        '<input type="text" class="cr-extra-branch-input branch-input" data-repo="' + escAttr(r.name) + '"' +
-        ' placeholder="branch" value="' + escAttr(prodExtras[r.name] || '') + '"' +
-        ' list="extra-branches-' + escAttr(r.name) + '">' +
+        '<input type="text" class="cr-extra-branch-input branch-input" data-repo="' + escHtmlAttr(r.name) + '"' +
+        ' placeholder="branch" value="' + escHtmlAttr(prodExtras[r.name] || '') + '"' +
+        ' list="extra-branches-' + escHtmlAttr(r.name) + '">' +
         extraRepoBranchDatalist(r) +
       '</label>';
     }).join('');
@@ -8574,7 +8615,7 @@ function openRestoreServiceModal(preselect) {
     if (data.ok && data.presets && data.presets.length > 0) {
       sel.innerHTML = '<option value="">— select a preset —</option>' +
         data.presets.map(function(p) {
-          return '<option value="' + escAttr(p.name) + '">' + esc(p.name) + ' (' + esc(p.image) + ')</option>';
+          return '<option value="' + escHtmlAttr(p.name) + '">' + esc(p.name) + ' (' + esc(p.image) + ')</option>';
         }).join('');
       sel.onchange = function() {
         var p = data.presets.find(function(x) { return x.name === sel.value; });
@@ -9495,9 +9536,9 @@ function extraRepoBranchChoices(r) {
 // picker above the list offers — and the same names a mount accepts.
 function extraRepoBranchDatalist(r) {
   var opts = extraRepoBranchNames(r).map(function(b) {
-    return '<option value="' + escAttr(b) + '"></option>';
+    return '<option value="' + escHtmlAttr(b) + '"></option>';
   }).join('');
-  return '<datalist id="extra-branches-' + escAttr(r.name) + '">' + opts + '</datalist>';
+  return '<datalist id="extra-branches-' + escHtmlAttr(r.name) + '">' + opts + '</datalist>';
 }
 
 function renderExtraRepos(repos) {
@@ -9564,7 +9605,7 @@ function openAddExtraRepoModal() {
     var sel = document.getElementById('extra-repo-git-user');
     sel.innerHTML = '<option value="">— None —</option>';
     (cachedCredentials || []).forEach(function(c) {
-      sel.innerHTML += '<option value="' + escAttr(c.username) + '">' + esc(c.username) + ' (' + esc(c.host) + ')</option>';
+      sel.innerHTML += '<option value="' + escHtmlAttr(c.username) + '">' + esc(c.username) + ' (' + esc(c.host) + ')</option>';
     });
   });
   showModal('add-extra-repo-modal');
@@ -9615,7 +9656,7 @@ async function loadExtraRepoRemoteBranches() {
     } else {
       container.innerHTML = branches.map(function(b) {
         return '<label class="check-item">' +
-          '<input type="checkbox" class="extra-repo-branch-cb" value="' + escAttr(b) + '"' +
+          '<input type="checkbox" class="extra-repo-branch-cb" value="' + escHtmlAttr(b) + '"' +
           ' onchange="updateExtraRepoBranchesHint()">' + esc(b) +
         '</label>';
       }).join('');
@@ -10126,7 +10167,7 @@ function renderCredentials(creds) {
       '<div class="svc-header">' +
         '<div class="left">' +
           '<span class="svc-name">' + esc(c.host) + '</span>' +
-          '<span class="tag" id="cred-status-' + escAttr(id) + '" style="margin-left:8px;">—</span>' +
+          '<span class="tag" id="cred-status-' + escHtmlAttr(id) + '" style="margin-left:8px;">—</span>' +
         '</div>' +
         '<div class="svc-actions">' +
           '<button class="btn btn-sm" onclick="doValidateCredential(\'' + escAttr(c.host) + '\',\'' + escAttr(c.username) + '\')">Validate</button>' +
@@ -10664,13 +10705,13 @@ function ensureXterm() {
       var s = document.createElement('script');
       s.src = src;
       s.onload = resolve;
-      s.onerror = function() { reject(new Error('failed to load ' + src)); };
+      s.onerror = function() { s.remove(); reject(new Error('failed to load ' + src)); };
       document.head.appendChild(s);
     });
   }
   _xtermReady = loadScript('/static/xterm.js').then(function() {
     return loadScript('/static/addon-fit.js');
-  });
+  }).catch(function(e) { link.remove(); _xtermReady = null; throw e; });
   return _xtermReady;
 }
 
@@ -10687,14 +10728,14 @@ function ensureChatAssets() {
       var s = document.createElement('script');
       s.src = src;
       s.onload = resolve;
-      s.onerror = function() { reject(new Error('failed to load ' + src)); };
+      s.onerror = function() { s.remove(); reject(new Error('failed to load ' + src)); };
       document.head.appendChild(s);
     });
   }
   // chat.js and acp-client.js are an interdependent pair of our own code; bump
   // this shared CHAT_V whenever either one changes (see AGENTS.md). One version
   // busts both at once, preventing a stale chat.js/acp-client.js mismatch.
-  var CHAT_V = '9';
+  var CHAT_V = '11';
   // marked.min.js and purify.min.js are vendored third-party assets (not part
   // of the CHAT_V pair — bump their filename if upgraded). DOMPurify must load
   // before chat.js: renderMarkdown sanitizes marked's raw-HTML output with it.
@@ -10702,7 +10743,8 @@ function ensureChatAssets() {
     loadScript('/static/marked.min.js'),
     loadScript('/static/purify.min.js'),
     loadScript('/static/acp-client.js?v=' + CHAT_V)
-  ]).then(function() { return loadScript('/static/chat.js?v=' + CHAT_V); });
+  ]).then(function() { return loadScript('/static/chat.js?v=' + CHAT_V); })
+    .catch(function(e) { _chatAssets = null; throw e; });
   return _chatAssets;
 }
 
@@ -11107,6 +11149,9 @@ function renderProductions() {
     var snapHtml = backup.last_snapshot_id
       ? '<span>Snapshot: <strong class="prod-mono">' + esc(backup.last_snapshot_id) + '</strong></span>'
       : '<span>Snapshot: <strong>—</strong></span>';
+    var lastBackup = backup.last_success_at || backup.last_snapshot_at;
+    if (lastBackup) snapHtml += '<span>Last backup: ' + esc(lastBackup) + '</span>';
+    if (backup.last_error) snapHtml += '<span class="badge badge-exited">Backup failed</span><span>' + esc(backup.last_error) + '</span>';
     var open = _prodOpen[p.name];
     // Missing key = allowed (pre-existing records, and older cached payloads).
     var allowCopy = p.allow_copy_to_dev_mcp !== false;
@@ -11114,10 +11159,10 @@ function renderProductions() {
       '<div class="env-header">' +
         '<div class="left">' +
           '<span class="branch-name">' + esc(p.name) + '</span>' +
-          '<a class="prod-domain prod-mono" href="' + escAttr(p.url) + '" target="_blank" rel="noopener">' + esc(p.domain) + '</a>' +
+          '<a class="prod-domain prod-mono" href="' + escHtmlAttr(p.url) + '" target="_blank" rel="noopener">' + esc(p.domain) + '</a>' +
           (p.extra_domains || []).map(function(d) {
             var scheme = (p.url || '').indexOf('http://') === 0 ? 'http' : 'https';
-            return '<a class="prod-domain prod-mono" href="' + escAttr(scheme + '://' + d) + '" target="_blank" rel="noopener">' + esc(d) + '</a>';
+            return '<a class="prod-domain prod-mono" href="' + escHtmlAttr(scheme + '://' + d) + '" target="_blank" rel="noopener">' + esc(d) + '</a>';
           }).join('') +
           '<span class="badge ' + prodBadgeClass(p.status) + '">' + esc(p.status) + '</span>' +
           (p.mcp_status === 'sync_failed'
@@ -11342,23 +11387,22 @@ function _parseKvLines(raw, errLabel) {
 }
 
 async function prodApplySettings(name) {
-  var v = function(prefix) {
-    var e = document.getElementById(prefix + '-' + name);
-    return e ? e.value.trim() : '';
-  };
-  var extras = _parseKvLines(document.getElementById('ps-extras-' + name).value,
-    'Extra addons: each line must be repo=branch');
-  if (extras === null) return;
-  var body = {
-    domain: v('ps-domain'),
-    extra_domains: v('ps-xdomains'),
-    odoo_image: v('ps-image'),
-    repo_url: v('ps-repo'),
-    branch: v('ps-branch'),
-    git_user: v('ps-gituser'),
-    extra_addons: extras,
-    server_mode: v('ps-mode')
-  };
+  // Compare against the rendered form, even when another tab has updated
+  // the server since it was opened. Absent keys mean "keep the current value".
+  var body = {};
+  var fields = {domain:'domain', extra_domains:'xdomains', odoo_image:'image',
+    repo_url:'repo', branch:'branch', git_user:'gituser', server_mode:'mode'};
+  Object.keys(fields).forEach(function(key) {
+    var field = document.getElementById('ps-' + fields[key] + '-' + name);
+    if (!field) return;
+    var initial = field.options ? Array.from(field.options).find(function(o) { return o.defaultSelected; }).value : field.defaultValue;
+    if (field.value !== initial) body[key] = field.value.trim();
+  });
+  var extras = document.getElementById('ps-extras-' + name);
+  if (extras.value !== extras.defaultValue) {
+    body.extra_addons = _parseKvLines(extras.value, 'Extra addons: each line must be repo=branch');
+    if (body.extra_addons === null) return;
+  }
   var envEl = document.getElementById('ps-envvars-' + name);
   if (!envEl.disabled && envEl.value !== envEl.defaultValue) {
     body.env_vars = _parseProductionEnvLines(envEl.value);
@@ -11366,7 +11410,8 @@ async function prodApplySettings(name) {
   }
   if (!(await confirmDialog({
     title: 'Reconfigure production',
-    message: 'Apply the settings to "' + name + '"? The container is recreated (brief downtime); the database and filestore are preserved.',
+    message: (Object.keys(body).length ? 'Apply changes to ' + Object.keys(body).join(', ') : 'Check for configuration drift') +
+      ' on "' + name + '"? Recreating the container briefly interrupts service. The database and filestore are preserved.',
     confirmLabel: 'Apply'
   }))) return;
   showToast('Reconfiguring "' + name + '"… this can take a minute');
@@ -11405,7 +11450,8 @@ async function prodSaveOdooConf(name) {
 
 async function prodRefreshSnapshots(name) {
   try {
-    await fetch(API_PRODUCTIONS + '/' + encodeURIComponent(name) + '/snapshots?refresh=true');
+    var data = await readResult(await fetch(API_PRODUCTIONS + '/' + encodeURIComponent(name) + '/snapshots?refresh=true'));
+    if (!data.ok) { showToast(data.error || 'Could not refresh snapshots from S3', true); return; }
     _loadProdSection(name, 'snapshots');
   } catch (e) { showToast('Connection error: ' + e.message, true); }
 }
@@ -11615,7 +11661,7 @@ function promptDialog(opts) {
       '<div class="modal modal-sm" role="dialog" aria-modal="true">' +
         '<div class="modal-header"><h3>' + esc(opts.title || 'Confirm') + '</h3></div>' +
         '<div class="modal-body"><p>' + esc(opts.message || '') + '</p>' +
-          '<input type="text" class="text-input" id="prompt-dialog-input" placeholder="' + escAttr(opts.placeholder || '') + '">' +
+          '<input type="text" class="text-input" id="prompt-dialog-input" placeholder="' + escHtmlAttr(opts.placeholder || '') + '">' +
         '</div>' +
         '<div class="modal-footer">' +
           '<button class="btn" id="prompt-dialog-cancel">Cancel</button>' +
@@ -11713,8 +11759,10 @@ function openCreateProductionModal(fromEnv) {
 }
 
 async function submitCreateProduction() {
-  var v = function(id) { return document.getElementById(id).value.trim(); };
-  var errEl = document.getElementById('cp-error');
+  var modal = document.getElementById('create-prod-modal');
+  var field = function(id) { return modal.querySelector('#' + id); };
+  var v = function(id) { return field(id).value.trim(); };
+  var errEl = field('cp-error');
   var fail = function(msg) {
     // The dialog may have been closed while the request ran: an error then
     // goes to a persistent toast instead of a detached element.
@@ -11733,7 +11781,7 @@ async function submitCreateProduction() {
     template_name: v('cp-template'),
     from_environment: v('cp-fromenv'),
     server_mode: v('cp-mode'),
-    auto_update: document.getElementById('cp-auto').checked
+    auto_update: field('cp-auto').checked
   };
   if (!body.name || (!body.domain && !window._teamBaseDomain)) {
     fail(window._teamBaseDomain ? 'Name is required.' : 'Name and domain are required.');
@@ -11747,15 +11795,15 @@ async function submitCreateProduction() {
     fail('Pick either a template or an environment to seed from, not both.');
     return;
   }
-  if (document.getElementById('cp-set-envvars').checked) {
-    body.env_vars = _parseProductionEnvLines(document.getElementById('cp-envvars').value);
+  if (field('cp-set-envvars').checked) {
+    body.env_vars = _parseProductionEnvLines(field('cp-envvars').value);
     if (body.env_vars === null) return;
   }
   errEl.style.display = 'none';
-  var btn = document.getElementById('cp-submit');
-  var cancel = document.getElementById('cp-cancel');
-  var progress = document.getElementById('cp-progress');
-  var elapsed = document.getElementById('cp-elapsed');
+  var btn = field('cp-submit');
+  var cancel = field('cp-cancel');
+  var progress = field('cp-progress');
+  var elapsed = field('cp-elapsed');
   var started = Date.now();
   btn.disabled = true;
   btn.textContent = 'Creating…';
@@ -11769,7 +11817,6 @@ async function submitCreateProduction() {
   var progressTimer = setInterval(updateProgress, 1000);
   // This request's own dialog: after Close, a dialog reopened for another
   // production carries the same id and must survive this request's outcome.
-  var modal = document.getElementById('create-prod-modal');
   var closeModal = function() {
     if (modal) modal.remove();
   };
@@ -11829,8 +11876,8 @@ async function loadHealth() {
       if (!check || check.status === 'off') return '';
       var value = check.status.toUpperCase();
       if (key === 'disk' && check.percent != null) value = check.percent + '%';
-      return '<span class="health-chip" data-state="' + escAttr(check.status) + '"' +
-        (check.detail ? ' title="' + escAttr(check.detail) + '"' : '') + '>' +
+      return '<span class="health-chip" data-state="' + escHtmlAttr(check.status) + '"' +
+        (check.detail ? ' title="' + escHtmlAttr(check.detail) + '"' : '') + '>' +
         labels[key] + ' <span class="health-state">' + esc(value) + '</span></span>';
     }).join(' ');
   } catch (e) { /* health chips are best-effort */ }

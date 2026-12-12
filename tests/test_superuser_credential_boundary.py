@@ -455,7 +455,9 @@ def test_the_template_build_runs_as_a_one_off_role(tmp_path):
         patch.object(system_ops, "_extract_archive_from_container", return_value=0),
         patch.object(system_ops, "get_odoo_uid_gid", return_value="100:101"),
         patch.object(system_ops, "chown_recursive"),
-        patch.object(system_ops, "reload_template", return_value={}),
+        patch.object(system_ops, "prepare_template_import"),
+        patch.object(system_ops, "restore_import_database", return_value={}),
+        patch.object(system_ops, "publish_imported_template"),
         patch.object(system_ops, "_update_template_sizes", side_effect=lambda *a: a[3]),
     ):
         system_ops.init_template(settings, team, "base", odoo_image="odoo:17.0")
@@ -470,23 +472,32 @@ def test_the_template_build_runs_as_a_one_off_role(tmp_path):
     # next to PostgreSQL, before the role is dropped.
     dump.assert_called_once()
     assert dump.call_args.args[1] is pg.container
+    build_db = dump.call_args.args[2][-1]
+    assert build_db.startswith("oduflow_template_build_")
     assert dump.call_args.args[2] == [
         "pg_dump",
         "-U",
         role,
         "-Fp",
         "--no-owner",
-        "oduflow_template_build",
+        build_db,
     ]
 
     statements = pg.sql()
     create_role = next(sql for sql in statements if sql.startswith("CREATE ROLE"))
     assert f'"{role}"' in create_role and "NOSUPERUSER" in create_role
-    assert f'CREATE DATABASE oduflow_template_build OWNER "{role}";' in statements
-    assert 'REVOKE ALL ON DATABASE "oduflow_template_build" FROM PUBLIC;' in statements
+    assert (
+        f'CREATE DATABASE {build_db} OWNER "{role}" TEMPLATE template0;' in statements
+    )
+    assert f'REVOKE ALL ON DATABASE "{build_db}" FROM PUBLIC;' in statements
+    assert (
+        statements.index(f'GRANT CONNECT ON DATABASE postgres TO "{role}";')
+        < statements.index(f'REVOKE CONNECT ON DATABASE postgres FROM "{role}";')
+        < statements.index(f'DROP ROLE IF EXISTS "{role}";')
+    )
     # Nothing of the build outlives it.
     assert statements.index(
-        "DROP DATABASE IF EXISTS oduflow_template_build WITH (FORCE);"
+        f"DROP DATABASE IF EXISTS {build_db} WITH (FORCE);"
     ) < statements.index(f'DROP ROLE IF EXISTS "{role}";')
 
 

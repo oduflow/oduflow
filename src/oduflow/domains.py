@@ -197,8 +197,10 @@ def find_owner(
             if allow_own_team_host and team.team_id == own_team:
                 continue
             return f"team '{team.team_id}' dashboard hostname"
-        if team.team_id != own_team and in_zone(fqdn, team.base_domain):
-            return f"team '{team.team_id}' zone '{team.base_domain}'"
+        if team.team_id != own_team and in_zone(
+            fqdn, team.base_domain or team.hostname
+        ):
+            return f"team '{team.team_id}' zone '{team.base_domain or team.hostname}'"
     for route in settings.extra_routes:
         if fqdn == route.host.lower():
             return f"static route '{route.name}'"

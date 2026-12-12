@@ -119,14 +119,18 @@ def rename_env(team: TeamSettings, old_name: str, new_name: str) -> None:
 
     A renamed environment is the same environment: its checkout, attachments
     and HOME are owned by this uid and move with it. A stale entry already
-    under the new name is replaced (its uid is simply never used again).
+    under the new name is replaced and its uid queued for cleanup.
     """
     with _LOCK:
         next_uid, envs, pending = _load(team)
         uid = envs.pop(old_name, None)
-        if uid is None:
+        displaced = envs.pop(new_name, None)
+        if uid is None and displaced is None:
             return
-        envs[new_name] = uid
+        if displaced is not None and displaced != uid:
+            pending[displaced] = slugify_branch(new_name)
+        if uid is not None:
+            envs[new_name] = uid
         _save(team, next_uid, envs, pending)
 
 

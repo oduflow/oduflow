@@ -185,7 +185,10 @@ def test_the_helper_has_no_network_no_root_and_no_capabilities(tmp_path):
     # Removed before its output is looked at, and removed for good.
     assert fake.events == ["run", "remove"]
     fake.container.remove.assert_called_once_with(force=True, v=True)
-    fake.container.logs.assert_called_once_with(stdout=True, stderr=True, tail=200)
+    fake.container.wait.assert_called_once_with(timeout=30)
+    fake.container.logs.assert_called_once_with(
+        stream=True, follow=False, stdout=True, stderr=True, tail=200
+    )
 
 
 def test_a_gzipped_archive_is_piped_inside_the_helper(tmp_path):

@@ -301,6 +301,21 @@ def test_an_unchanged_archive_costs_one_head(monkeypatch, env):
     assert result["dump_reloaded"] is False
     assert fake.downloads == []
 
+    result = template_import.import_from_s3_archive(
+        settings,
+        team,
+        url="s3://backups/odoo/acme.zip",
+        template_name="acme",
+        overwrite=True,
+        access_key="AK",
+        secret_key="rotated",
+    )
+    assert result["status"] == "unchanged"
+    assert fake.downloads == []
+    with open(team.get_template_metadata_path("acme")) as handle:
+        ref = json.load(handle)["source_secret_key"]
+    assert secret_store.resolve_env_secrets(team, {"key": ref}) == {"key": "rotated"}
+
 
 def test_a_changed_archive_is_re_fetched(monkeypatch, env):
     team, settings = env

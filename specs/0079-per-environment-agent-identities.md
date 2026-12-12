@@ -102,7 +102,9 @@ kernel-level isolation within the existing container.
   operations use the same identity.
 - The container runs with `init` so killed and finished sessions are reaped.
   The entrypoint refreshes Claude Code in the background on every start,
-  because environment uids cannot update the shared install.
+  because environment uids cannot update the shared install. Both binaries are
+  validated in a separate release directory before an atomic symlink switch.
+  Existing sessions can finish using the previous release.
 
 ## Consequences
 

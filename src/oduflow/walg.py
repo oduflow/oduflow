@@ -574,7 +574,7 @@ def _exec_walg(
         # request: a timed-out request would leave WAL-G running indefinitely.
         cmd = ["timeout", "--kill-after=2s", f"{timeout}s", *cmd]
     exec_kwargs: dict[str, Any] = {"user": "postgres"}
-    if timeout is not None:
+    if timeout is not None and timeout <= 60:
         # Return the actual TLS/access error promptly instead of spending the
         # entire diagnostic deadline on WAL-G's default 15 retries.
         exec_kwargs["environment"] = {"WALG_S3_MAX_RETRIES": "0"}
@@ -596,7 +596,7 @@ def backup_push(client: Any, settings: Settings) -> str:
     from oduflow.wal_monitor import assert_writable
 
     assert_writable(settings)
-    return _exec_walg(client, settings, ["backup-push", _PGDATA])
+    return _exec_walg(client, settings, ["backup-push", _PGDATA], timeout=6 * 3600)
 
 
 def backup_list(
@@ -604,47 +604,24 @@ def backup_list(
     settings: Settings,
     *,
     timeout: int = 30,
-    allow_restore_helper: bool = False,
 ) -> list[dict[str, Any]]:
     """Parsed ``wal-g backup-list --detail --json`` (empty list when none)."""
-    with ExitStack() as stack:
-        try:
-            container = client.containers.get(settings.prod_db_container)
-        except docker.errors.NotFound:
-            if not allow_restore_helper:
-                raise
-            # A fresh restore host has no PGDATA. Listing S3 needs only the
-            # configured binary and credentials, not a new database cluster.
-            container = client.containers.create(
-                settings.postgres_image,
-                entrypoint=["sleep", "infinity"],
-                user="postgres",
-                volumes={
-                    bin_host_dir(settings): {"bind": BIN_MOUNT, "mode": "ro"},
-                    conf_host_dir(settings): {"bind": CONF_MOUNT, "mode": "ro"},
-                },
-            )
-            stack.callback(container.remove, force=True, v=True)
-            container.start()
-        try:
-            text = _exec_walg(
-                client,
-                settings,
-                ["backup-list", "--detail", "--json"],
-                timeout=timeout,
-                container=container,
-            )
-        except ExternalCommandError as exc:
-            if "No backups found" not in exc.output:
-                raise
-            text = exc.output
-        text = text.strip()
-        if "No backups found" in text:
-            # Detailed listing can report no backups even if ListObjects failed.
-            _exec_walg(
-                client, settings, ["st", "ls"], timeout=timeout, container=container
-            )
-            return []
+    try:
+        text = _exec_walg(
+            client,
+            settings,
+            ["backup-list", "--detail", "--json"],
+            timeout=timeout,
+        )
+    except ExternalCommandError as exc:
+        if "No backups found" not in exc.output:
+            raise
+        text = exc.output
+    text = text.strip()
+    if "No backups found" in text:
+        # Detailed listing can report no backups even if ListObjects failed.
+        _exec_walg(client, settings, ["st", "ls"], timeout=timeout)
+        return []
     try:
         data = json.loads(text)
     except json.JSONDecodeError as exc:
@@ -676,7 +653,10 @@ def storage_status(
 def delete_retain(client: Any, settings: Settings, keep_full: int) -> str:
     """Drop base backups beyond the newest ``keep_full`` (and unneeded WAL)."""
     return _exec_walg(
-        client, settings, ["delete", "retain", "FULL", str(keep_full), "--confirm"]
+        client,
+        settings,
+        ["delete", "retain", "FULL", str(keep_full), "--confirm"],
+        timeout=3600,
     )
 
 
@@ -721,6 +701,12 @@ def _parse_walg_time(value: str) -> _dt.datetime | None:
     # Pad a bare "+00"/"-05" offset to "+00:00" (fromisoformat needs minutes).
     if re.search(r"[+-]\d{2}$", s):
         s = s + ":00"
+    # WAL-G trims trailing zeros from fractions; Python 3.10 needs 3 or 6 digits.
+    s = re.sub(
+        r"\.(\d+)(?=[+-]\d{2}:\d{2}$|$)",
+        lambda m: "." + m.group(1)[:6].ljust(6, "0"),
+        s,
+    )
     try:
         parsed = _dt.datetime.fromisoformat(s)
     except ValueError:
@@ -730,60 +716,150 @@ def _parse_walg_time(value: str) -> _dt.datetime | None:
     return parsed.astimezone(_dt.timezone.utc)
 
 
-def _select_pitr_base_backup(client: Any, settings: Settings, target_time: str) -> str:
-    """Choose which base backup to fetch for a PITR to ``target_time``.
+def _live_timeline(client: Any, settings: Settings) -> str:
+    """Return the production timeline when the cluster can tell us its lineage."""
+    try:
+        container = client.containers.get(settings.prod_db_container)
+    except docker.errors.NotFound:
+        return ""
+    if container.status != "running":
+        return ""
+    timeline = _pg_probe(
+        client, settings, "SELECT left(pg_walfile_name(pg_current_wal_lsn()), 8)"
+    )
+    if not re.fullmatch(r"[0-9A-F]{8}", timeline):
+        raise PrerequisiteNotMetError("Cannot verify current WAL timeline")
+    return timeline
 
-    Returns a specific ``backup_name`` — the newest base whose consistency point
-    is at or before the target — or ``"LATEST"`` (no target given).
-    ``backup-fetch LATEST`` is wrong for a target in the past: if the newest
-    base is more recent than the target, PostgreSQL FATALs with "requested
-    recovery stop point is before consistent recovery point" and the cluster is
-    left down. So with a target, every problem that prevents picking a correct
-    base — unparseable target, no readable backup inventory, target older than
-    every base — raises PrerequisiteNotMetError, and the caller fails BEFORE
-    the destructive restore steps.
-    """
-    if not target_time:
-        return "LATEST"
-    target = _parse_walg_time(target_time)
+
+def _pitr_timelines(
+    client: Any, settings: Settings, *, offline: bool
+) -> dict[int, dict[str, Any]]:
+    """WAL-G's wal-show includes history switch points and in-range backups."""
+    with ExitStack() as stack:
+        container = None
+        if offline:
+            # Even a new host with no PGDATA can inspect the archive. Never
+            # start a stopped database just to read backup metadata.
+            container = client.containers.create(
+                settings.postgres_image,
+                entrypoint=["sleep", "infinity"],
+                user="postgres",
+                volumes={
+                    bin_host_dir(settings): {"bind": BIN_MOUNT, "mode": "ro"},
+                    conf_host_dir(settings): {"bind": CONF_MOUNT, "mode": "ro"},
+                },
+            )
+            stack.callback(container.remove, force=True, v=True)
+            container.start()
+        text = _exec_walg(
+            client,
+            settings,
+            ["wal-show", "--detailed-json"],
+            timeout=120,
+            container=container,
+        )
+    timelines: dict[int, dict[str, Any]] = {}
+    systems = set()
+    try:
+        rows = json.loads(text)
+        if not isinstance(rows, list) or not rows:
+            raise ValueError("No timeline inventory")
+        for row in rows:
+            timeline, parent, fork = (
+                row["id"],
+                row["parent_id"],
+                row["switch_point_lsn"],
+            )
+            if (
+                any(type(value) is not int for value in (timeline, parent, fork))
+                or not 0 <= parent < timeline <= 0xFFFFFFFF
+                or not 0 <= fork < 2**64
+                or bool(parent) != bool(fork)
+                or timeline in timelines
+            ):
+                raise ValueError("Invalid timeline history")
+            timelines[timeline] = row
+            for backup in row.get("backups", []):
+                if not isinstance(backup, dict):
+                    raise ValueError("Invalid backup details")
+                if backup.get("system_identifier"):
+                    systems.add(backup["system_identifier"])
+        if len(systems) > 1:
+            raise ValueError("Multiple PostgreSQL clusters share an archive")
+    except (KeyError, TypeError, ValueError) as exc:
+        raise PrerequisiteNotMetError(
+            "Cannot verify a single PostgreSQL cluster and its WAL history. Check wal-g wal-show --detailed-json."
+        ) from exc
+    return timelines
+
+
+def _select_pitr_base_backup(
+    client: Any, settings: Settings, target_time: str
+) -> tuple[str, int]:
+    """Choose a consistent base and pin replay to the same verified lineage."""
+    target = (
+        _parse_walg_time(target_time)
+        if target_time
+        else _dt.datetime.max.replace(tzinfo=_dt.timezone.utc)
+    )
     if target is None:
         raise PrerequisiteNotMetError(
             f"Could not parse PITR target_time {target_time!r}. Use an ISO "
-            'timestamp like "2026-07-10 12:00:00+00", or omit target_time to '
-            "replay the whole archive."
+            'timestamp like "2026-07-10 12:00:00+00".'
         )
-    best_name = ""
-    best_ts: _dt.datetime | None = None
-    parsed_any = False
-    for entry in backup_list(client, settings, allow_restore_helper=True):
-        name = entry.get("backup_name") or entry.get("BackupName") or ""
-        ts = _parse_walg_time(
-            entry.get("finish_time")
-            or entry.get("time")
-            or entry.get("start_time")
-            or ""
-        )
-        if not name or ts is None:
+    live = _live_timeline(client, settings)
+    timelines = _pitr_timelines(client, settings, offline=not live)
+    if live:
+        selected = int(live, 16)
+    else:
+        tips = set(timelines) - {row["parent_id"] for row in timelines.values()}
+        if len(tips) != 1:
+            raise PrerequisiteNotMetError(
+                "WAL archive has multiple branches. Start the original cluster to identify the intended timeline."
+            )
+        selected = tips.pop()
+
+    # Each child history record bounds its parent's usable WAL. A base
+    # completed after that fork is on the discarded branch, even if its
+    # wall-clock timestamp looks newer than every valid candidate.
+    timeline = selected
+    upper = 2**64 - 1
+    while timeline in timelines:
+        row = timelines[timeline]
+        fork = row["switch_point_lsn"]
+        if row.get("status") != "OK":
+            raise PrerequisiteNotMetError(
+                "Incomplete WAL or inconsistent timeline history."
+            )
+        if fork >= upper:
+            # PostgreSQL records the recovery target timeline as the parent,
+            # even when recovery stopped before that timeline began (a second
+            # PITR to an earlier time). No WAL of this timeline is on the
+            # path, so continue with its parent under the same bound.
+            timeline = row["parent_id"]
             continue
-        parsed_any = True
-        if ts <= target and (best_ts is None or ts > best_ts):
-            best_name, best_ts = name, ts
-    if best_name:
-        return best_name
-    if not parsed_any:
-        # No usable names/times in the wal-g inventory. With an explicit
-        # target we cannot know whether LATEST satisfies it, and finding out
-        # only after PGDATA is displaced leaves the cluster down.
-        raise PrerequisiteNotMetError(
-            "Could not read base-backup names/times from wal-g backup-list, "
-            "so no base backup can be matched to target_time "
-            f"{target_time!r}. Verify backups exist (production_backup_status)"
-            ", or omit target_time to fetch the latest base backup."
-        )
+        candidates = []
+        for backup in row.get("backups", []):
+            name = backup.get("backup_name")
+            finish = _parse_walg_time(str(backup.get("finish_time") or ""))
+            lsn = backup.get("finish_lsn")
+            if (
+                not isinstance(name, str)
+                or not name.startswith(f"base_{timeline:08X}")
+                or finish is None
+                or type(lsn) is not int
+                or not fork < lsn <= upper
+            ):
+                continue
+            if finish <= target:
+                candidates.append((finish, lsn, name))
+        if candidates:
+            return max(candidates)[2], selected
+        timeline, upper = row["parent_id"], fork
     raise PrerequisiteNotMetError(
-        f"No base backup exists at or before {target_time}: the earliest base "
-        "backup is newer than the requested recovery target. Choose a later "
-        "target_time, or restore from an older base backup."
+        "No base backup can be verified on the selected WAL timeline or its ancestors "
+        "at or before the requested target. Check the archive and backup completion times."
     )
 
 
@@ -806,7 +882,7 @@ def pitr_restore_cluster(
     1. stop + remove the production PG container (its data volume stays);
     2. in a helper container on that volume: fetch into an empty staging
        directory and write the recovery config there, then move the current
-       PGDATA aside (``.pitr-old-{ts}/``) and move the staged files into place;
+       PGDATA aside (``pg_log/.pitr-old-{ts}/``) and move the staged files into place;
     3. recreate the PG container and wait for recovery to finish
        (pg_is_in_recovery() = false — with no recovery target PostgreSQL
        replays the whole archive and promotes).
@@ -817,6 +893,7 @@ def pitr_restore_cluster(
     from oduflow.docker_ops.system_ops import (
         _ensure_prod_pg_container,
         _exec_sql,
+        restrict_maintenance_databases,
     )
 
     if settings.backup is None:
@@ -834,11 +911,13 @@ def pitr_restore_cluster(
     # Pick the base backup BEFORE any destructive step. For a target in the past
     # this selects the newest base at or before it; if none exists we raise here,
     # while the container and PGDATA are still intact.
-    fetch_target = _select_pitr_base_backup(client, settings, target_time)
+    fetch_target, timeline = _select_pitr_base_backup(client, settings, target_time)
 
     image = settings.postgres_image
     stamp = _dt.datetime.now(_dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    old_dir = f".pitr-old-{stamp}"
+    # WAL-G excludes pg_log from physical backups. Keep the displaced
+    # cluster on the same volume so cutover remains a sequence of renames.
+    old_dir = f"pg_log/.pitr-old-{stamp}"
 
     # 1. Stop + remove the PG container (volume persists). A failure here must
     # abort BEFORE PGDATA is displaced: swallowing it and backup-fetching into a
@@ -876,26 +955,36 @@ def pitr_restore_cluster(
     # 2. WAL-G refuses a non-empty fetch destination. Fetch and configure the
     # replacement before moving live data, on the same filesystem for rename.
     recovery_conf = (
+        f"recovery_target_timeline = '{timeline}'\n"
         f"restore_command = '{WALG_BIN} --config {WALG_CONF} wal-fetch %f %p'\n"
     )
     if target_time:
-        safe_time = target_time.replace("'", "")
+        parsed = _parse_walg_time(target_time)
+        if parsed is None:
+            raise PrerequisiteNotMetError("Invalid PITR target_time")
+        safe_time = parsed.isoformat()
         recovery_conf += (
             f"recovery_target_time = '{safe_time}'\n"
             "recovery_target_action = 'promote'\n"
         )
+    else:
+        recovery_conf += "recovery_target_time = ''\n"
+    fetch_timeout = settings.backup.pitr_timeout_seconds
     script = (
         "set -e\n"
         "stage=$(mktemp -d /vol/.pitr-stage-XXXXXXXX)\n"
         "trap 'rm -rf \"$stage\"' EXIT\n"
-        f'{WALG_BIN} --config {WALG_CONF} backup-fetch "$stage" "$1"\n'
+        f'timeout --kill-after=60s {fetch_timeout}s {WALG_BIN} --config {WALG_CONF} backup-fetch "$stage" "$1"\n'
         'printf "%s" "$2" >> "$stage/postgresql.auto.conf"\n'
         'touch "$stage/recovery.signal"\n'
         'chown -R postgres:postgres "$stage"\n'
-        f"mkdir /vol/{old_dir}\n"
+        'test ! -L /vol/pg_log && test ! -L "$stage/pg_log" || exit 1\n'
+        "mkdir -p /vol/pg_log\n"
+        'if test -d "$stage/pg_log"; then rmdir "$stage/pg_log"; fi\n'
+        f"mkdir -m 700 /vol/{old_dir}\n"
         # Keep both sides for inspection if a rename fails during cutover.
         "trap - EXIT\n"
-        "find /vol -mindepth 1 -maxdepth 1 ! -path \"$stage\" ! -name '.pitr-old-*' "
+        "find /vol -mindepth 1 -maxdepth 1 ! -path \"$stage\" ! -name 'pg_log' "
         f"-exec mv -t /vol/{old_dir} -- {{}} +\n"
         'find "$stage" -mindepth 1 -maxdepth 1 -exec mv -t /vol -- {} +\n'
         'rmdir "$stage"\n'
@@ -914,11 +1003,15 @@ def pitr_restore_cluster(
         },
     )
     try:
-        status = helper.wait(timeout=_PITR_TIMEOUT)
+        try:
+            status = helper.wait(timeout=fetch_timeout + 300)
+        except Exception:
+            helper.stop(timeout=60)
+            raise
         exit_code = (
             status.get("StatusCode", -1) if isinstance(status, dict) else int(status)
         )
-        logs = helper.logs().decode("utf-8", errors="replace")
+        logs = helper.logs(tail=200).decode("utf-8", errors="replace")
     finally:
         try:
             helper.remove(force=True, v=True)
@@ -959,6 +1052,20 @@ def pitr_restore_cluster(
             f"docker logs {settings.prod_db_container}",
         )
 
+    # Restoring a legacy base may also restore its pre-hardening ACLs.
+    restrict_maintenance_databases(client, settings, settings.prod_db_container)
+    for key in (
+        "recovery_target_timeline",
+        "recovery_target_time",
+        "recovery_target_action",
+        "restore_command",
+    ):
+        _exec_sql(
+            client,
+            settings,
+            f"ALTER SYSTEM RESET {key};",
+            container_name=settings.prod_db_container,
+        )
     # Re-apply the archive command (postgresql.auto.conf was rebuilt).
     apply_archive_command(client, settings, enabled=True)
     logger.info("Cluster PITR complete (old data kept in volume as %s)", old_dir)

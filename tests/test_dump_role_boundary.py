@@ -107,7 +107,7 @@ class _Cluster:
         return {"Id": "exec-1"}
 
     def dumps(self):
-        return [(cmd, kw) for cmd, kw in self.execs if cmd[0] == "pg_dump"]
+        return [(cmd, kw) for cmd, kw in self.execs if "pg_dump" in cmd]
 
 
 def _docker(*clusters):
@@ -527,7 +527,17 @@ def test_a_snapshot_is_dumped_by_the_productions_role(tmp_path):
     # One pg_dump, in the production cluster's container, as the production's
     # own role over the local socket: no password, and no superuser.
     ((command, options),) = prod.dumps()
-    assert command == ["pg_dump", "-U", "u_7_prod-erp", "-Fc", "oduflow_7_prod-erp"]
+    assert command == [
+        "timeout",
+        "--kill-after=60s",
+        "6h",
+        "pg_dump",
+        "--lock-wait-timeout=5min",
+        "-U",
+        "u_7_prod-erp",
+        "-Fc",
+        "oduflow_7_prod-erp",
+    ]
     assert options == {}
     assert SECRET not in repr(prod.execs)
     assert dev.execs == [] and dev.sql == []
@@ -576,7 +586,17 @@ def test_a_failed_snapshot_dump_carries_pg_dumps_reason():
 
     assert api.exec_create.call_args.args == (
         "cid",
-        ["pg_dump", "-U", "u_7_prod-erp", "-Fc", "oduflow_7_prod-erp"],
+        [
+            "timeout",
+            "--kill-after=60s",
+            "6h",
+            "pg_dump",
+            "--lock-wait-timeout=5min",
+            "-U",
+            "u_7_prod-erp",
+            "-Fc",
+            "oduflow_7_prod-erp",
+        ],
     )
     output = exc_info.value.output
     assert "exited with code 1: pg_dump: error: permission denied for table x" in output
@@ -746,7 +766,7 @@ _DUMP_SITES = {
     ("docker_ops/system_ops.py", "_staged_db_dump"): "role",
     ("backup_ops.py", "_dump_stream"): "role",
     # init_template's build database, by the one-off builder.
-    ("docker_ops/system_ops.py", "init_template"): "role",
+    ("docker_ops/system_ops.py", "_build_template"): "role",
     # A development database seeding a production: its role, or the superuser
     # for a template an older version loaded.
     ("docker_ops/production_ops.py", "_copy_db_into_prod_cluster"): "role or superuser",
@@ -772,7 +792,16 @@ def _dump_sites():
                 if isinstance(node, ast.List)
                 and node.elts
                 and isinstance(node.elts[0], ast.Constant)
-                and node.elts[0].value == "pg_dump"
+                and (
+                    node.elts[0].value == "pg_dump"
+                    or (
+                        node.elts[0].value == "timeout"
+                        and any(
+                            isinstance(v, ast.Constant) and v.value == "pg_dump"
+                            for v in node.elts
+                        )
+                    )
+                )
             ]
             if not argvs:
                 continue

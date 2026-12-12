@@ -23,7 +23,15 @@ SCRIPT = (
 )
 DB = "acme-main-123"
 
-pytestmark = pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+_NEEDS_NEWER_BASH = (
+    not shutil.which("bash")
+    or subprocess.run(
+        ["bash", "-c", "(( BASH_VERSINFO[0] >= 4 ))"], capture_output=True
+    ).returncode
+    != 0
+)
+_BASH_REASON = "The Odoo.sh importer requires Bash 4+ for associative arrays"
+pytestmark = pytest.mark.skipif(_NEEDS_NEWER_BASH, reason=_BASH_REASON)
 
 # Answers the importer's requests: /status reports the manifest and dump as
 # already uploaded (so no dd-based dump upload runs), /finalize succeeds, and
@@ -162,6 +170,8 @@ def _run(
     tar_stub=None,
     http_status=None,
 ):
+    if _NEEDS_NEWER_BASH:
+        pytest.skip(_BASH_REASON)
     stub_dir = tmp_path / "bin"
     stub_dir.mkdir(parents=True)
     _stub(stub_dir / "curl", f"#!{sys.executable}\n{_CURL_STUB}")
@@ -178,6 +188,8 @@ def _run(
         **os.environ,
         "HOME": str(home),
         "PGDATABASE": DB,
+        # macOS bsdtar otherwise includes metadata files absent on Odoo.sh.
+        "COPYFILE_DISABLE": "1",
         "PATH": f"{stub_dir}{os.pathsep}{os.environ['PATH']}",
         "CURL_LOG": str(log),
         "IMPORT_PROGRESS": json.dumps(

@@ -68,6 +68,8 @@ def validate_env_name(env_name: str) -> str:
         raise ValueError(
             f"Invalid environment name '{env_name}': must be 1-100 characters."
         )
+    if ":" in name:
+        raise ValueError(f"Invalid environment name '{env_name}': ':' is reserved.")
     if "\\" in name or "\x00" in name:
         raise ValueError(
             f"Invalid environment name '{env_name}': backslashes and NUL bytes "
@@ -304,6 +306,10 @@ def slugify_branch(env_name: str) -> str:
     slug = re.sub(r"[^a-zA-Z0-9_-]", "", slug)
     slug = slug.lower()
     return slug[:63]
+
+
+def odoo_filestore_path(db_name: str) -> str:
+    return f"/var/lib/odoo/.local/share/Odoo/filestore/{db_name}"
 
 
 def pg_identifier(name: str) -> str:

@@ -84,7 +84,7 @@ def _guard_lock(settings: Settings, timeout: float) -> Iterator[None]:
 
 
 @contextmanager
-def guard_decision(settings: Settings, timeout: float = _GUARD_WAIT) -> Iterator[bool]:
+def guard_decision(settings: Settings, timeout: float | None = None) -> Iterator[bool]:
     """Protective use of the lock: wait for it, but never give up protection.
 
     Yields False while another process still holds the lock: it may be in the
@@ -93,7 +93,9 @@ def guard_decision(settings: Settings, timeout: float = _GUARD_WAIT) -> Iterator
     decided = True
     with ExitStack() as held:
         try:
-            held.enter_context(_guard_lock(settings, timeout))
+            held.enter_context(
+                _guard_lock(settings, _GUARD_WAIT if timeout is None else timeout)
+            )
         except (BusyError, PrerequisiteNotMetError) as exc:
             # Nobody can recover with an unusable lock, only with a busy one.
             decided = not isinstance(exc, BusyError)
@@ -1136,19 +1138,11 @@ def control(
                 if settings.backup is not None:
                     walg.write_walg_config(settings)
                     walg.apply_walg_config_ownership(settings, client)
-                client.containers.get(settings.prod_db_container).start()
-                from oduflow.docker_ops.system_ops import _wait_pg_ready
-
-                _wait_pg_ready(
-                    client,
-                    settings,
-                    timeout=30,
-                    container_name=settings.prod_db_container,
-                )
-                if settings.backup is not None:
-                    walg.ensure_managed_archive(client, settings)
+                # Persist the fence before starting. Release both monitor
+                # locks while waiting so disk protection keeps sampling.
                 guard.update(recovering=True, recovery_started_at=time.time())
                 _save(settings, guard)
+                client.containers.get(settings.prod_db_container).start()
             else:
                 if not guard.get("recovering") or sample.get("pg_status") != "running":
                     raise PrerequisiteNotMetError(
@@ -1187,6 +1181,17 @@ def control(
                 # Applications remain stopped; operators start the desired ones.
         else:
             raise PrerequisiteNotMetError("Unknown WAL control action")
+    if action == "recover":
+        from oduflow.docker_ops.system_ops import _wait_pg_ready
+
+        _wait_pg_ready(
+            client, settings, timeout=1800, container_name=settings.prod_db_container
+        )
+        with monitor.lock, _guard_lock(settings, _GUARD_WAIT):
+            if not state(settings).get("recovering"):
+                raise PrerequisiteNotMetError("Recovery interrupted by disk protection")
+            if settings.backup is not None:
+                walg.ensure_managed_archive(client, settings)
     # A CLI process has no sample of its own, and the shared one predates this.
     return {**status(settings), "pg_status": _pg_status(settings, client)}
 

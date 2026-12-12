@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 import pytest
 from starlette.applications import Starlette
-from starlette.testclient import TestClient
+from ui_client import SessionClient as TestClient
 
 from oduflow.locking import LockManager
 from oduflow.settings import Settings, TeamSettings
@@ -151,7 +151,10 @@ def test_attachment_upload_handles_client_disconnect_quietly(tmp_path):
         "root_path": "",
         "path": f"/api/environments/{_BRANCH}/agent-acp/attachments",
         "query_string": b"name=notes.txt",
-        "headers": [(b"cookie", f"{_AUTH_COOKIE}={cookie}".encode())],
+        "headers": [
+            (b"cookie", f"{_AUTH_COOKIE}={cookie}".encode()),
+            (b"x-oduflow-session", client.headers["X-Oduflow-Session"].encode()),
+        ],
     }
 
     with patch("oduflow.web_ui.agent_uploads.store_attachment") as store:

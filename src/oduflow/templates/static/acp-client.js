@@ -49,11 +49,12 @@
 
   // -- connection -------------------------------------------------------------
   AcpClient.prototype.connect = function () {
+    if (this.closed) return Promise.reject(new Error('ACP connection is closed'));
     var self = this;
     return new Promise(function (resolve, reject) {
       var ws;
       try {
-        ws = new WebSocket(self.wsUrl);
+        ws = window.oduflowSocket ? window.oduflowSocket(self.wsUrl) : new WebSocket(self.wsUrl);
       } catch (e) {
         reject(e);
         return;
@@ -61,6 +62,11 @@
       self.ws = ws;
       var settled = false;
       ws.onopen = function () {
+        if (self.closed) {
+          ws.close();
+          reject(new Error('ACP connection is closed'));
+          return;
+        }
         settled = true;
         self._startHeartbeat();
         self._emit('open');

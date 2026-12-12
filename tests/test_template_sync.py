@@ -25,6 +25,9 @@ def setup(tmp_path, monkeypatch):
         template_cron_dir=str(tmp_path / "cron"),
         template_cron_container="oduflow",
     )
+    # Simulate root-owned host cron files inside the test directory.
+    monkeypatch.setattr(sync, "geteuid", lambda: 0)
+    monkeypatch.setattr(sync, "_cron_installed", lambda path: path.exists())
     Path(settings.template_cron_dir).mkdir()
     Path(team.get_template_dir("prod")).mkdir(parents=True)
     toml = tmp_path / "oduflow.toml"
@@ -294,6 +297,18 @@ def test_import_failure_keeps_environment_databases(setup, monkeypatch):
     assert "restore failed" in state["log"]
 
 
+def test_failed_generation_gc_keeps_successful_sync_status(setup, monkeypatch, caplog):
+    from oduflow import template_generations as gen
+
+    mock_worker(setup, monkeypatch)
+    from oduflow.docker_ops import env_ops
+
+    monkeypatch.setattr(env_ops, "is_protected", lambda *args: False)
+    monkeypatch.setattr(gen, "collect", Mock(side_effect=ValueError("corrupt pin")))
+    assert sync.run(*setup, "prod")["status"] == "success"
+    assert "corrupt pin" in caplog.text
+
+
 def test_transfer_failure_never_touches_template_or_envs(setup, monkeypatch):
     importer, refresh, pin = mock_worker(setup, monkeypatch)
     monkeypatch.setattr(
@@ -345,6 +360,45 @@ def test_busy_team_after_transfer_requeues_the_request(setup, monkeypatch):
     job = sync.inspect_job(settings, team, "prod")
     assert job["pending"]
     assert job["state"]["status"] == "deferred"
+
+
+@pytest.mark.parametrize(
+    "uid,mode,installed",
+    [
+        (0, 0o100600, True),
+        (501, 0o100600, False),
+        (0, 0o100666, False),
+        (0, 0o040755, False),
+    ],
+)
+def test_cron_status_checks_the_published_file(uid, mode, installed):
+    path = Mock()
+    path.lstat.return_value = SimpleNamespace(st_uid=uid, st_mode=mode)
+    assert sync._cron_installed(path) is installed
+
+
+def test_non_root_cannot_publish_system_cron(setup, monkeypatch):
+    settings, team = setup
+    monkeypatch.setattr(sync, "geteuid", lambda: 1001)
+    with pytest.raises(PrerequisiteNotMetError, match="root-owned"):
+        sync.save_config(settings, team, "prod", config())
+    assert not sync._cron_path(settings, team, "prod").exists()
+    assert not (sync.job_dir(team, "prod") / "config.json").exists()
+
+
+def test_status_probe_leaves_real_template_key_available(setup, monkeypatch):
+    settings, team = setup
+    sync.save_config(settings, team, "prod", config())
+    directory = sync.job_dir(team, "prod")
+    atomic_write_private_json(str(directory / "status.json"), {"status": "running"})
+    # Even a crashed worker with an old running status must not probe the work lock.
+    monkeypatch.setattr(
+        sync, "LockManager", Mock(side_effect=AssertionError("took work lock"))
+    )
+    with (directory / "worker.lock").open("ab") as worker:
+        sync.fcntl.flock(worker, sync.fcntl.LOCK_EX)
+        assert sync.inspect_job(settings, team, "prod")["state"]["status"] == "running"
+    assert sync.inspect_job(settings, team, "prod")["state"]["status"] == "interrupted"
 
 
 def test_worker_crash_is_reported_without_pid_guessing(setup):

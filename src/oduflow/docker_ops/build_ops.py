@@ -114,11 +114,8 @@ def _environment_container(
     return container
 
 
-def _environment_token(container: Any, team: TeamSettings, env_name: str) -> str:
-    """The environment's MCP token: registry first, legacy label fallback."""
-    token = env_tokens.get(team, env_name) or str(
-        container.labels.get(env_tokens.MCP_TOKEN_LABEL, "")
-    )
+def _environment_token(team: TeamSettings, env_name: str) -> str:
+    token = env_tokens.get(team, env_name)
     if not token:
         raise PrerequisiteNotMetError(
             f"Environment '{env_name}' has no scoped MCP identity; recreate it "
@@ -134,8 +131,8 @@ def environment_owner_id(settings: Settings, team: TeamSettings, env_name: str) 
     delete. Persisting only its SHA-256 digest binds jobs to that lifecycle
     without putting the bearer credential in job.json.
     """
-    container = _environment_container(settings, team, env_name)
-    token = _environment_token(container, team, env_name)
+    _environment_container(settings, team, env_name)
+    token = _environment_token(team, env_name)
     return hashlib.sha256(token.encode()).hexdigest()
 
 
@@ -160,7 +157,7 @@ def env_checkout_for_build(
             f"Environment '{env_name}' has no managed git checkout at its "
             "workspace; image builds require one."
         )
-    token = _environment_token(container, team, env_name)
+    token = _environment_token(team, env_name)
     owner_id = hashlib.sha256(token.encode()).hexdigest()
     return repo_path, branch, owner_id
 
@@ -1119,6 +1116,14 @@ def _prune_staging_images(
                 # and run, so that window cannot look unused to retention.
                 if any(
                     container.attrs.get("Config", {}).get("Image") == job.local_tag
+                    or (container.attrs.get("Config", {}).get("Labels") or {}).get(
+                        "oduflow.service_image"
+                    )
+                    == job.local_tag
+                    or (container.attrs.get("Config", {}).get("Labels") or {}).get(
+                        "oduflow.image"
+                    )
+                    == job.local_tag
                     for container in client.containers.list(all=True)
                 ):
                     continue

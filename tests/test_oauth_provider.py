@@ -67,6 +67,16 @@ def _mint(provider, client_id="team_1", scopes=None):
     return _run(provider.exchange_authorization_code(client, code))
 
 
+def test_minted_token_stops_working_when_its_team_is_removed():
+    settings = _settings()
+    provider = OduflowOAuthProvider(settings)
+    token = _mint(provider, scopes=["mcp"]).access_token
+    assert _run(provider.load_access_token(token)) is not None
+    settings.teams.pop("1")
+    settings.teams["team_1"] = TeamSettings(team_id="team_1")
+    assert _run(provider.load_access_token(token)) is None
+
+
 def _host_settings(*hostnames):
     """Settings with a team per OAuth issuer hostname."""
     return Settings(
@@ -511,6 +521,38 @@ class TestOduflowOAuthProvider:
         assert "/token" in paths
         # Revocation is enabled so minted tokens can be invalidated at runtime.
         assert "/revoke" in paths
+
+    def test_authorize_prunes_expired_and_limits_pending_codes(self):
+        from mcp.server.auth.provider import AuthorizationParams
+        from pydantic import AnyUrl
+
+        provider = OduflowOAuthProvider(_settings())
+        client = _run(provider.get_client("team_1"))
+        params = AuthorizationParams(
+            state=None,
+            scopes=[],
+            redirect_uri=AnyUrl("http://localhost/callback"),
+            redirect_uri_provided_explicitly=True,
+            code_challenge="challenge",
+        )
+        _run(provider.authorize(client, params))
+        first = next(iter(provider.auth_codes.values()))
+        provider.auth_codes = {
+            str(i): first.model_copy(update={"expires_at": first.expires_at + i})
+            for i in range(128)
+        }
+        # Anyone can request codes, so a flood evicts the oldest instead of
+        # locking the team out.
+        _run(provider.authorize(client, params))
+        assert len(provider.auth_codes) == 128
+        assert "0" not in provider.auth_codes and "127" in provider.auth_codes
+        other = _run(provider.get_client("team_2"))
+        _run(provider.authorize(other, params))
+        assert len(provider.auth_codes) == 129
+        for pending in provider.auth_codes.values():
+            pending.expires_at = 0
+        _run(provider.authorize(client, params))
+        assert len(provider.auth_codes) == 1
 
     def test_authorize_rejects_head_without_issuing_code(self):
         from starlette.applications import Starlette

@@ -57,6 +57,23 @@ class TestResolveExtraAddonsPath:
 
 
 class TestGenerateOdooConf:
+    def test_private_conf_replaces_public_file_without_writing_into_it(self, tmp_path):
+        base = _write_base_conf(tmp_path / "base.conf")
+        out = tmp_path / "odoo.conf"
+        out.write_text("old")
+        out.chmod(0o644)
+        with out.open() as previous:
+            generate_odoo_conf(
+                base,
+                str(out),
+                [],
+                overrides={"admin_passwd": "test-secret"},
+                mode=0o600,
+            )
+            assert previous.read() == "old"
+        assert out.stat().st_mode & 0o777 == 0o600
+        assert _read_option(out, "admin_passwd") == "test-secret"
+
     def test_replaces_root_with_addons_subdir(self, tmp_path):
         base = _write_base_conf(tmp_path / "base.conf")
         out = tmp_path / "odoo.conf"

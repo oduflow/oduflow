@@ -729,6 +729,14 @@ GROUPS: tuple[Group, ...] = (
                 apply=LIVE,
             ),
             Field(
+                "pitr_timeout_seconds",
+                "int",
+                "WAL-G restore download timeout (seconds)",
+                default=21600,
+                minimum=60,
+                apply=LIVE,
+            ),
+            Field(
                 "upload_threads",
                 "int",
                 "Upload threads",
@@ -823,6 +831,27 @@ GROUPS: tuple[Group, ...] = (
                 choices=("branch", "slots"),
                 apply=LIVE,
                 note="Existing environments keep their hostnames.",
+            ),
+            Field(
+                "allow_privileged_services",
+                "bool",
+                "Allow privileged services",
+                "Allow privileged containers and added Linux capabilities. Only enable for trusted host administrators.",
+                default=False,
+            ),
+            Field(
+                "allow_host_mode",
+                "bool",
+                "Allow host networking",
+                "Allow services to join the host network. Only enable for trusted host administrators.",
+                default=False,
+            ),
+            Field(
+                "allow_external_volumes",
+                "bool",
+                "Allow external Docker volumes",
+                "Allow raw names of non-Oduflow volumes on this host.",
+                default=False,
             ),
             Field(
                 "service_slots",

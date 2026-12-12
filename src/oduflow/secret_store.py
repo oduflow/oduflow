@@ -19,12 +19,15 @@ the container boundary.
 from __future__ import annotations
 
 import datetime
+import fcntl
 import json
 import os
 import re
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
 
-from oduflow.errors import NotFoundError, PrerequisiteNotMetError
+from oduflow.errors import ConflictError, NotFoundError, PrerequisiteNotMetError
 from oduflow.fsutil import atomic_write_private_json
 from oduflow.locking import keyed_mutex, team_secrets_lock_key
 
@@ -146,18 +149,45 @@ def list_secrets(team: TeamSettings) -> list[dict[str, str]]:
     ]
 
 
+@contextmanager
+def _write_lock(team: TeamSettings) -> Iterator[None]:
+    # CLI imports and the dashboard can update this registry in different processes.
+    with keyed_mutex(team_secrets_lock_key(team.team_id)):
+        path = secrets_path(team)
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        with open(path + ".lock", "ab") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            yield
+
+
 def set_secret(
     team: TeamSettings, name: str, value: str, value_type: str | None = None
 ) -> dict[str, Any]:
+    with staged_secret(team, name, value, value_type) as result:
+        return result
+
+
+@contextmanager
+def staged_secret(
+    team: TeamSettings,
+    name: str,
+    value: str,
+    value_type: str | None = None,
+    *,
+    require_new: bool = False,
+) -> Iterator[dict[str, Any]]:
+    """Publish a value while committing its reference; restore the record on error."""
     validate_secret_name(name)
     if not isinstance(value, str) or not value:
         raise ValueError("A secret value must be a non-empty string.")
     if value_type is not None and value_type not in ("text", "json"):
         raise ValueError("value_type must be 'text' or 'json'.")
     now = datetime.datetime.now(datetime.timezone.utc).isoformat()
-    with keyed_mutex(team_secrets_lock_key(team.team_id)):
+    with _write_lock(team):
         data = _load(team)
         existing = data["secrets"].get(name)
+        if require_new and existing is not None:
+            raise ConflictError(f"Secret name '{name}' is already in use")
         if value_type is None:
             value_type = _value_type(existing) if existing else "text"
         if value_type == "json":
@@ -169,7 +199,15 @@ def set_secret(
             "updated_at": now,
         }
         _save(team, data)
-    return {"name": name, "created": existing is None}
+        try:
+            yield {"name": name, "created": existing is None}
+        except BaseException:
+            if existing is None:
+                del data["secrets"][name]
+            else:
+                data["secrets"][name] = existing
+            _save(team, data)
+            raise
 
 
 def backfill_value_types(team: TeamSettings) -> list[str]:
@@ -182,7 +220,7 @@ def backfill_value_types(team: TeamSettings) -> list[str]:
     Returns names only.
     """
     promoted: list[str] = []
-    with keyed_mutex(team_secrets_lock_key(team.team_id)):
+    with _write_lock(team):
         data = _load(team)
         changed = False
         for name, record in sorted(data["secrets"].items()):
@@ -238,7 +276,7 @@ def update_secret_json(
             raise ValueError(
                 "Use non-empty dot-separated keys, or a JSON Pointer starting with '/'."
             )
-    with keyed_mutex(team_secrets_lock_key(team.team_id)):
+    with _write_lock(team):
         data = _load(team)
         record = data["secrets"].get(name)
         if record is None:
@@ -277,7 +315,7 @@ def update_secret_json(
 
 def delete_secret(team: TeamSettings, name: str) -> None:
     validate_secret_name(name)
-    with keyed_mutex(team_secrets_lock_key(team.team_id)):
+    with _write_lock(team):
         data = _load(team)
         if name not in data["secrets"]:
             raise NotFoundError(f"Secret '{name}' not found.")

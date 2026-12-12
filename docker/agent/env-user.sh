@@ -1,4 +1,5 @@
-#!/usr/bin/env bash
+#!/bin/bash
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 # Per-environment Linux identities inside the team's coding-agent container.
 # Invoked by Oduflow as root via `docker exec -u root`. Idempotent.
 #

@@ -233,7 +233,9 @@ class TestCreateProduction:
 
         client = _mock_client()
         order: list[str] = []
-        client.images.pull.side_effect = lambda *a, **k: order.append("pull")
+        client.images.pull.side_effect = lambda *a, **k: (
+            order.append("pull") or MagicMock(id="sha256:example")
+        )
         with _PatchAll(_patch_create_stack(client)) as mocks:
 
             def unsupported(*args, **kwargs):
@@ -854,6 +856,26 @@ class TestDeleteProduction:
         assert any("oduflow_1_prod-erp" in k for k in result["kept"])
         assert "erp" not in production_registry.list_productions(team)
 
+    def test_failed_drop_preserves_tombstone_and_workspace(self, settings, team):
+        _seed_prod_record(team)
+        repo = Path(production_ops._workspace(team, "erp"), "repo")
+        with (
+            patch.object(production_ops, "get_client", return_value=_mock_client()),
+            patch.object(
+                production_ops, "_exec_sql", side_effect=RuntimeError("offline")
+            ),
+            patch.object(production_ops, "_drop_pg_role") as drop_role,
+        ):
+            result = production_ops.delete_production(
+                settings, team, "erp", drop_database=True
+            )
+        assert not result["database_dropped"]
+        assert result["kept"]
+        assert repo.is_dir()
+        assert Path(production_ops._tombstone_path(team, "erp")).is_file()
+        assert "erp" not in production_registry.list_productions(team)
+        drop_role.assert_not_called()
+
     def test_drop_database(self, settings, team):
         production_registry.create_production(team, "erp", {"domain": "e.x.com"})
         client = _mock_client()
@@ -983,6 +1005,20 @@ class TestPurgeDeletedProductions:
         assert result["purged"] == ["erp"]
         assert any("DROP DATABASE" in s for s in issued)
         assert not os.path.isdir(production_ops._workspace(team, "erp"))
+
+    def test_purge_rechecks_the_registry_inside_the_lock(self, settings, team):
+        production_registry.create_production(team, "erp", {"domain": "e.x.com"})
+        production_ops._write_tombstone(team, "erp", "oduflow_1_prod-erp")
+        locks = MagicMock()
+        locks.acquire_env.side_effect = lambda *a, **kw: (
+            production_registry.delete_production(team, "erp")
+        )
+        result = production_ops.purge_deleted_productions(
+            settings, team, older_than_hours=72, locks=locks
+        )
+        assert result["pending"] == ["erp"]
+        assert Path(production_ops._tombstone_path(team, "erp")).is_file()
+        locks.release_env.assert_called_once()
 
     def test_respects_age_cutoff(self, settings, team):
         self._soft_delete(settings, team)
@@ -1403,6 +1439,67 @@ class TestReconfigureProduction:
         client.containers.get.return_value = container
         return client
 
+    def test_image_error_keeps_record_and_running_container(self, settings, team):
+        _seed_prod_record(team)
+        client = self._client_with_container(settings, team)
+        client.images.pull.side_effect = docker.errors.ImageNotFound("missing")
+        with (
+            _PatchAll(_patch_reconfigure_stack(client)),
+            patch.object(production_ops, "require_postgres_for_odoo"),
+            pytest.raises(NotFoundError),
+        ):
+            production_ops.reconfigure_production(
+                settings, team, "erp", odoo_image="odoo:18.0-test"
+            )
+        client.containers.get.return_value.stop.assert_not_called()
+        assert (
+            production_registry.get_production(team, "erp")["odoo_image"] == "odoo:18.0"
+        )
+
+    def test_clone_failure_does_not_commit_new_repository(self, settings, team):
+        _seed_prod_record(team)
+        client = self._client_with_container(settings, team)
+        with (
+            _PatchAll(_patch_reconfigure_stack(client)) as mocks,
+            patch("oduflow.url_safety.assert_allowed_host"),
+            pytest.raises(RuntimeError, match="clone failed"),
+        ):
+            mocks["_clone_repo"].side_effect = RuntimeError("clone failed")
+            production_ops.reconfigure_production(
+                settings, team, "erp", repo_url="https://example.test/erp.git"
+            )
+        client.containers.get.return_value.stop.assert_not_called()
+        assert (
+            production_registry.get_production(team, "erp")["repo_url"]
+            == "https://github.com/o/r.git"
+        )
+
+    @pytest.mark.parametrize("fail_during_start", [True, False])
+    def test_failed_candidate_restores_previous_container(
+        self, settings, team, fail_during_start
+    ):
+        _seed_prod_record(team)
+        client = self._client_with_container(settings, team)
+        previous = client.containers.get.return_value
+        previous.status = "running"
+        conf = Path(production_ops._workspace(team, "erp"), "odoo.conf")
+        conf.write_text("original")
+        if fail_during_start:
+            client.containers.run.side_effect = RuntimeError("run failed")
+        with _PatchAll(_patch_reconfigure_stack(client)) as mocks:
+            mocks["wait_production_healthy"].return_value = False
+            with pytest.raises(
+                (RuntimeError, PrerequisiteNotMetError),
+                match="run failed|did not become healthy",
+            ):
+                production_ops.reconfigure_production(
+                    settings, team, "erp", force_recreate=True
+                )
+        previous.stop.assert_called_once()
+        previous.start.assert_called_once()
+        previous.remove.assert_not_called()
+        assert conf.read_text() == "original"
+
     def test_noop_leaves_container_alone(self, settings, team):
         _seed_prod_record(team)
         client = self._client_with_container(settings, team)
@@ -1779,7 +1876,9 @@ class TestReconfigureProduction:
             )
         assert result["changed"] == ["odoo_image"]
         assert any("migrated" in note for note in result["notes"])
-        assert client.containers.run.call_args[1]["image"] == "odoo:19.0"
+        assert client.containers.run.call_args[1]["image"] == str(
+            client.images.pull.return_value.id
+        )
 
     def test_repo_url_change_reclones(self, settings, team):
         _seed_prod_record(team)
@@ -1982,7 +2081,7 @@ class TestReconfigureGivesAProductionItsRole:
         # With Odoo stopped and the old container still there to fall back to.
         statements = [i for i, event in enumerate(events) if event == "sql:prod"]
         assert events.index("stop") < statements[0]
-        assert statements[-1] < events.index("remove") < events.index("run")
+        assert statements[-1] < events.index("run") < events.index("remove")
         assert "start" not in events
         assert result["db_role_provisioned"] is True
         assert any(self.ROLE in note for note in result["notes"])
@@ -2807,7 +2906,7 @@ class TestSeedRunsAsTheProductionsRole:
 
         db = production_ops.prod_db_name(team, "erp")
         assert order[:7] == [
-            f'CREATE DATABASE "{db}";',
+            f'CREATE DATABASE "{db}" TEMPLATE template0;',
             "restrict_database_access",
             "_create_pg_role",
             "_own_public_schema",
@@ -2857,7 +2956,7 @@ class TestSeedRunsAsTheProductionsRole:
 
         db = production_ops.prod_db_name(team, "erp")
         assert order[:7] == [
-            f'CREATE DATABASE "{db}";',
+            f'CREATE DATABASE "{db}" TEMPLATE template0;',
             "restrict_database_access",
             "_create_pg_role",
             "_own_public_schema",
@@ -2977,7 +3076,7 @@ class TestSeedRunsAsTheProductionsRole:
 
         db = production_ops.prod_db_name(team, "erp")
         assert order[:3] == [
-            f'CREATE DATABASE "{db}";',
+            f'CREATE DATABASE "{db}" TEMPLATE template0;',
             "restrict_database_access",
             "_create_pg_role",
         ]

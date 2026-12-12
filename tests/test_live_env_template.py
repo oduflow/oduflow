@@ -13,6 +13,7 @@ import pytest
 import docker
 from oduflow.docker_ops import env_ops, odoo_ops, odoo_rpc, system_ops
 from oduflow.docker_ops.client import get_client
+from oduflow.env_credentials import generate_pg_username
 from oduflow.errors import ConflictError, NotFoundError, ProtectedError
 
 pytestmark = pytest.mark.integration
@@ -98,6 +99,20 @@ def test_create_before_production_volume_exists(local_checkout, caplog):
         _create(*env, checkout)
     assert env_ops.wait_for_odoo_ready(*env)
     assert settings.prod_db_volume not in caplog.text
+    # The stock Odoo entrypoint and CLI both query postgres during startup.
+    # This must not restore broad privileges or access to the template.
+    role = generate_pg_username("first-dev", team.team_id)
+    with closing(get_client()) as client:
+        privileges = system_ops._exec_sql(
+            client,
+            settings,
+            f"""SELECT has_database_privilege('{role}', 'postgres', 'CONNECT'),
+                       has_database_privilege('{role}', 'postgres', 'CREATE'),
+                       has_database_privilege('{role}', 'postgres', 'TEMP'),
+                       has_database_privilege('{role}', 'template1', 'CONNECT'),
+                       has_function_privilege('{role}', 'pg_catalog.lo_create(oid)', 'EXECUTE');""",
+        )
+    assert privileges.strip() == "t|f|f|f|f"
 
 
 def test_live_mount_install_test_and_upgrade(local_checkout):

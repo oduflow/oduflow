@@ -28,6 +28,7 @@ import secrets
 import threading
 import time
 
+from oduflow import fsutil
 from oduflow.errors import NotFoundError, PrerequisiteNotMetError
 from oduflow.settings import Settings, TeamSettings
 
@@ -104,11 +105,11 @@ def _is_expired(record: dict[str, object], now: float) -> bool:
 
 def _write_locked(team: TeamSettings, record: dict[str, object]) -> None:
     path = _token_path(team, str(record["token"]))
-    tmp = f"{path}.tmp"
-    os.makedirs(_tokens_dir(team), exist_ok=True)
-    with open(tmp, "w") as f:
-        json.dump(record, f, indent=2)
-    os.replace(tmp, path)
+    directory = _tokens_dir(team)
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    # Tighten pre-existing directories too. Filenames contain bearer tokens.
+    os.chmod(directory, 0o700)
+    fsutil.atomic_write_private_json(path, record)
 
 
 def _read(path: str) -> dict[str, object] | None:

@@ -123,6 +123,9 @@ def _update_template_sizes(
     settings: Settings,
     template_name: str,
     metadata: dict[str, Any] | None = None,
+    *,
+    publishing: contextlib.AbstractContextManager[None] | None = None,
+    persist: bool = True,
 ) -> dict[str, Any]:
     """Compute filestore/dump sizes and persist them into template metadata."""
     from oduflow.docker_ops.env_ops import _dir_size_mb
@@ -146,7 +149,9 @@ def _update_template_sizes(
     # Owner-only like the credential stores: metadata records the source
     # environment's env vars, which may hold plaintext values (migration 0007
     # brings pre-existing files forward).
-    atomic_write_private_json(metadata_path, metadata, sort_keys=False)
+    if persist:
+        with publishing or contextlib.nullcontext():
+            atomic_write_private_json(metadata_path, metadata, sort_keys=False)
     return metadata
 
 
@@ -383,7 +388,8 @@ def _run_rsync_source(source: str, dest: str) -> None:
     dest_arg = dest.rstrip("/") + "/"
     logger.info("Rsync filestore source: %s -> %s", source_arg, dest_arg)
     subprocess.run(
-        ["rsync", "-a", "--delete", "--", source_arg, dest_arg],
+        ["rsync", "-rt", "--delete", "--", source_arg, dest_arg],
+        timeout=6 * 3600,
         check=True,
         capture_output=True,
     )
@@ -396,19 +402,9 @@ def _stage_filestore_source(
     strip_prefix: str = "auto",
 ) -> tuple[int, str, str]:
     if settings_module.TRANSPORT == "http":
-        # Classify before touching the filesystem. On HTTP the rsync source
-        # must be explicitly remote, even if a matching local file exists.
-        if not source.startswith("rsync://") and not re.fullmatch(
-            r"(?:[\w.-]+@)?[a-zA-Z0-9][\w.-]*:.+", source
-        ):
-            raise PrerequisiteNotMetError(
-                "Local filestore paths require the local CLI or stdio MCP."
-            )
-        _run_rsync_source(source, raw_dir)
-        files, prefix = _copy_normalized_filestore_tree(
-            raw_dir, prepared_dir, strip_prefix
+        raise PrerequisiteNotMetError(
+            "Local filestore paths and remote rsync require the local CLI or stdio MCP."
         )
-        return files, prefix, "rsync"
 
     if os.path.isfile(source):
         if not _is_archive_source(source):
@@ -765,7 +761,7 @@ def _ensure_traefik(client: DockerClient, settings: Settings) -> None:
             "--certificatesresolvers.letsencrypt.acme.storage=/acme/acme.json",
         ]
 
-    client.containers.run(
+    traefik = client.containers.run(
         "traefik:v3",
         name=settings.traefik_container,
         detach=True,
@@ -777,6 +773,18 @@ def _ensure_traefik(client: DockerClient, settings: Settings) -> None:
         labels=system_labels,
         restart_policy={"Name": "unless-stopped"},
     )
+    # Reconnect existing routes before any blocking PostgreSQL work.
+    for team in settings.teams.values():
+        try:
+            network = client.networks.get(
+                get_team_network_name(team.team_id, settings.prefix)
+            )
+            network.connect(traefik)
+        except docker.errors.NotFound:
+            continue  # First startup creates missing networks later.
+        except docker.errors.APIError as exc:
+            if "already exists" not in str(exc).lower():
+                raise
     logger.info("Created container %s", settings.traefik_container)
 
 
@@ -944,13 +952,17 @@ def _exec_sql(
     # Passed only when there is something to pass: the option is a superuser's
     # to set, so a scoped role's session must never carry it.
     exit_code, output = (
-        container.exec_run(cmd, environment=environment)
+        container.exec_run(cmd, environment=environment, demux=True)
         if environment
-        else container.exec_run(cmd)
+        else container.exec_run(cmd, demux=True)
     )
-    result = output.decode("utf-8") if isinstance(output, bytes) else str(output)
+    stdout, stderr = output if isinstance(output, tuple) else (output, None)
+    result = _container_output(stdout or b"")
+    diagnostic = _container_output(stderr or b"")
     if exit_code != 0:
-        raise ExternalCommandError("psql", exit_code, result)
+        raise ExternalCommandError("psql", exit_code, diagnostic or result)
+    if diagnostic:
+        logger.debug("PostgreSQL diagnostic: %s", diagnostic[-2000:])
     return result.strip()
 
 
@@ -1224,7 +1236,7 @@ def get_team_db_usage_bytes(
         settings,
         "SELECT d.datname, pg_database_size(d.datname), t.spcname FROM pg_database d "
         "JOIN pg_tablespace t ON t.oid = d.dattablespace "
-        "WHERE NOT d.datistemplate OR starts_with(d.datname, 'oduflow$tpl_');",
+        "WHERE d.datname NOT IN ('template0','template1','postgres');",
     )
     tablespace = get_tablespace_name(team.team_id)
     prefixes = (
@@ -1653,12 +1665,13 @@ def _create_pg_role(
     container_name: str | None = None,
 ) -> None:
     safe_pw = password.replace("'", "''")
+    connection_limit = 64 if container_name == settings.prod_db_container else 16
     _exec_sql(
         client,
         settings,
         f"DO $$ BEGIN "
         f"IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '{username}') THEN "
-        f"CREATE ROLE \"{username}\" LOGIN PASSWORD '{safe_pw}'; "
+        f"CREATE ROLE \"{username}\" LOGIN PASSWORD '{safe_pw}' CONNECTION LIMIT {connection_limit}; "
         f"END IF; "
         f"END $$;",
         container_name=container_name,
@@ -1668,7 +1681,7 @@ def _create_pg_role(
     _exec_sql(
         client,
         settings,
-        f"ALTER ROLE \"{username}\" WITH LOGIN PASSWORD '{safe_pw}';",
+        f"ALTER ROLE \"{username}\" WITH LOGIN PASSWORD '{safe_pw}' CONNECTION LIMIT {connection_limit};",
         container_name=container_name,
     )
     _exec_sql(
@@ -1686,6 +1699,12 @@ def _create_pg_role(
         client,
         settings,
         f'REVOKE "{settings.db_user}" FROM "{username}";',
+        container_name=container_name,
+    )
+    _exec_sql(
+        client,
+        settings,
+        f'GRANT CONNECT ON DATABASE postgres TO "{_quote_ident(username)}";',
         container_name=container_name,
     )
     logger.info("Created/ensured PG role '%s' for database '%s'", username, db_name)
@@ -2489,11 +2508,13 @@ def _db_exists(
     db_name: str,
     *,
     container_name: str | None = None,
+    require_template: bool = False,
 ) -> bool:
+    clause = " AND datistemplate" if require_template else ""
     result = _exec_sql(
         client,
         settings,
-        f"SELECT 1 FROM pg_database WHERE datname='{db_name}';",
+        f"SELECT 1 FROM pg_database WHERE datname='{db_name}'{clause};",
         container_name=container_name,
     )
     return result == "1"
@@ -2724,8 +2745,10 @@ def _await_conversion(helper: Any, out_dir: str) -> tuple[int, str]:
             )
             last_beat = now
         time.sleep(_CONVERT_POLL_SECONDS)
-    exit_code = int(helper.wait().get("StatusCode", -1))
-    output = helper.logs(stdout=True, stderr=True, tail=200).decode(
+    from oduflow.docker_ops.bounded import logs
+
+    exit_code = int(helper.wait(timeout=30).get("StatusCode", -1))
+    output = logs(helper, stdout=True, stderr=True, tail=200).decode(
         "utf-8", errors="replace"
     )
     return exit_code, output
@@ -3513,7 +3536,8 @@ def ensure_template_owner_role(
         f'DO $$ BEGIN CREATE ROLE "{role}" WITH LOGIN NOSUPERUSER NOCREATEDB '
         "NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS VALID UNTIL 'epoch'; "
         # Loads of two templates of one team may get here together.
-        "EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; END $$;",
+        "EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; END $$; "
+        f'ALTER ROLE "{role}" CONNECTION LIMIT 16;',
     )
     return role
 
@@ -3555,7 +3579,7 @@ def _create_template_loader(
         client,
         settings,
         f'CREATE ROLE "{role}" WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE '
-        f"NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD '{password}';",
+        f"NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD '{password}' CONNECTION LIMIT 16;",
     )
     return role, password
 
@@ -3641,7 +3665,7 @@ def _create_load_db(
     _exec_sql(
         client,
         settings,
-        f'CREATE DATABASE "{database}" OWNER "{_quote_ident(settings.db_user)}"{placement};',
+        f'CREATE DATABASE "{database}" OWNER "{_quote_ident(settings.db_user)}"{placement} TEMPLATE template0;',
         container_name=container_name,
     )
     restrict_database_access(client, settings, database, container_name=container_name)
@@ -3741,6 +3765,10 @@ def _retire_template_loader(
             handover[0],
         )
     try:
+        # A template builder, unlike a restore loader, also ran Odoo.
+        _exec_sql(
+            client, settings, f'REVOKE CONNECT ON DATABASE postgres FROM "{loader}";'
+        )
         _exec_sql(client, settings, f'DROP ROLE IF EXISTS "{loader}";')
     except ExternalCommandError as exc:
         # Only a dump that connected to another database and created something
@@ -3940,12 +3968,22 @@ def _run_restore_client(
             cap_drop=["ALL"],
             security_opt=["no-new-privileges"],
             labels={settings.managed_label: "true", settings.system_label: "true"},
+            log_config={
+                "type": "json-file",
+                "config": {"max-size": "16m", "max-file": "2"},
+            },
             **default_env_limits(),
         )
-        exit_code = int(container.wait().get("StatusCode", -1))
-        output = container.logs(stdout=True, stderr=True).decode(
-            "utf-8", errors="replace"
-        )
+        exit_code = int(container.wait(timeout=6 * 3600).get("StatusCode", -1))
+        # psql continues after compatibility errors. Do not silently drop
+        # earlier diagnostics and declare a partial restore successful.
+        logs = container.logs(stdout=True, stderr=True, stream=True)
+        buffer = bytearray()
+        for block in (logs,) if isinstance(logs, bytes) else logs:
+            if len(buffer) + len(block) > 8 * 1024**2:
+                raise PrerequisiteNotMetError("Restore diagnostics exceed 8 MiB.")
+            buffer.extend(block)
+        output = buffer.decode("utf-8", errors="replace")
         return exit_code, output
     finally:
         if container is not None:
@@ -4454,6 +4492,9 @@ def ensure_prod_infra(
     walg.apply_walg_config_ownership(settings, client)
     _wait_pg_ready(client, settings, container_name=settings.prod_db_container)
 
+    # A lazily created production cluster did not exist during init_system.
+    restrict_maintenance_databases(client, settings, settings.prod_db_container)
+
     # Attach the (possibly new) prod DB to every team network.
     for team in settings.teams.values():
         ensure_team_network(client, settings, team)
@@ -4488,19 +4529,21 @@ def reconcile_prod_workloads(client: DockerClient, settings: Settings) -> None:
     Disabling production is an active shutdown: stop production Odoo
     containers before the dedicated PostgreSQL container, preserving every
     container and volume.  Re-enabling does the inverse: ensure PostgreSQL
-    first, then start every managed production Odoo container.  Individual
+    first, then resume only the applications we stopped. Individual
     container failures are logged so production drift never prevents the
     development tier from starting.
 
-    Because init_system runs on every server start, "start every production"
-    must fire only on a genuine disabled->enabled transition, not on an
-    ordinary restart -- otherwise a production deliberately stopped via
-    stop_production (containers use restart_policy=unless-stopped) would be
-    resurrected on the next boot.  The disabled path stops the shared PG last,
-    so a stopped production PG is the fingerprint of a prior disable: when it
-    is already running this is a steady-state restart and per-container
-    running state is left to Docker.
+    Remember exactly which applications were running before disablement.
+    A stopped PostgreSQL container alone does not imply a switch transition,
+    except on an install disabled before this record existed.
     """
+    resume_path = pathlib.Path(settings.base_data_dir) / ".prod-resume.json"
+    try:
+        resume = set(json.loads(resume_path.read_text())["containers"])
+        recorded = True
+    except FileNotFoundError:
+        resume = set()
+        recorded = False
 
     label_filters = [
         f"{settings.managed_label}=true",
@@ -4518,19 +4561,28 @@ def reconcile_prod_workloads(client: DockerClient, settings: Settings) -> None:
                 if decided:
                     wal_monitor.enforce_stop(client, settings, guard)
                 return
-        # Capture the transition signal before ensure_prod_infra starts PG.
-        was_disabled = not _prod_pg_running(client, settings)
+        # Older releases left no record and stopped PostgreSQL last when
+        # disabling, so they resumed every production. Do that once.
+        legacy_resume = not recorded and not _prod_pg_running(client, settings)
         ensure_prod_infra(client, settings)
-        if not was_disabled:
+        if not resume and not legacy_resume:
+            if not recorded:
+                atomic_write_private_json(str(resume_path), {"containers": []})
             return
         containers = client.containers.list(all=True, filters={"label": label_filters})
+        names = {c.name for c in containers} - {settings.prod_db_container}
+        resume = names if legacy_resume else resume & names
+        atomic_write_private_json(str(resume_path), {"containers": sorted(resume)})
         for container in sorted(containers, key=lambda item: item.name):
-            if container.name == settings.prod_db_container:
-                continue
-            if container.status == "running":
+            if container.name not in resume:
                 continue
             try:
-                container.start()
+                if container.status != "running":
+                    container.start()
+                resume.discard(container.name)
+                atomic_write_private_json(
+                    str(resume_path), {"containers": sorted(resume)}
+                )
                 logger.info("Started production container %s", container.name)
             except Exception:
                 logger.exception(
@@ -4539,6 +4591,12 @@ def reconcile_prod_workloads(client: DockerClient, settings: Settings) -> None:
         return
 
     containers = client.containers.list(all=True, filters={"label": label_filters})
+    resume.update(
+        c.name
+        for c in containers
+        if c.status == "running" and c.name != settings.prod_db_container
+    )
+    atomic_write_private_json(str(resume_path), {"containers": sorted(resume)})
     # PostgreSQL is deliberately last so applications cannot keep writing while
     # the shared production database is being stopped.
     containers.sort(key=lambda item: item.name == settings.prod_db_container)
@@ -4638,7 +4696,6 @@ def ensure_team_network(
             },
         )
         logger.info("Created network %s", net_name)
-        _ensure_iptables_accept(client, net_name)
 
     # The production DB is lazily provisioned; the get-or-skip below already
     # tolerates its absence.
@@ -4884,10 +4941,62 @@ def _ensure_iptables_accept(client: DockerClient, network_name: str) -> None:
             logger.warning("Could not add iptables rule for %s: %s", bridge_iface, exc)
 
 
+def restrict_maintenance_databases(
+    client: DockerClient, settings: Settings, container_name: str
+) -> None:
+    """Close template1, and give Odoo only the connection its startup requires.
+
+    Both the official image and Odoo itself connect to postgres. Upgrade
+    existing Odoo logins in the same transaction as the PUBLIC revocation,
+    including renamed environments and older superuser-owned databases.
+    """
+    _exec_sql(
+        client,
+        settings,
+        """
+        REVOKE ALL ON DATABASE template1, postgres FROM PUBLIC;
+        REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+        REVOKE EXECUTE ON FUNCTION pg_catalog.lo_create(oid),
+            pg_catalog.lo_creat(integer), pg_catalog.lo_from_bytea(oid, bytea)
+            FROM PUBLIC;
+        DO $maintenance$
+        DECLARE login name;
+        BEGIN
+            FOR login IN
+                SELECT r.rolname FROM pg_catalog.pg_roles r
+                WHERE r.rolcanlogin AND NOT r.rolsuper
+                    AND starts_with(r.rolname, 'u_')
+                    AND EXISTS (
+                        SELECT FROM pg_catalog.pg_database d
+                        WHERE starts_with(d.datname, 'oduflow_')
+                            AND NOT starts_with(d.datname, 'oduflow_service_')
+                            AND (d.datdba = r.oid
+                                OR d.datname = 'oduflow_' || substr(r.rolname, 3)
+                                OR EXISTS (
+                                    SELECT FROM pg_catalog.aclexplode(d.datacl) a
+                                    WHERE a.grantee = r.oid AND a.privilege_type = 'CONNECT'
+                                ))
+                    )
+                    AND NOT pg_catalog.has_database_privilege(r.oid, 'postgres', 'CONNECT')
+            LOOP
+                EXECUTE format('GRANT CONNECT ON DATABASE postgres TO %I', login);
+            END LOOP;
+        END $maintenance$;
+        """,
+        container_name=container_name,
+    )
+
+
 def _restrict_cluster_databases(
     client: DockerClient, settings: Settings, container_name: str
 ) -> None:
     """restrict_managed_databases for one cluster, never failing the start."""
+    try:
+        restrict_maintenance_databases(client, settings, container_name)
+    except Exception:
+        logger.exception(
+            "Could not restrict maintenance databases in %s", container_name
+        )
     try:
         restrict_managed_databases(client, settings, container_name=container_name)
     except Exception:
@@ -4927,6 +5036,10 @@ def init_system(
 
     _wait_pg_ready(client, settings)
     recover_template_publications(client, settings)
+    try:
+        _sweep_template_loaders(client, settings)
+    except Exception:
+        logger.exception("Could not clean up interrupted template loads")
 
     for team in settings.teams.values():
         ensure_team_network(client, settings, team)
@@ -5025,6 +5138,36 @@ def reload_template(
         strict=strict,
         update_sizes=True,
     )
+
+
+@contextlib.contextmanager
+def _direct_template_load(
+    client: DockerClient, settings: Settings, team: TeamSettings, name: str, tpl_db: str
+) -> Iterator[None]:
+    """Mark direct loads only after validating their input.
+
+    Staged imports have their own journal. During a save-as-template the
+    outer publish owns the marker until both halves are installed.
+    """
+    marker = _incomplete_template(team, name)
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.touch()
+    try:
+        yield
+    except BaseException:
+        try:
+            partial = _exec_sql(
+                client,
+                settings,
+                f"SELECT 1 FROM pg_database WHERE datname='{tpl_db}' AND NOT datistemplate;",
+            )
+            if partial == "1":
+                _exec_sql(client, settings, f'DROP DATABASE "{tpl_db}" WITH (FORCE);')
+        except Exception:
+            logger.exception("Could not remove incomplete database %s", tpl_db)
+        raise
+    if not (marker.parent / ".publishing").exists():
+        marker.unlink(missing_ok=True)
 
 
 def restore_import_database(
@@ -5264,7 +5407,13 @@ def import_publication_receipt(staging: str, token: str) -> str:
 
 def recover_template_publications(client: DockerClient, settings: Settings) -> None:
     """Resolve interrupted publications before startup reconciles overlay mounts."""
+    from oduflow import template_generations
+
     for team in settings.teams.values():
+        for warning in template_generations.retry_refresh_cleanup(
+            client, settings, team
+        ):
+            logger.warning("Template cleanup: %s", warning)
         root = pathlib.Path(team.data_dir, ".template-publications")
         for journal in root.glob("*/journal.json"):
             try:
@@ -5301,7 +5450,11 @@ def publish_imported_template(
     from oduflow.docker_ops import env_ops
 
     live_dir = pathlib.Path(team.get_template_dir(name))
-    sources: dict[str, str | None] = {"metadata.json": None}
+    sources: dict[str, str | None] = {
+        "metadata.json": None,
+        ".incomplete": None,
+        ".publishing": None,
+    }
     if filestore or not (live_dir / "filestore").is_dir():
         sources["filestore"] = filestore
     if dump is not None:
@@ -5422,6 +5575,51 @@ def _inspected_template_dump(
         yield path, vector
 
 
+@contextlib.contextmanager
+def _loader_gate(settings: Settings, *, sweep: bool = False) -> Iterator[bool]:
+    """A startup sweep must never retire another process's running loader."""
+    if not settings.base_data_dir:
+        yield True
+        return
+    directory = pathlib.Path(settings.base_data_dir) / ".locks"
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (directory / "template-loaders.lock").open("a") as gate:
+        try:
+            fcntl.flock(
+                gate, (fcntl.LOCK_EX | fcntl.LOCK_NB) if sweep else fcntl.LOCK_SH
+            )
+        except BlockingIOError:
+            yield False
+        else:
+            yield True
+
+
+def _sweep_template_loaders(client: DockerClient, settings: Settings) -> None:
+    with _loader_gate(settings, sweep=True) as acquired:
+        if not acquired:
+            return
+        prefix = settings.prefix + "template-restore-"
+        for container in client.containers.list(
+            all=True,
+            filters={
+                "label": [
+                    f"{settings.managed_label}=true",
+                    f"{settings.system_label}=true",
+                ]
+            },
+        ):
+            if re.fullmatch(re.escape(prefix) + r"[0-9a-f]{12}", str(container.name)):
+                container.remove(force=True, v=True)
+        names = _exec_sql(
+            client,
+            settings,
+            "SELECT rolname FROM pg_roles WHERE rolcanlogin AND starts_with(rolname, 'oduflow_load_');",
+        )
+        for role in names.splitlines():
+            if _TEMPLATE_LOADER_RE.fullmatch(role):
+                _retire_template_loader(client, settings, role)
+
+
 def _load_template_database(
     client: DockerClient,
     settings: Settings,
@@ -5445,9 +5643,15 @@ def _load_template_database(
     )
     text_dump = _is_text_dump(resolved_dump)
     gzipped = resolved_dump.endswith(".gz")
-    with _inspected_template_dump(client, settings, team, image, resolved_dump) as (
-        restore_dump,
-        vector,
+    with (
+        _loader_gate(settings),
+        _inspected_template_dump(client, settings, team, image, resolved_dump) as (
+            restore_dump,
+            vector,
+        ),
+        _direct_template_load(client, settings, team, template_name, tpl_db)
+        if update_sizes
+        else contextlib.nullcontext(),
     ):
         result = _restore_template_database(
             client,
@@ -5681,8 +5885,6 @@ def init_template(
     modules: str = "base",
     force: bool = False,
 ) -> dict[str, str]:
-    from oduflow.odoo_version import major_from_image_reference
-
     team.check_template_identity(template_name)
     template_sql_path = team.get_template_sql_path(template_name)
     template_filestore_path = team.get_template_filestore_path(template_name)
@@ -5725,19 +5927,68 @@ def init_template(
     _ensure_pg_container(client, settings, system_labels)
 
     _wait_pg_ready(client, settings)
-    # Before the existing template is removed.
+    # The standalone init-template CLI can provision PostgreSQL itself.
+    restrict_maintenance_databases(client, settings, settings.shared_db_container)
     require_postgres_for_odoo(client, settings, odoo_image)
 
-    if force:
-        if existing_dump:
-            os.remove(template_sql_path)
-            logger.info("Removed existing %s", template_sql_path)
-        if existing_filestore:
-            shutil.rmtree(template_filestore_path)
-            logger.info("Removed existing %s", template_filestore_path)
+    # Build and restore entirely outside the published template. The same
+    # journal as HTTP/S3 imports covers both the database and overlay swap.
+    os.makedirs(team.data_dir, exist_ok=True)
+    with (
+        _loader_gate(settings),
+        tempfile.TemporaryDirectory(
+            prefix=".init-template-", dir=team.data_dir
+        ) as stage,
+    ):
+        dump = os.path.join(stage, "dump.sql")
+        filestore = os.path.join(stage, "filestore")
+        _build_template(
+            client, settings, team, template_name, odoo_image, modules, dump, filestore
+        )
+        prepare_template_import(client, settings, team, template_name)
+        result = restore_import_database(settings, team, template_name, dump)
+        with publish_imported_template(
+            client,
+            settings,
+            team,
+            template_name,
+            reload_db=True,
+            dump=dump,
+            filestore=filestore,
+        ):
+            _update_template_sizes(
+                team,
+                settings,
+                template_name,
+                {
+                    "odoo_image": odoo_image,
+                    "snapshot_at": _utc_now_iso(),
+                },
+            )
+    template_sql_path = team.get_template_sql_path(template_name)
+    result["generated_dump"] = template_sql_path
+    result["generated_filestore"] = template_filestore_path
+    result["filestore_files"] = sum(
+        1 for _ in pathlib.Path(template_filestore_path).rglob("*") if _.is_file()
+    )
+    return result
 
-    build_db = "oduflow_template_build"
-    temp_container_name = "flow-template-builder"
+
+def _build_template(
+    client: DockerClient,
+    settings: Settings,
+    team: TeamSettings,
+    template_name: str,
+    odoo_image: str,
+    modules: str,
+    template_sql_path: str,
+    template_filestore_path: str,
+) -> None:
+    from oduflow.odoo_version import major_from_image_reference
+
+    token = hashlib.sha256(f"{team.team_id}/{template_name}".encode()).hexdigest()[:16]
+    build_db = f"oduflow_template_build_{token}"
+    temp_container_name = f"{settings.prefix}template-builder-{token}"
 
     if _db_exists(client, settings, build_db):
         stale_builder = _stale_template_loader(client, settings, build_db)
@@ -5758,9 +6009,18 @@ def init_template(
         _retire_template_loader(client, settings, builder)
 
     try:
-        _exec_sql(client, settings, f'CREATE DATABASE {build_db} OWNER "{builder}";')
+        _exec_sql(
+            client,
+            settings,
+            f'CREATE DATABASE {build_db} OWNER "{builder}" TEMPLATE template0;',
+        )
         restrict_database_access(client, settings, build_db)
         enable_vector_in_empty_database(client, settings, build_db)
+        _exec_sql(
+            client,
+            settings,
+            f'GRANT CONNECT ON DATABASE postgres TO "{builder}";',
+        )
     except Exception:
         drop_build_db()
         raise
@@ -5882,31 +6142,6 @@ def init_template(
         with contextlib.suppress(Exception):
             drop_build_db()
     logger.info("Temporary container removed and database dropped")
-
-    logger.info("Template generation complete, loading into template DB")
-    result = reload_template(settings, team, template_name=template_name)
-
-    metadata: dict[str, Any] = {
-        "odoo_image": odoo_image,
-        "snapshot_at": _utc_now_iso(),
-    }
-    from oduflow.docker_ops.env_ops import _dir_size_mb
-
-    fs_size = _dir_size_mb(template_filestore_path)
-    metadata["use_overlay"] = fs_size >= settings.overlay_threshold_mb
-    metadata = _update_template_sizes(team, settings, template_name, metadata)
-    logger.info(
-        "Template metadata saved (use_overlay=%s, filestore=%.0f MB)",
-        metadata["use_overlay"],
-        fs_size,
-    )
-
-    result["generated_dump"] = template_sql_path
-    result["generated_filestore"] = template_filestore_path
-    result["filestore_files"] = sum(
-        1 for _ in pathlib.Path(template_filestore_path).rglob("*") if _.is_file()
-    )
-    return result
 
 
 def _utc_now_iso() -> str:
@@ -6170,8 +6405,13 @@ def _publishing_template(team: TeamSettings, template_name: str) -> Iterator[str
     template_dir = team.get_template_dir(template_name)
     created = not os.path.isdir(template_dir)
     os.makedirs(template_dir, exist_ok=True)
+    marker = _incomplete_template(team, template_name)
+    publishing = marker.parent / ".publishing"
+    marker.touch()
+    publishing.touch()
     try:
         yield template_dir
+        marker.unlink(missing_ok=True)
     except BaseException:
         if created:
             shutil.rmtree(template_dir, ignore_errors=True)
@@ -6184,6 +6424,8 @@ def _publishing_template(team: TeamSettings, template_name: str) -> Iterator[str
                 template_name,
             )
         raise
+    finally:
+        publishing.unlink(missing_ok=True)
 
 
 def _remove_legacy_dumps(template_dir: str) -> None:
@@ -6222,34 +6464,35 @@ def _install_filestore_snapshot(
     ``env_ops.remount_template_overlays``): this is where the lower layer is
     swapped.
     """
-    if os.path.exists(template_filestore_path):
-        shutil.rmtree(template_filestore_path)
-    os.makedirs(os.path.dirname(template_filestore_path), exist_ok=True)
-    try:
-        os.rename(snapshot_dir, template_filestore_path)
-    except OSError as exc:
-        # Both paths live under the team data dir, so this should be a free
-        # rename. Anything else (separate mounts, mismatched XFS project IDs)
-        # degrades to a full-size copy — say so loudly instead of quietly
-        # paying for it.
-        logger.warning(
-            "Could not move the filestore snapshot into place (%s); copying %s instead",
-            exc,
-            snapshot_dir,
+    target = pathlib.Path(os.path.normpath(template_filestore_path))
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".snapshot-", dir=target.parent) as stage:
+        incoming = os.path.join(stage, "filestore")
+        try:
+            os.rename(snapshot_dir, incoming)
+        except OSError:
+            # Slow path across filesystems: finish copying before cutover.
+            copy_tenant_tree(snapshot_dir, incoming)
+        _chown_filestore(
+            incoming,
+            transferred if _baselines_owned_by(link_dests, uid, gid) else None,
+            uid,
+            gid,
+            client,
+            image,
         )
-        copy_tenant_tree(snapshot_dir, template_filestore_path)
-        shutil.rmtree(snapshot_dir)
+        previous = target.parent / (".previous-" + uuid.uuid4().hex)
+        if target.exists():
+            os.replace(target, previous)
+        try:
+            os.replace(incoming, target)
+        except BaseException:
+            if previous.exists():
+                os.replace(previous, target)
+            raise
+        if previous.exists():
+            shutil.rmtree(previous, ignore_errors=True)
     logger.info("Template filestore replaced from %s", source_label)
-
-    _chown_filestore(
-        template_filestore_path,
-        transferred if _baselines_owned_by(link_dests, uid, gid) else None,
-        uid,
-        gid,
-        client,
-        image,
-    )
-    logger.info("Template filestore chowned to %d:%d", uid, gid)
 
 
 def _finalize_template_metadata(
@@ -6287,6 +6530,19 @@ def _finalize_template_metadata(
     return metadata
 
 
+def _incomplete_template(team: TeamSettings, name: str) -> pathlib.Path:
+    return pathlib.Path(team.get_template_dir(name), ".incomplete")
+
+
+def require_template_ready(team: TeamSettings, template_name: str) -> None:
+    if _incomplete_template(
+        team, template_name
+    ).exists() or template_publication_pending(team, template_name):
+        raise PrerequisiteNotMetError(
+            f"Template '{template_name}' has an incomplete load. Reload it before cloning."
+        )
+
+
 def template_is_ready(
     settings: Settings, team: TeamSettings, template_name: str
 ) -> bool:
@@ -6297,7 +6553,10 @@ def template_is_ready(
     directory is not enough: a publish that failed halfway can leave one behind,
     and a stale database can outlive its directory.
     """
-    if template_publication_pending(team, template_name):
+    if (
+        template_publication_pending(team, template_name)
+        or _incomplete_template(team, template_name).exists()
+    ):
         return False
     if not os.path.isfile(team.get_template_metadata_path(template_name)):
         return False
@@ -6335,7 +6594,43 @@ def publish_env_as_template(
     dump_role = scoped_dump_role(client, settings, team, env_name)
 
     dump_path = os.path.join(team.get_template_dir(template_name), "dump.pgdump")
-    with _publishing_template(team, template_name) as template_dir:
+    env_paths = get_filestore_paths(env_name, team.workspaces_dir)
+    branch_merged = env_paths["merged"]
+    template_filestore_path = team.get_template_filestore_path(template_name)
+    source_container = get_resource_name(
+        env_name, "odoo", settings.prefix, team.team_id
+    )
+    sc = client.containers.get(source_container)
+    source_image = sc.image.tags[0] if sc.image.tags else "odoo:19.0"
+    source_template = sc.labels.get("oduflow.template", "") or ""
+    env_ops.ensure_overlay_mounted(
+        client, settings, team, env_name, sc.labels, source_image
+    )
+    mount_state = env_ops.overlay_mount_state(branch_merged)
+    if (
+        mount_state == env_ops.MOUNT_STALE
+        or not os.path.isdir(branch_merged)
+        or (os.path.isdir(env_paths["upper"]) and mount_state != env_ops.MOUNT_ALIVE)
+    ):
+        raise PrerequisiteNotMetError("Source filestore is missing or unavailable.")
+    # Only a re-baseline can replace this source's lower layer. Publishing
+    # under another name must leave both its upper and its pin intact.
+    source_is_overlay = (
+        mount_state == env_ops.MOUNT_ALIVE and source_template == template_name
+    )
+    source_was_running = sc.status == "running"
+    with contextlib.ExitStack() as cleanup:
+        if source_is_overlay and source_was_running:
+            sc.stop(timeout=30)
+
+            def restart_source() -> None:
+                env_ops.ensure_overlay_mounted(
+                    client, settings, team, env_name, sc.labels, source_image
+                )
+                sc.start()
+
+            cleanup.callback(restart_source)
+        template_dir = cleanup.enter_context(_publishing_template(team, template_name))
         # 1-2. pg_dump the branch DB, then rebuild the template DB from it, and
         # only then move the dump into the template dir — a failed restore
         # leaves no half-published template behind. Ownership is stripped at
@@ -6354,32 +6649,6 @@ def publish_env_as_template(
                 persist_dump=False,
             )
         _remove_legacy_dumps(template_dir)
-
-        # ------------------------------------------------------------------
-        # 3-7. Swap the template's lower filestore non-destructively (issue #2).
-        # ------------------------------------------------------------------
-        # The SOURCE env's deltas become the new lower layer, so it is always
-        # reset. OTHER overlay envs on this template keep their upper deltas by
-        # default; reset_env_changes=True resets them to the new baseline.
-        env_paths = get_filestore_paths(env_name, team.workspaces_dir)
-        branch_merged = env_paths["merged"]
-        template_filestore_path = team.get_template_filestore_path(template_name)
-        source_container = get_resource_name(
-            env_name, "odoo", settings.prefix, team.team_id
-        )
-        source_is_overlay = os.path.isdir(branch_merged) and os.path.ismount(
-            branch_merged
-        )
-
-        source_template = ""
-        try:
-            sc = client.containers.get(source_container)
-            source_was_running = sc.status == "running"
-            source_image = sc.image.tags[0] if sc.image.tags else "odoo:19.0"
-            source_template = sc.labels.get("oduflow.template", "") or ""
-        except (docker.errors.NotFound, IndexError):
-            source_was_running = False
-            source_image = "odoo:19.0"
 
         # Snapshot the source env's merged filestore while it is still mounted.
         # Link against the baseline the env is currently mounted on (where
@@ -6405,10 +6674,7 @@ def publish_env_as_template(
             )
             logger.info("Snapshot of filestore created for env %s", env_name)
         else:
-            logger.warning(
-                "Branch filestore %s not found, skipping filestore update",
-                branch_merged,
-            )
+            raise PrerequisiteNotMetError("Source filestore became unavailable.")
 
         # Resolved before the remount block: a cache miss runs (and may pull) the
         # image, which must not extend the time dependent envs are unmounted.
@@ -6426,10 +6692,6 @@ def publish_env_as_template(
                 # Unmount the source overlay (after snapshot) so its lower can
                 # change.
                 if source_is_overlay:
-                    try:
-                        client.containers.get(source_container).stop(timeout=10)
-                    except docker.errors.NotFound:
-                        pass
                     env_ops._unmount_filestore(env_name, team)
                     env_ops._wait_unmounted(branch_merged)
 
@@ -6468,11 +6730,7 @@ def publish_env_as_template(
                         template_name=template_name,
                         force_overlay=True,
                     )
-                    if source_was_running:
-                        try:
-                            client.containers.get(source_container).start()
-                        except (docker.errors.NotFound, docker.errors.APIError):
-                            pass
+
         finally:
             # A snapshot that never made it into place is a full-size orphan
             # next to the environment's filestore.
@@ -6920,6 +7178,17 @@ def destroy_system(settings: Settings) -> dict[str, str]:
     stray_prods = [
         c.name for c in containers if prod_prefixes and c.name.startswith(prod_prefixes)
     ]
+    from oduflow.docker_ops.production_ops import TOMBSTONE_FILENAME
+
+    for team in settings.teams.values():
+        if service_database_credentials.list_names(team) or any(
+            pathlib.Path(team.workspaces_dir).glob(f"prod-*/{TOMBSTONE_FILENAME}")
+        ):
+            from oduflow.errors import ConflictError
+
+            raise ConflictError(
+                "Retained production or service databases exist. Purge them explicitly before destroying the system."
+            )
     if active_prods or stray_prods:
         from oduflow.errors import ConflictError
 
@@ -7054,6 +7323,7 @@ def import_template(
     s3_access_key: str = "",
     s3_secret_key: str = "",
     s3_region: str = "",
+    lock: Callable[[], contextlib.AbstractContextManager[Any]] = contextlib.nullcontext,
 ) -> dict[str, object]:
     """Import a template — the single door for external data, dispatched on
     the shape of ``source``:
@@ -7074,7 +7344,7 @@ def import_template(
     import urllib.request
 
     from oduflow import template_import
-    from oduflow.url_safety import assert_allowed_url
+    from oduflow.url_safety import assert_allowed_url, safe_urlopen
 
     is_http = source.startswith(("http://", "https://"))
     if not is_http and master_pwd:
@@ -7087,9 +7357,10 @@ def import_template(
                 "refresh=true reloads the template from its own files; "
                 "do not pass a source."
             )
-        return template_import.refresh_from_own_files(
-            settings, team, template_name=template_name
-        )
+        with lock():
+            return template_import.refresh_from_own_files(
+                settings, team, template_name=template_name
+            )
     if not source:
         raise PrerequisiteNotMetError(
             "source is required (http(s):// Odoo URL, s3://bucket/prefix, "
@@ -7109,6 +7380,7 @@ def import_template(
             url=source,
             template_name=template_name,
             overwrite=overwrite,
+            lock=lock,
             without_filestore=without_filestore,
             endpoint=s3_endpoint,
             access_key=s3_access_key,
@@ -7130,6 +7402,7 @@ def import_template(
             path=source,
             template_name=template_name,
             overwrite=overwrite,
+            lock=lock,
             without_filestore=without_filestore,
         )
     if not master_pwd:
@@ -7177,8 +7450,11 @@ def import_template(
             ).encode(),
             headers={"Content-Type": "application/json"},
         )
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            body = json.loads(resp.read())
+        with safe_urlopen(req, timeout=30) as resp:
+            listing = resp.read(1024 * 1024 + 1)
+            if len(listing) > 1024 * 1024:
+                raise PrerequisiteNotMetError("Database listing exceeds 1 MiB.")
+            body = json.loads(listing)
         databases = body.get("result", [])
         if not databases:
             raise NotFoundError(f"No databases found on {base}")
@@ -7227,14 +7503,13 @@ def import_template(
     manifest: dict[str, Any] = {}
     try:
         try:
-            with urllib.request.urlopen(req, timeout=600) as resp:
+            with safe_urlopen(req, timeout=600) as resp:
                 content_type = resp.headers.get("Content-Type", "")
                 if "zip" not in content_type and "octet" not in content_type:
-                    body = resp.read(2000).decode("utf-8", errors="replace")
                     raise ExternalCommandError(
                         "odoo backup",
                         -1,
-                        f"Unexpected response (Content-Type: {content_type}): {body}",
+                        "Unexpected response from Odoo. Check the URL and master password.",
                     )
                 with open(tmp_backup, "wb") as f:
                     while True:
@@ -7243,8 +7518,8 @@ def import_template(
                             break
                         f.write(chunk)
         except urllib.error.HTTPError as e:
-            body = e.read(2000).decode("utf-8", errors="replace")
-            raise ExternalCommandError("odoo backup", e.code, f"HTTP {e.code}: {body}")
+            e.close()
+            raise ExternalCommandError("odoo backup", e.code, f"HTTP {e.code}") from e
 
         download_elapsed = time.monotonic() - download_start
         backup_size_mb = os.path.getsize(tmp_backup) / (1024 * 1024)
@@ -7719,6 +7994,55 @@ def finalize_imported_template(
     return result
 
 
+# Deletion must check the actual database, even on deployments predating
+# team ID validation and per-team tablespaces.
+ENV_DATABASE_OWNERS_SQL = (
+    "SELECT d.datname, t.spcname, pg_get_userbyid(d.datdba) "
+    "FROM pg_database d JOIN pg_tablespace t ON t.oid = d.dattablespace "
+)
+
+
+def owns_dev_pg_name(
+    settings: Settings, team: TeamSettings, name: str, *, role: bool = False
+) -> bool:
+    """Accept only a dev name that exactly one configured team can generate."""
+    from oduflow.env_credentials import generate_pg_username
+
+    if not re.fullmatch(r"[a-z0-9_-]+", name):
+        return False
+    if not role and name.startswith(("oduflow_template_", "oduflow_service_")):
+        return False
+    render = generate_pg_username if role else get_db_name
+
+    def matches(team_id: str) -> bool:
+        prefix = render("", team_id)
+        suffix = name.removeprefix(prefix)
+        return (
+            bool(suffix) and name.startswith(prefix) and render(suffix, team_id) == name
+        )
+
+    return (
+        matches(team.team_id)
+        and not name.startswith(render(PROD_ENV_PREFIX, team.team_id))
+        and not any(matches(other) for other in settings.teams if other != team.team_id)
+    )
+
+
+def owns_dev_database(
+    settings: Settings, team: TeamSettings, name: str, placement: str, owner: str
+) -> bool:
+    # Old installations used pg_default and the shared cluster role. An
+    # explicit foreign tablespace or scoped role always vetoes a drop.
+    return (
+        owns_dev_pg_name(settings, team, name)
+        and placement in {"pg_default", get_tablespace_name(team.team_id)}
+        and (
+            owner == settings.db_user
+            or owns_dev_pg_name(settings, team, owner, role=True)
+        )
+    )
+
+
 def cleanup_orphans(
     settings: Settings,
     team: TeamSettings,
@@ -7776,29 +8100,34 @@ def cleanup_orphans(
         if branch:
             live_branches.add(branch)
 
-    db_prefix = f"oduflow_{team.team_id}_"
-    # Reserved production namespace, per resource type. Anything under these
-    # prefixes belongs to a production and must never be treated as an orphan.
-    prod_db_prefix = f"{db_prefix}{PROD_ENV_PREFIX}"
-    prod_role_prefix = f"u_{team.team_id}_{PROD_ENV_PREFIX}"
+    # A missing container is not consent to remove protected data or
+    # credentials. The workspace may use a folded branch spelling.
+    if os.path.isdir(team.workspaces_dir):
+        live_branches.update(
+            entry.name
+            for entry in os.scandir(team.workspaces_dir)
+            if entry.is_dir(follow_symlinks=False)
+            and os.path.exists(os.path.join(entry.path, ".protected"))
+        )
 
-    # 2. Orphan databases
+    # 2. Orphan databases. Never infer ownership from a team prefix alone.
     rows = _exec_sql(
         client,
         settings,
-        "SELECT datname FROM pg_database WHERE datistemplate=false AND datname NOT IN ('postgres','template0','template1');",
+        ENV_DATABASE_OWNERS_SQL
+        + "WHERE d.datistemplate=false AND d.datname NOT IN ('postgres','template0','template1');",
     )
-    all_dbs = [r for r in rows.splitlines() if r]
-
+    live_dbs = {get_db_name(branch, team.team_id) for branch in live_branches}
     orphan_dbs: list[str] = []
-    for db_name in all_dbs:
-        if not db_name.startswith(db_prefix):
-            continue
-        if db_name.startswith(prod_db_prefix):
-            continue  # production database — never an orphan
-        # Reverse-map: strip prefix to get the slug, then check if any live branch produces this db name
-        matched = any(get_db_name(b, team.team_id) == db_name for b in live_branches)
-        if not matched:
+    role_databases: dict[str, set[str]] = {}
+    for row in rows.splitlines():
+        db_name, _, rest = row.partition("|")
+        placement, _, owner = rest.partition("|")
+        if owner:
+            role_databases.setdefault(owner, set()).add(db_name)
+        if db_name not in live_dbs and owns_dev_database(
+            settings, team, db_name, placement, owner
+        ):
             orphan_dbs.append(db_name)
 
     # 3. Orphan workspace directories
@@ -7828,17 +8157,18 @@ def cleanup_orphans(
     for branch in list(registry.keys()):
         if branch.startswith(PROD_ENV_PREFIX):
             continue  # production port reservation — never an orphan
-        if branch not in live_branches:
+        if not any(
+            branch.replace("/", "-") == b.replace("/", "-") for b in live_branches
+        ):
             orphan_ports.append(branch)
 
     # 5. Orphan PG roles
     from oduflow.env_credentials import generate_pg_username, load_credentials
 
-    role_prefix = f"u_{team.team_id}_"
     roles_raw = _exec_sql(
         client, settings, "SELECT rolname FROM pg_roles WHERE rolcanlogin=true;"
     )
-    all_roles = [r for r in roles_raw.splitlines() if r.startswith(role_prefix)]
+    all_roles = roles_raw.splitlines()
     live_roles = {
         generate_pg_username(branch, team.team_id) for branch in live_branches
     }
@@ -7852,10 +8182,9 @@ def cleanup_orphans(
     orphan_roles = [
         role
         for role in all_roles
-        # Production PG roles never appear in live_branches (prod containers
-        # carry no branch label) — skip the reserved prod- namespace so cleanup
-        # cannot drop a live production's role.
-        if not role.startswith(prod_role_prefix) and role not in live_roles
+        if role != settings.db_user
+        and role not in live_roles
+        and owns_dev_pg_name(settings, team, role, role=True)
     ]
 
     # 6. Unused shared extra-addons checkouts (per-SHA directories a moving
@@ -7879,6 +8208,14 @@ def cleanup_orphans(
         orphan_build_jobs = [
             n for n in orphan_build_jobs if n in only.get("orphan_build_jobs", [])
         ]
+
+    # A renamed environment may have kept a differently named role. A
+    # retained database always protects its owner, including a partial
+    # cleanup where the caller only reviewed the role.
+    selected_dbs = set(orphan_dbs)
+    orphan_roles = [
+        role for role in orphan_roles if role_databases.get(role, set()) <= selected_dbs
+    ]
 
     if dry_run:
         # Contains its own failures (reported in "errors"), so a repo that
@@ -7952,7 +8289,10 @@ def cleanup_orphans(
         _save_registry(team.port_registry_path, registry)
 
     removed_roles: list[str] = []
+    dropped_dbs = set(removed_dbs)
     for role in orphan_roles:
+        if not role_databases.get(role, set()) <= dropped_dbs:
+            continue
         try:
             _drop_pg_role(client, settings, role)
             removed_roles.append(role)
@@ -8340,7 +8680,9 @@ def list_templates(settings: Settings, team: TeamSettings) -> list[dict[str, Any
         if metadata_valid and (
             "filestore_size_mb" not in metadata or "dump_size_mb" not in metadata
         ):
-            metadata = _update_template_sizes(team, settings, template_name, metadata)
+            metadata = _update_template_sizes(
+                team, settings, template_name, metadata, persist=False
+            )
         result.append(
             {
                 "template_name": template_name,

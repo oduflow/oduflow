@@ -70,6 +70,14 @@ Make the container, network, and filesystem layers enforce the team boundary:
   the tenant boundary there, which is why the strict HTTP team resolution and
   input-validation audits stay load-bearing.
 
+## Evolution
+
+Services and short-lived tenant helpers share the environment memory and
+process limits. Multi-team port deployments enforce each team's assigned
+port range for services. Oduflow inspects tenant images before starting
+containers, reserves its identity and routing labels, and pins the image ID
+so a mutable tag cannot change the image between inspection and startup.
+
 ## History
 
 - Completes the multi-tenant hosting pass started with DB quotas / strict

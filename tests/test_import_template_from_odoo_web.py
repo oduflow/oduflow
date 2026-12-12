@@ -2,7 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 
 import pytest
 from starlette.applications import Starlette
@@ -72,6 +72,7 @@ def test_import_from_odoo_calls_shared_backend(tmp_path):
     import_from_odoo.assert_called_once_with(
         settings,
         team,
+        lock=ANY,
         source="http://odoo.example.com",
         master_pwd="master-secret",
         db_name="production",
@@ -259,21 +260,35 @@ def test_import_from_odoo_does_not_block_dashboard_reads(tmp_path):
 @pytest.mark.parametrize("mode", ["overwrite", "refresh"])
 def test_replacement_import_requires_team_lock(tmp_path, mode):
     client, _settings, _team, locks = _client_with_locks(tmp_path)
-    locks.acquire_team("1", operation="save_as_template")
-    try:
-        with patch("oduflow.web_ui.system_ops.import_template") as backend:
-            response = client.post(
-                "/api/templates/import-from-odoo",
-                json={
-                    "template_name": "production-copy",
-                    mode: True,
-                    "source": "s3://bucket/prefix" if mode == "overwrite" else "",
-                },
-            )
-    finally:
-        locks.release_team("1")
+
+    def staged(*args, lock, **kwargs):
+        # The transfer itself does not reserve the team.
+        with locks.team_lock("1", operation="save_as_template"):
+            with lock():
+                pytest.fail("A busy team must block the final swap")
+
+    with (
+        patch.object(
+            locks,
+            "team_lock_blocking",
+            side_effect=lambda team, timeout, operation: locks.team_lock(
+                team, operation
+            ),
+        ),
+        patch(
+            "oduflow.web_ui.system_ops.import_template", side_effect=staged
+        ) as backend,
+    ):
+        response = client.post(
+            "/api/templates/import-from-odoo",
+            json={
+                "template_name": "production-copy",
+                mode: True,
+                "source": "s3://bucket/prefix" if mode == "overwrite" else "",
+            },
+        )
     assert response.status_code == 409
-    backend.assert_not_called()
+    backend.assert_called_once()
     # The rejected request must not leave a template lock behind.
     with locks.env_lock(template_lock_key("1", "production-copy")):
         pass

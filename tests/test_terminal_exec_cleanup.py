@@ -20,6 +20,7 @@ from oduflow.locking import LockManager
 from oduflow.settings import Settings, TeamSettings
 from oduflow.web_ui import (
     _end_lingering_exec,
+    _ExecSession,
     _finish_cleanups,
     _pid_reporting_argv,
     _run_exec_pty,
@@ -187,8 +188,23 @@ def test_cleanup_leaves_an_exited_process_alone():
     assert _kills(container) == []
 
 
+def _close_after_exec_start(client, docker_client):
+    # The server accepts the WebSocket before looking up the container.
+    # Closing on accept can cancel that lookup before the server owns an
+    # exec socket. Exercise cleanup of an actual exec, still without its PID.
+    started = threading.Event()
+
+    def exec_start(*args, **kwargs):
+        started.set()
+        return docker_client.api.exec_start.return_value
+
+    docker_client.api.exec_start.side_effect = exec_start
+    with client.websocket_connect("/api/environments/main/terminal"):
+        assert started.wait(5)
+
+
 def test_terminal_closed_before_the_pid_line_still_ends_its_process(tmp_path):
-    """Opened and closed at once: the exec is still starting, and will run."""
+    """The exec has started, but has not reported its PID yet."""
     client = _client(tmp_path)
     docker_client, exec_end = _docker_client()
     scheduled = threading.Event()
@@ -200,8 +216,7 @@ def test_terminal_closed_before_the_pid_line_still_ends_its_process(tmp_path):
             side_effect=lambda *a: scheduled.set(),
         ) as end_exec,
     ):
-        with client.websocket_connect("/api/environments/main/terminal"):
-            pass
+        _close_after_exec_start(client, docker_client)
         assert not scheduled.wait(0.2)
         exec_end.sendall(b"42\r\n>>> ")
         assert scheduled.wait(5)
@@ -223,8 +238,7 @@ def test_terminal_closed_early_gives_up_on_a_pid_that_never_comes(tmp_path):
         patch("oduflow.web_ui._PID_LINE_WAIT", 0.05),
         patch("oduflow.web_ui._end_lingering_exec") as end_exec,
     ):
-        with client.websocket_connect("/api/environments/main/terminal"):
-            pass
+        _close_after_exec_start(client, docker_client)
         exec_end.settimeout(5)
         assert exec_end.recv(16) == b""  # the socket is closed all the same
     exec_end.close()
@@ -278,13 +292,24 @@ def test_relay_keeps_off_the_shared_default_executor(tmp_path):
         threads.append(threading.current_thread().name) or {"Id": "exec-1"}
     )
 
-    with patch("oduflow.docker_ops.client.get_client", return_value=docker_client):
+    original = _ExecSession.read_pid_line
+
+    def track_read(session):
+        threads.append(threading.current_thread().name)
+        return original(session)
+
+    with (
+        patch("oduflow.docker_ops.client.get_client", return_value=docker_client),
+        patch.object(_ExecSession, "read_pid_line", track_read),
+    ):
         with client.websocket_connect("/api/environments/main/terminal") as ws:
             exec_end.sendall(b"42\r\n>>> ")
             assert ws.receive_text() == ">>> "
     exec_end.close()
 
-    assert len(threads) == 1 and threads[0].startswith("oduflow-pty")
+    assert len(threads) == 2
+    assert threads[0].startswith("oduflow-relay-io")
+    assert threads[1].startswith("oduflow-pty")
 
 
 def test_interpreter_exit_waits_for_a_cleanup_under_way():

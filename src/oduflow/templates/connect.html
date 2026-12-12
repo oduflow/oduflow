@@ -100,7 +100,9 @@
       var form = document.getElementById('connect-form');
       if (!form) return;
       var button = form.querySelector('button');
+      var retry;
       function busy() {
+        clearTimeout(retry);
         button.disabled = true;
         button.textContent = form.dataset.busyLabel;
       }
@@ -112,7 +114,7 @@
       // hides the flag cannot be told from a person and continues as well.
       var delay = parseInt(form.dataset.autoMs, 10);
       if (!isNaN(delay) && !navigator.webdriver) {
-        setTimeout(function () { busy(); form.submit(); }, delay);
+        retry = setTimeout(function () { busy(); form.submit(); }, delay);
       }
     })();
   </script>

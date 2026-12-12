@@ -515,7 +515,9 @@ def test_http_request_to_odoo_probe_context(tmp_path, mode, verifies):
             "oduflow.docker_ops.env_ops.get_env_base_url",
             return_value=("https://main.dev.example.com", "main.dev.example.com"),
         ),
-        patch("urllib.request.urlopen", return_value=_https_response()) as mock_open,
+        patch(
+            "oduflow.url_safety.safe_urlopen", return_value=_https_response()
+        ) as mock_open,
     ):
         result = odoo_ops.http_request_to_odoo(settings, team, "main", "/web/health")
 

@@ -23,6 +23,18 @@ TEST_SETTINGS = Settings(
 )
 
 
+def _volume(name):
+    return MagicMock(
+        attrs={
+            "Labels": {
+                "oduflow.team": "1",
+                "oduflow.managed": "true",
+                "oduflow.volume": name,
+            }
+        }
+    )
+
+
 @pytest.fixture
 def mock_docker_client():
     with (
@@ -198,6 +210,8 @@ class TestInspectVolume:
             "Labels": {
                 "oduflow.volume": "redis-data",
                 "oduflow.description": "Redis cache",
+                "oduflow.managed": "true",
+                "oduflow.team": "1",
             },
         }
         mock_docker_client.volumes.get.return_value = vol
@@ -217,7 +231,7 @@ class TestInspectVolume:
 
 class TestDeleteVolume:
     def test_delete(self, mock_docker_client):
-        vol = MagicMock()
+        vol = _volume("redis-data")
         mock_docker_client.volumes.get.return_value = vol
         mock_docker_client.containers.list.return_value = []
 
@@ -232,7 +246,7 @@ class TestDeleteVolume:
             volume_ops.delete_volume(TEST_SETTINGS, TEST_TEAM, "nonexistent")
 
     def test_delete_in_use(self, mock_docker_client):
-        vol = MagicMock()
+        vol = _volume("redis-data")
         mock_docker_client.volumes.get.return_value = vol
 
         container = MagicMock()
@@ -293,7 +307,7 @@ class TestParseVolumeMounts:
 
 class TestResolveVolumeBinds:
     def test_resolve(self, mock_docker_client):
-        mock_docker_client.volumes.get.return_value = MagicMock()
+        mock_docker_client.volumes.get.return_value = _volume("mydata")
 
         mounts = [{"volume": "mydata", "mount_path": "/data", "mode": "rw"}]
         result = volume_ops.resolve_volume_binds(TEST_TEAM, mounts)
@@ -320,7 +334,11 @@ class TestResolveVolumeBinds:
         mock_docker_client.volumes.get.side_effect = _get
 
         mounts = [{"volume": "my-external-data", "mount_path": "/data", "mode": "ro"}]
-        result = volume_ops.resolve_volume_binds(TEST_TEAM, mounts)
+        with pytest.raises(NotFoundError):
+            volume_ops.resolve_volume_binds(TEST_TEAM, mounts)
+        result = volume_ops.resolve_volume_binds(
+            TeamSettings(team_id="1", allow_external_volumes=True), mounts
+        )
 
         assert "my-external-data" in result
         assert result["my-external-data"] == {"bind": "/data", "mode": "ro"}
@@ -351,7 +369,7 @@ class TestCreateServiceWithVolumes:
         mock_docker_client.networks.get.return_value = MagicMock()
         mock_docker_client.containers.get.side_effect = docker.errors.NotFound("nf")
         mock_docker_client.containers.run.return_value = MagicMock()
-        mock_docker_client.volumes.get.return_value = MagicMock()
+        mock_docker_client.volumes.get.return_value = _volume("redis-data")
 
         volumes = [{"volume": "redis-data", "mount_path": "/data", "mode": "rw"}]
         result = service_ops.create_service(

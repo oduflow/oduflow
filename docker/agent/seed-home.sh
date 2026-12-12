@@ -46,6 +46,9 @@ if [ "${SEED_GIT_CREDENTIALS:-0}" = 1 ]; then
     # back to the team store or into another environment.
     write_file "$HOME/.git-credentials" <&3
     git config --global credential.helper "store --file=$HOME/.git-credentials"
+elif [[ "$(git config --global --get credential.helper || true)" == "store --file=$HOME/.git-credentials" ]]; then
+    rm -f -- "$HOME/.git-credentials"
+    git config --global --unset credential.helper
 fi
 
 # --- 2. SSH deploy key -------------------------------------------------------
@@ -145,6 +148,8 @@ merge_json "$CLAUDE_CONFIG_DIR/settings.json" '
 # tokens, ADR 0028) and come from the web console as `codex -c` overrides +
 # the session's exec env. Agent Browser is local and credentialless.
 mkdir -p "$CODEX_HOME"
+# A previously seeded config may contain additional providers and MCP servers.
+if [[ ! -e "$CODEX_HOME/config.toml" ]]; then
 {
     echo "[features]"
     echo "experimental_use_rmcp_client = true"
@@ -154,6 +159,7 @@ mkdir -p "$CODEX_HOME"
     echo 'args = ["mcp", "--tools", "all"]'
     echo 'env_vars = ["AGENT_BROWSER_SESSION", "AGENT_BROWSER_EXECUTABLE_PATH"]'
 } | write_file "$CODEX_HOME/config.toml"
+fi
 
 # Current Codex releases require an explicit login to materialize auth.json;
 # merely inheriting OPENAI_API_KEY is not enough. Re-run only when the key

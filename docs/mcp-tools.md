@@ -1768,7 +1768,7 @@ filestore overlays. Fresh imports can run alongside environment operations.
 :   *bool · default `False`* — With no source, restore from the template's own files and refresh metadata and overlays. Requires explicit permission.
 
 `s3_endpoint`, `s3_access_key`, `s3_secret_key`, `s3_region`
-:   *str · default empty* — S3 source connection settings. Supply access and secret keys together. `s3_secret_key` also accepts `secret:<name>` to sign with an existing team secret; a raw value is stored as the team secret `s3-template-<template>` and the template records only the reference, so a re-sync needs no key. Credentials resolve most-explicit-first: these parameters, then the secret remembered for this template, then matching `[backup]` settings, then anonymous access. The key is required again when the endpoint or access key changes.
+:   *str · default empty* — S3 source connection settings. Supply access and secret keys together. `s3_secret_key` also accepts `secret:<name>` to sign with an existing team secret; a raw value is stored as the team secret `s3-template-<template>` and the template records only the reference, so a re-sync needs no key. Credentials resolve most-explicit-first: these parameters, then the secret remembered for this template, then matching `[backup]` settings on a single-team server, then anonymous access. The key is required again when the endpoint or access key changes.
 
 **Use it when**
 
@@ -1807,7 +1807,8 @@ Lock: team + template. Destructive when `reset_env_changes=True`.
 ### `attach_filestore`
 
 Attach or replace a template's filestore from a directory, an archive, or a
-remote rsync source.
+remote rsync source. All sources require local CLI or stdio MCP. Only
+trusted local clients should have access to host files and SSH credentials.
 
 Archive and directory sources are normalized to the Odoo filestore layout
 (`XX/<sha1>`). Live environments' changes are preserved by default.
@@ -1821,7 +1822,7 @@ Lock: template throughout; the team lock only for the remount-and-swap, so stagi
 :   *str · required* — Template profile to attach the filestore to.
 
 `source`
-:   *str · required* — A local directory or archive (local CLI or stdio MCP only), an `rsync://` URL, or an SSH-style rsync source such as `user@host:/path`. Use stdio MCP only with trusted local clients: file access uses the Oduflow process's host permissions, not the team's token.
+:   *str · required* — A local directory or archive, an `rsync://` URL, or an SSH-style rsync source such as `user@host:/path`.
 
 `reset_env_changes`
 :   *bool · default `False`* — Discard environments' filestore deltas (destructive).
@@ -2062,7 +2063,9 @@ Retrieve recent logs from a managed service container.
 
 ### `run_service_command`
 
-Execute a shell command inside a service container. The command runs through
+Execute a command inside a service container for up to one hour. The image
+must provide `timeout` with the `-k` option, including for `shell=false`.
+By default the command runs through
 `sh -c`, so pipes, redirections and `&&` work as written.
 
 Lock: service.
@@ -3055,7 +3058,7 @@ prod_purge_hours` after deletion (`0` = keep forever, the default), and
 The name stays taken while leftovers are kept: `create_production` refuses it
 until they are purged.
 
-Lock: production. Destructive.
+Lock: production, plus the team backup store when purging snapshots. Destructive.
 { .odu-tool-meta }
 
 **Parameters**
@@ -3064,10 +3067,13 @@ Lock: production. Destructive.
 :   *str · required* — The production name.
 
 `confirm`
-:   *str · required in practice* — Must equal the production name (safety check).
+:   *str · required in practice* — Use the production name for ordinary deletion or `PURGE-BACKUPS/<name>` with `purge_backups=true`.
 
 `drop_database`
 :   *bool · default `False`* — Also drop the database and delete the workspace.
+
+`purge_backups`
+:   *bool · default `False`* — Remove all S3 snapshots under this production name before deleting it. A partial failure leaves the production registered for retry. Cluster-wide WAL-G backups remain available. See [Deleting a production](production.md#deleting-a-production).
 
 **Use it when**
 
@@ -3318,9 +3324,9 @@ filestore chunk store immediately. This also runs weekly on schedule (Sunday
 04:30, server-local); see [Schedule and retention](production.md#schedule-and-retention)
 for how `keep` pairs are interpreted.
 
-Pruning uses safe two-step fossil collection: chunks are only permanently
-deleted on a *later* prune, after every production has produced a newer
-revision.
+Pruning retains unreferenced chunks as fossils for at least one hour.
+A later prune checks the references again while holding the backup lock
+before permanently deleting the unused chunks.
 
 Lock: backup store.
 { .odu-tool-meta }

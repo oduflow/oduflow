@@ -236,7 +236,10 @@ def test_cleanup_orphans_excludes_productions(tmp_path):
     os.makedirs(os.path.join(team.workspaces_dir, "prod-erp"))
     os.makedirs(os.path.join(team.workspaces_dir, "feature-x"))
 
-    db_rows = ["oduflow_1_prod-erp", "oduflow_1_feature-x"]
+    db_rows = [
+        "oduflow_1_prod-erp|oduflow_team_1|u_1_prod-erp",
+        "oduflow_1_feature-x|oduflow_team_1|u_1_feature-x",
+    ]
     role_rows = ["u_1_prod-erp", "u_1_feature-x"]
     registry = {"prod-erp": {"web": 8069}, "feature-x": {"web": 8070}}
 
@@ -261,6 +264,37 @@ def test_cleanup_orphans_excludes_productions(tmp_path):
     assert "feature-x" in result["orphan_workspaces"]
     assert "feature-x" in result["orphan_ports"]
     assert "u_1_feature-x" in result["orphan_roles"]
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_cleanup_keeps_ambiguous_names_and_foreign_databases(tmp_path, dry_run):
+    team, settings = _team_and_settings(tmp_path)
+    # A legacy, already-loaded configuration. New config rejects this pair.
+    settings.teams["1_x"] = TeamSettings(team_id="1_x")
+    db_rows = [
+        "oduflow_1_x_main|oduflow_team_1|u_1_x_main",
+        "oduflow_1_misplaced|oduflow_team_2|u_1_old",
+        "oduflow_1_wrong_owner|oduflow_team_1|u_2_main",
+        "oduflow_1_legacy|pg_default|" + settings.db_user,
+        "oduflow_1_dev|oduflow_team_1|u_1_dev",
+    ]
+    roles = ["u_1_x_main", "u_1_old", "u_1_dev", "u_2_main"]
+    with (
+        patch.object(system_ops, "get_client", return_value=_FakeClient()),
+        patch.object(
+            system_ops, "_exec_sql", side_effect=_exec_sql_router(db_rows, roles)
+        ) as sql,
+        patch.object(system_ops, "_drop_pg_role") as drop,
+    ):
+        result = system_ops.cleanup_orphans(settings, team, dry_run=dry_run)
+    assert result["orphan_databases"] == ["oduflow_1_legacy", "oduflow_1_dev"]
+    assert result["orphan_roles"] == ["u_1_dev"]
+    if not dry_run:
+        drop.assert_called_once_with(sql.call_args.args[0], settings, "u_1_dev")
+        assert all(
+            "misplaced" not in c.args[2] and "x_main" not in c.args[2]
+            for c in sql.call_args_list
+        )
 
 
 def test_cleanup_orphans_never_rmtrees_production_workspace(tmp_path):
@@ -492,3 +526,17 @@ def test_run_cleanup_prints_stale_build_jobs(tmp_path, capsys):
     output = capsys.readouterr().out
     assert "Image build jobs (1):\n    - bld-0123456789ab" in output
     assert "1 resource(s) would be removed." in output
+
+
+@pytest.mark.parametrize("flags", [("--dry-run", "--force"), ("--force", "--dry-run")])
+def test_cleanup_rejects_conflicting_modes(monkeypatch, flags, capsys):
+    monkeypatch.setattr("sys.argv", ["oduflow", "--no-telemetry", "cleanup", *flags])
+    with (
+        patch.object(system_ops, "cleanup_orphans") as cleanup,
+        pytest.raises(SystemExit) as exc,
+    ):
+        server.main()
+    assert exc.value.code == 2
+    cleanup.assert_not_called()
+    diagnostic = capsys.readouterr().err
+    assert "--dry-run" in diagnostic and "--force" in diagnostic

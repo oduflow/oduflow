@@ -443,7 +443,9 @@ def test_one_failing_database_does_not_stop_the_others(tmp_path):
 
 def test_startup_checks_both_clusters_and_survives_a_failure(tmp_path):
     settings, _team = _settings(tmp_path)
-    client = MagicMock()
+    dev = _Cluster(failures={"REVOKE ALL": "permission denied"})
+    prod = _Cluster()
+    client = _client(oduflow_db=dev, oduflow_prod_db=prod)
     with patch.object(
         system_ops,
         "restrict_managed_databases",
@@ -452,6 +454,21 @@ def test_startup_checks_both_clusters_and_survives_a_failure(tmp_path):
         system_ops._restrict_cluster_databases(client, settings, DEV)
         system_ops._restrict_cluster_databases(client, settings, PROD)
 
+    assert dev.sql() == prod.sql()
+    [sql] = prod.sql("postgres")
+    assert "REVOKE ALL ON DATABASE template1, postgres FROM PUBLIC;" in sql
+    assert "REVOKE CREATE ON SCHEMA public FROM PUBLIC;" in sql
+    assert "REVOKE EXECUTE ON FUNCTION pg_catalog.lo_create(oid)" in sql
+    assert "pg_catalog.lo_creat(integer)" in sql
+    assert "pg_catalog.lo_from_bytea(oid, bytea)" in sql
+    # The stock Odoo image and Odoo itself check postgres on startup. Only
+    # Odoo logins for managed databases need an explicit CONNECT on upgrade.
+    assert "starts_with(r.rolname, 'u_')" in sql
+    assert "NOT starts_with(d.datname, 'oduflow_service_')" in sql
+    assert "d.datdba = r.oid" in sql
+    assert "a.grantee = r.oid" in sql
+    assert sql.count("GRANT") == 1
+    assert "GRANT CONNECT ON DATABASE postgres TO %I" in sql
     assert [call.kwargs for call in restrict.call_args_list] == [
         {"container_name": DEV},
         {"container_name": PROD},

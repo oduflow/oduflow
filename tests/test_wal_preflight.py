@@ -114,6 +114,7 @@ def test_provisioning_propagates_preflight_failure(settings):
         patch.object(walg, "write_walg_config"),
         patch.object(walg, "apply_walg_config_ownership"),
         patch.object(system_ops, "_ensure_prod_pg_container"),
+        patch.object(system_ops, "restrict_maintenance_databases"),
         patch.object(system_ops, "_wait_pg_ready"),
         patch.object(system_ops, "_reconcile_pg_hba"),
         patch.object(
@@ -163,6 +164,8 @@ def _run_sample_script(pgdata):
 
 
 def test_sampling_survives_segments_vanishing_mid_scan(tmp_path):
+    if subprocess.run(["df", "-B1", str(tmp_path)], capture_output=True).returncode:
+        pytest.skip("The PostgreSQL image provides GNU df -B1")
     # The archiver recycles segments and .ready files while we walk them, so a
     # strict find would fail the sample and block every production operation.
     wal_dir = tmp_path / "pg_wal"

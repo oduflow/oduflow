@@ -12,8 +12,8 @@ import tempfile
 
 import pytest
 from starlette.applications import Starlette
-from starlette.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
+from ui_client import SessionClient as TestClient
 
 from oduflow import env_share, ui_scope, web_ui
 from oduflow.locking import LockManager
@@ -476,3 +476,61 @@ def test_shared_links_remain_scoped_without_otp_after_enrollment_and_reset(
     ui_totp.reset(settings, team)
     assert existing.get(f"/env/{_ENV}").status_code == 200
     assert existing.get("/api/license").status_code == 403
+
+
+def test_share_session_ignores_container_selector_and_bounds_logs(app, monkeypatch):
+    calls = []
+
+    def logs(settings, branch, *, n_lines, container_name, team):
+        calls.append((n_lines, container_name))
+        return "from environment"
+
+    monkeypatch.setattr(web_ui, "get_environment_logs", logs)
+    visitor = _visitor(app, _share_url(app))
+    for n in ("-10", "200000", "invalid"):
+        response = visitor.get(f"/api/environments/{_ENV}/logs?container=sibling&n={n}")
+        assert response.status_code == 200
+    assert calls == [(1, ""), (2000, ""), (200, "")]
+
+
+def test_share_exchange_does_not_clear_failed_login_counter(app):
+    url = _share_url(app)
+    for _ in range(9):
+        assert (
+            TestClient(app).post("/login", data={"password": "bad"}).status_code == 401
+        )
+    _visitor(app, url)
+    assert TestClient(app).post("/login", data={"password": "bad"}).status_code == 401
+    assert TestClient(app).post("/login", data={"password": _PW}).status_code == 429
+
+
+def test_terminal_capacity_is_shared_by_visitors_and_released_on_close(
+    app, monkeypatch
+):
+    from contextlib import ExitStack
+    from unittest.mock import MagicMock
+
+    docker_client = MagicMock()
+    docker_client.containers.get.return_value.status = "running"
+    monkeypatch.setattr("oduflow.docker_ops.client.get_client", lambda: docker_client)
+
+    async def hold(ws, *_):
+        await ws.send_text("ready")
+        await ws.receive()
+
+    monkeypatch.setattr(web_ui, "_run_exec_pty", hold)
+    url = _share_url(app)
+    visitor, other = _visitor(app, url), _visitor(app, url)
+    endpoint = f"/api/environments/{_ENV}/terminal"
+    with ExitStack() as stack:
+        for _ in range(4):
+            ws = stack.enter_context(visitor.websocket_connect(endpoint))
+            assert ws.receive_text() == "ready"
+        with pytest.raises(WebSocketDisconnect) as error:
+            with other.websocket_connect(endpoint):
+                pytest.fail("a shared visitor cannot reserve a fifth terminal")
+        assert error.value.code == 1013
+        with _operator(app).websocket_connect(endpoint) as ws:
+            assert ws.receive_text() == "ready"
+    with other.websocket_connect(endpoint) as ws:
+        assert ws.receive_text() == "ready"

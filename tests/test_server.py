@@ -1000,6 +1000,18 @@ class TestListEnvironmentsTool:
 
 
 class TestAgentInstructionsTool:
+    @patch("oduflow.scoped_access.scoped_env_from_request", return_value="own")
+    @patch("oduflow.docker_ops.env_ops.list_environments")
+    def test_scoped_guide_omits_sibling_and_lifecycle_steps(self, mock_list, _scope):
+        mock_list.return_value = [
+            {"env_name": "other", "local_path": "/private/other"},
+            {"env_name": "own", "local_path": None},
+        ]
+        guide = _call_tool("get_agent_instructions")
+        assert "pull_and_apply" in guide and "push" in guide
+        assert "/private/other" not in guide
+        assert "create_environment" not in guide
+
     def test_bundled_guide_is_compact_and_workflow_focused(self):
         import oduflow.server
 
@@ -2596,6 +2608,64 @@ class TestTemplateLocks:
         mock_import.assert_called_once()
 
     @patch("oduflow.docker_ops.system_ops.import_template")
+    def test_overwrite_stages_while_team_busy_but_cannot_publish(self, mock_import):
+        def import_backend(*args, lock, **kwargs):
+            with lock():
+                pytest.fail("published during an environment operation")
+
+        mock_import.side_effect = import_backend
+        locks = self._locks()
+        with (
+            locks.env_lock("env", "1"),
+            patch("oduflow.server.ATTACH_SWAP_LOCK_TIMEOUT", 0.1),
+            pytest.raises(ToolError),
+        ):
+            _get_tool_fn("import_template")(
+                source="s3://bucket/x", template_name="x", overwrite=True
+            )
+        mock_import.assert_called_once()
+
+    @patch("oduflow.docker_ops.system_ops.import_template")
+    def test_overwrite_waits_out_a_busy_team_before_publishing(self, mock_import):
+        """A staged replacement waits for a running environment operation
+        instead of discarding a download it has already paid for."""
+        import threading
+        import time
+
+        locks = self._locks()
+        locks.acquire_env("main", team_id="1", operation="restart_environment")
+        published = []
+
+        def release_late():
+            time.sleep(0.3)
+            locks.release_env("main")
+
+        def import_backend(*args, lock, **kwargs):
+            waiter = threading.Thread(target=release_late)
+            waiter.start()
+            with lock():
+                published.append(True)
+            waiter.join(2)
+            return {
+                "template_name": "x",
+                "source_url": "s3://bucket/x",
+                "source_db": "",
+                "odoo_version": "19.0",
+                "odoo_image": "odoo:19.0",
+                "template_db": "db",
+                "includes_filestore": False,
+                "zip_size_mb": 1.0,
+                "restore_seconds": 1.0,
+            }
+
+        mock_import.side_effect = import_backend
+        with patch("oduflow.server.ATTACH_SWAP_LOCK_TIMEOUT", 5.0):
+            _get_tool_fn("import_template")(
+                source="s3://bucket/x", template_name="x", overwrite=True
+            )
+        assert published == [True]
+
+    @patch("oduflow.docker_ops.system_ops.import_template")
     def test_import_waits_for_the_same_template(self, mock_import):
         from oduflow.locking import template_lock_key
 
@@ -2847,6 +2917,44 @@ class TestProductionBackupLocks:
     @staticmethod
     def _prod_settings():
         return replace(TEST_SETTINGS, prod_enabled=True)
+
+    def test_delete_requires_explicit_purge_confirmation_and_a_successful_purge(self):
+        import oduflow.server
+        from oduflow.errors import PrerequisiteNotMetError
+        from oduflow.locking import prod_backups_lock_key
+
+        delete = _get_tool_fn("delete_production")
+        with (
+            patch.object(oduflow.server, "_settings", self._prod_settings()),
+            patch(
+                "oduflow.docker_ops.production_ops.delete_production",
+                return_value={"kept": [], "warnings": []},
+            ) as remove,
+            patch("oduflow.backup_ops.purge_production_backups") as purge,
+        ):
+            delete(name="erp", confirm="erp")
+            purge.assert_not_called()
+            remove.assert_called_once()
+            remove.reset_mock()
+            with pytest.raises(ToolError, match="PURGE-BACKUPS"):
+                delete(name="erp", confirm="erp", purge_backups=True)
+            purge.assert_not_called()
+
+            request = dict(name="erp", confirm="PURGE-BACKUPS/erp", purge_backups=True)
+            with oduflow.server._locks.env_lock(
+                prod_backups_lock_key("1"), operation="snapshot_production"
+            ):
+                with pytest.raises(ToolError, match="snapshot_production"):
+                    delete(**request)
+            purge.assert_not_called()
+            purge.side_effect = PrerequisiteNotMetError("purge incomplete")
+            with pytest.raises(ToolError, match="purge incomplete"):
+                delete(**request)
+            remove.assert_not_called()
+            purge.side_effect = None
+            purge.return_value = 2
+            assert "Purged 2 snapshots" in delete(**request)
+            remove.assert_called_once()
 
     def test_prune_waits_for_a_running_snapshot(self):
         import oduflow.server

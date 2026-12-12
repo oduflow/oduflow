@@ -87,6 +87,15 @@ abstractions: **presets** (reusable named configs) and **named Docker volumes**
   [[0005-web-dashboard-and-rest-api]] dashboard, reinforcing the
   visualization-first split: agents wire services up, humans watch and intervene.
 
+## Evolution
+
+Service controls are delegated to teams, so host networking, additional
+capabilities, privileged mode and external volume mounts now need explicit
+operator permission per team. Presets preserve the requested configuration,
+while restores and updates recheck current permissions. Service replacement
+keeps the previous container until the new one starts to preserve recovery
+options after a Docker startup failure. See [[0027-hard-tenant-isolation]].
+
 ## History
 
 - `cbab215` (2026-02-11) — service container management: `service_ops` CRUD, MCP

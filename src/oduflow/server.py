@@ -52,6 +52,7 @@ from oduflow import (
 )
 from oduflow import settings as settings_module
 from oduflow.docker_ops import (
+    bounded,
     env_ops,
     odoo_ops,
     odoo_rpc,
@@ -247,6 +248,8 @@ def _resolve_team(ctx: Context | None) -> TeamSettings:
         team_id = team_id_for_client_id(team_id, settings.teams)
     if team_id and team_id in settings.teams:
         return settings.teams[team_id]
+    if access_token is not None:
+        raise NotFoundError("The token does not identify a configured team.")
     # 2. Hostname-based: match Host header against team hostnames
     try:
         request = get_http_request()
@@ -349,7 +352,8 @@ def _cache_output(
             output,
             source_tool=source_tool,
             source_args=source_args,
-            team_id=_resolve_team(None).team_id if production else "",
+            team_id=_resolve_team(None).team_id,
+            env_name=_output_environment.get(),
             production=production,
         )
     except (OSError, sqlite3.Error):
@@ -443,6 +447,13 @@ P = ParamSpec("P")
 R = TypeVar("R")
 
 
+_output_environment: ContextVar[str] = ContextVar("output_environment", default="")
+_tool_slots = threading.BoundedSemaphore(32)
+_team_slots: dict[str, threading.BoundedSemaphore] = {}
+_team_io_slots: dict[str, threading.BoundedSemaphore] = {}
+_team_slots_lock = threading.Lock()
+
+
 def handle_errors(fn: Callable[P, R]) -> Callable[P, Awaitable[R]]:
     @functools.wraps(fn)
     async def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
@@ -489,7 +500,41 @@ def handle_errors(fn: Callable[P, R]) -> Callable[P, Awaitable[R]]:
                     )
                     raise ToolError(branding.rebrand(str(e)))
 
-        return await anyio.to_thread.run_sync(_run)
+        try:
+            team_id = _resolve_team(None).team_id if get_access_token() else "<local>"
+        except FlowError as exc:
+            raise ToolError(str(exc)) from exc
+        with _team_slots_lock:
+            if team_id not in _team_slots:
+                _team_slots[team_id] = threading.BoundedSemaphore(8)
+            slots = _team_slots[team_id]
+            if team_id not in _team_io_slots:
+                _team_io_slots[team_id] = threading.BoundedSemaphore(8)
+            io_slots = _team_io_slots[team_id]
+        if not slots.acquire(blocking=False):
+            raise ToolError("Team tool concurrency limit reached. Try again later.")
+        try:
+            if not _tool_slots.acquire(blocking=False):
+                raise ToolError(
+                    "Server tool concurrency limit reached. Try again later."
+                )
+            try:
+                bound = inspect.signature(fn).bind_partial(*args, **kwargs)
+                token = _output_environment.set(
+                    str(bound.arguments.get("env_name") or "")
+                )
+                io_token = bounded.team_io.set(io_slots)
+                try:
+                    return await anyio.to_thread.run_sync(
+                        _run, limiter=anyio.CapacityLimiter(1)
+                    )
+                finally:
+                    bounded.team_io.reset(io_token)
+                    _output_environment.reset(token)
+            finally:
+                _tool_slots.release()
+        finally:
+            slots.release()
 
     return wrapper
 
@@ -519,7 +564,7 @@ def with_env_lock(fn: Callable[P, R]) -> Callable[P, R]:
                 pass  # activity tracking is best-effort
             return fn(*args, **kwargs)
         finally:
-            _locks.release_env(env_name)
+            _locks.release_env(env_name, team.team_id)
 
     return wrapper
 
@@ -740,6 +785,7 @@ def setup_repo_auth(
             verify_repo_url=repo_url,
             cred_file=team.git_credentials_file(),
         )
+        env_ops.refresh_agent_credentials(_get_settings(), team)
         return (
             f"Repository authentication configured.\n"
             f"Host: {result['host']}\n"
@@ -753,6 +799,7 @@ def setup_repo_auth(
             "Pass token (and repo_url or host), or a repo_url with inline credentials."
         )
     result = git_ops.setup_repo_auth(repo_url, cred_file=team.git_credentials_file())
+    env_ops.refresh_agent_credentials(_get_settings(), team)
     return (
         f"Repository authentication configured.\n"
         f"Host: {result['host']}\n"
@@ -1459,7 +1506,7 @@ def create_environment(
             lines.append(reminder)
         return "\n".join(lines)
     finally:
-        _locks.release_env(resolved_env_name)
+        _locks.release_env(resolved_env_name, team.team_id)
 
 
 @mcp.tool()
@@ -1748,7 +1795,7 @@ def import_template(
       efficient for very large databases and filestores (parallel downloads,
       resume, no archiving on the source). Credentials: s3_* args if given,
       else the secret remembered for this template, else the [backup]
-      settings when the bucket matches, else anonymous.
+      settings on single-team servers when the bucket matches, else anonymous.
     - "s3://bucket/path/backup.zip": a single Odoo backup archive already in
       the bucket. Fetched whole whenever it changes and its filestore
       replaces the template's wholesale, so prefer the prefix layout for a
@@ -1775,34 +1822,37 @@ def import_template(
         overwrite: s3/local only: incrementally re-sync an EXISTING template — only changed files are fetched, an unchanged dump skips the DB reload. Requires explicit user permission: it replaces the template's current data.
         refresh: Reload the template DB from files already in the template directory (no source). Requires explicit user permission: it rebuilds the template database.
         s3_endpoint: s3 only: custom S3 endpoint URL (MinIO etc.); empty = AWS S3 or the configured [backup] endpoint.
-        s3_access_key: s3 only: access key for the source bucket (with s3_secret_key); empty = the key remembered for this template, else [backup] credentials or anonymous.
+        s3_access_key: s3 only: access key for the source bucket (with s3_secret_key); empty = the key remembered for this template, else single-team [backup] credentials or anonymous.
         s3_secret_key: s3 only: secret key paired with s3_access_key, or "secret:<name>" to sign with an existing team secret. A raw value is stored as the team secret "s3-template-<template>" and the template records only the reference, so re-syncing needs no key. Leave empty to reuse it; required again when the endpoint or access key changes.
         s3_region: s3 only: region of the source bucket.
     """
     settings = _get_settings()
     team = _resolve_team(ctx)
     # Replacement imports mutate lower layers under existing environments.
-    guard = (
-        _locks.team_lock(team.team_id, operation="import_template")
-        if overwrite or refresh
-        else contextlib.nullcontext()
+    result = system_ops.import_template(
+        settings,
+        team,
+        source=source,
+        master_pwd=master_pwd,
+        db_name=db_name,
+        template_name=template_name,
+        without_filestore=without_filestore,
+        overwrite=overwrite,
+        refresh=refresh,
+        lock=lambda: (
+            # Wait for running environment operations rather than discarding
+            # a fully staged download.
+            _locks.team_lock_blocking(
+                team.team_id, ATTACH_SWAP_LOCK_TIMEOUT, operation="import_template"
+            )
+            if overwrite or refresh
+            else contextlib.nullcontext()
+        ),
+        s3_endpoint=s3_endpoint,
+        s3_access_key=s3_access_key,
+        s3_secret_key=s3_secret_key,
+        s3_region=s3_region,
     )
-    with guard:
-        result = system_ops.import_template(
-            settings,
-            team,
-            source=source,
-            master_pwd=master_pwd,
-            db_name=db_name,
-            template_name=template_name,
-            without_filestore=without_filestore,
-            overwrite=overwrite,
-            refresh=refresh,
-            s3_endpoint=s3_endpoint,
-            s3_access_key=s3_access_key,
-            s3_secret_key=s3_secret_key,
-            s3_region=s3_region,
-        )
     return _format_template_import_result(result)
 
 
@@ -1875,6 +1925,7 @@ def attach_filestore(
 ) -> str:
     """
     Attach or replace a template filestore from a directory, rsync/ssh source, or archive.
+    Requires local CLI or stdio transport.
 
     The source may be a local directory, a local .zip/.tar/.tar.gz archive, an
     rsync:// URL, or an SSH-style rsync source such as user@host:/path. Archive
@@ -1990,8 +2041,34 @@ def get_agent_instructions(ctx: Context | None = None) -> str:
                 return _mode_preface() + bundled.read_text(encoding="utf-8")
         return "Agent skill not found."
 
+    from oduflow.scoped_access import scoped_env_from_request
+
     team = _resolve_team(ctx)
-    guide = _guide_body()
+    scoped_env = scoped_env_from_request()
+    if scoped_env:
+        # The full workflow and any customized team preface describe resources
+        # and actions outside the scoped endpoint. Use just the current target.
+        try:
+            envs = env_ops.list_environments(_get_settings(), team)
+        except Exception:
+            envs = []
+        current = next((e for e in envs if e.get("env_name") == scoped_env), None)
+        delivery = "Check `get_environment_info` for the delivery mode."
+        if current is not None:
+            delivery = (
+                "Edit the mounted checkout directly. No push is required."
+                if current.get("local_path")
+                else "Commit and push your edits to the environment's branch."
+            )
+        guide = (
+            f"## Scoped development in {scoped_env}\n\n{delivery} "
+            "Use `get_odoo_development_guide` for this Odoo version. "
+            "Call `pull_and_apply` with the explicit action required by your change. "
+            "Verify with `run_odoo_tests` and `get_environment_logs`. "
+            "The endpoint supplies the environment name. Ask the operator for lifecycle changes."
+        )
+    else:
+        guide = _guide_body()
     # The feedback section ships nowhere on disk — it exists only while
     # submit_agent_feedback is actually published (the undocumented [server]
     # agent_feedback option, withheld under white label). Read that published
@@ -2561,7 +2638,7 @@ def update_environment(
         )
     finally:
         if rename_to:
-            _locks.release_env(rename_to)
+            _locks.release_env(rename_to, team.team_id)
     renamed_from = result.get("renamed_from") or ""
     final_env_name = str(result.get("env_name") or env_name)
     if result.get("exit_code"):
@@ -2944,7 +3021,7 @@ def switch_branch(
         )
     finally:
         if rename_to:
-            _locks.release_env(rename_to)
+            _locks.release_env(rename_to, team.team_id)
     action = result["action"]
     warnings = result.get("warnings") or []
 
@@ -3024,7 +3101,7 @@ def read_output(
     - "tail": Return last 100 lines.
 
     Args:
-        output_id: The cached output ID (e.g. "a3f7c012"), returned by the original tool.
+        output_id: The cached output ID (e.g. "a3f7c012bb1205ff3158043fd487be30"), returned by the original tool.
         mode: Read mode — "lines", "errors", "grep", "info", "tail".
         start: First line number to return (1-indexed, default 1). Used with mode="lines" and "grep".
         end: Last line number to return (0 = start+200 for "lines", all results for "grep").
@@ -3039,6 +3116,13 @@ def read_output(
     from oduflow.production_access import check_cached_output_access
 
     check_cached_output_access(cached.production, cached.team_id)
+    from oduflow.scoped_access import env_from_access_token, scoped_env_from_request
+
+    scope = env_from_access_token() or scoped_env_from_request()
+    if cached.team_id != _resolve_team(ctx).team_id or (
+        scope and cached.env_name != scope
+    ):
+        raise ToolError("Cached output belongs to a different access scope.")
     lines = cached.lines
     total = cached.total_lines
 
@@ -3751,7 +3835,9 @@ def export_module_translations(
                 f"Host path: {local_path}  (temporary; removed when this process stops)"
             )
     else:
-        token = artifact_tokens.issue(str(result["filename"]), content)
+        token = artifact_tokens.issue(
+            str(result["filename"]), content, team_id=team.team_id
+        )
         url = _artifact_url(settings, team, token)
         assert url is not None
         lines.append(f"Download:  {url}  (one-time, expires in 10 minutes)")
@@ -5657,7 +5743,12 @@ def get_service_logs(name: str, n_lines: int = 100, ctx: Context | None = None) 
     output = service_ops.get_service_logs(
         _get_settings(), _resolve_team(ctx), name, n_lines
     )
-    return f"Recent logs for service '{name}':\n\n{_ANSI_RE.sub('', output)}"
+    return _maybe_cache(
+        _ANSI_RE.sub("", output),
+        f"Recent logs for service '{name}':",
+        "get_service_logs",
+        f"service={name}",
+    )
 
 
 @mcp.tool()
@@ -5671,7 +5762,8 @@ def run_service_command(
     ctx: Context | None = None,
 ) -> str:
     """
-    Execute an arbitrary shell command inside a managed auxiliary service container.
+    Execute a command inside a managed auxiliary service for up to one hour.
+    The image must provide timeout with the -k option, even with shell=False.
 
     The command runs through `sh -c`, so pipes, redirections and `&&` work as written.
 
@@ -6250,7 +6342,20 @@ def list_productions(ctx: Context | None = None) -> str:
         return "No productions found. Use create_production to provision one."
     import json as _json
 
-    return _json.dumps(prods, indent=2)
+    return _json.dumps(
+        [
+            {
+                **prod,
+                "last_deploy": production_ops.strip_deploy_output(
+                    [prod["last_deploy"]]
+                )[0],
+            }
+            if prod.get("last_deploy")
+            else prod
+            for prod in prods
+        ],
+        indent=2,
+    )
 
 
 @mcp.tool()
@@ -6884,7 +6989,7 @@ def prune_production_backups(ctx: Context | None = None) -> str:
     Apply the retention policy ([backup] keep) to the team's snapshots and
     filestore chunk store now (runs weekly on schedule anyway). Uses safe
     two-step fossil collection — chunks are only permanently deleted on a
-    later prune after every production has produced a newer revision.
+    later prune after a complete reference check and at least one hour.
     """
     from oduflow import backup_ops
 
@@ -6904,6 +7009,7 @@ def delete_production(
     name: str,
     confirm: str = "",
     drop_database: bool = False,
+    purge_backups: bool = False,
     ctx: Context | None = None,
 ) -> str:
     """
@@ -6918,19 +7024,32 @@ def delete_production(
 
     Args:
         name: The production name.
-        confirm: Must equal the production name (safety check).
+        confirm: The production name, or PURGE-BACKUPS/<name> when purging snapshots.
         drop_database: Also drop the database and delete the workspace.
+        purge_backups: Permanently remove all snapshots for this name before
+            deleting the production. Shared WAL-G archives are retained.
+            If purging fails, the production remains registered for retry.
     """
-    if confirm != name:
+    expected = f"PURGE-BACKUPS/{name}" if purge_backups else name
+    if confirm != expected:
         raise ToolError(
-            f'Confirmation failed: pass confirm="{name}" to delete this production.'
+            f'Confirmation failed: pass confirm="{expected}" to delete this production.'
         )
     settings = _get_settings()
     team = _resolve_team(ctx)
+    if purge_backups:
+        from oduflow import backup_ops
+
+        with _locks.env_lock(
+            prod_backups_lock_key(team.team_id), operation="purge production backups"
+        ):
+            purged = backup_ops.purge_production_backups(settings, team, name)
     result = production_ops.delete_production(
         settings, team, name, drop_database=drop_database
     )
     lines = [f"Production '{name}' deleted."]
+    if purge_backups:
+        lines.append(f"Purged {purged} snapshots. Cluster WAL-G backups retained.")
     if result["kept"]:
         lines.append(
             "Kept (pass drop_database=true to remove): " + ", ".join(result["kept"])
@@ -7563,13 +7682,18 @@ def _run_retune_postgres(
     pg_restart: list[str] = []
     odoo_restart: list[str] = []
 
-    def _backup(path: pathlib.Path) -> None:
+    from oduflow.fsutil import atomic_write_private_text
+
+    def _backup(path: pathlib.Path, *, private: bool = False) -> None:
         backup = pathlib.Path(f"{path}.bak-{stamp}")
         suffix = 1
         while backup.exists():
             backup = pathlib.Path(f"{path}.bak-{stamp}-{suffix}")
             suffix += 1
-        shutil.copy2(path, backup)
+        if private:
+            atomic_write_private_text(str(backup), path.read_text(encoding="utf-8"))
+        else:
+            shutil.copy2(path, backup)
         print(f"Backup: {backup}")
 
     client = get_client() if changed_odoo else None
@@ -7586,11 +7710,9 @@ def _run_retune_postgres(
         assert client is not None
         path.parent.mkdir(parents=True, exist_ok=True)
         if existing is not None:
-            _backup(path)
-        path.write_text(candidate, encoding="utf-8")
-        # Same owner-only mode _build_prod_odoo_conf writes: this conf may
-        # carry admin_passwd. _backup copies the mode along with the bytes.
-        path.chmod(0o600)
+            _backup(path, private=True)
+
+        atomic_write_private_text(str(path), candidate)
         print(f"Updated: {path}")
         staged_container = production_ops.stage_prod_odoo_conf(
             client, settings, team, name, str(path)
@@ -7995,8 +8117,8 @@ def _run_delete_template(
     )
 
 
-# Replacement imports mutate lower layers under existing environments.
-@_cli_template_lock(lambda a: bool(a["overwrite"] or a["refresh"]))
+# Replacement imports take the team lock only around publishing, via lock= below.
+@_cli_template_lock(lambda a: False)
 def _run_import_template(
     settings: Settings,
     team: TeamSettings,
@@ -8022,6 +8144,13 @@ def _run_import_template(
         without_filestore=without_filestore,
         overwrite=overwrite,
         refresh=refresh,
+        lock=lambda: (
+            _cli_locks(settings).team_lock_blocking(
+                team.team_id, ATTACH_SWAP_LOCK_TIMEOUT, operation="import_template"
+            )
+            if overwrite or refresh
+            else contextlib.nullcontext()
+        ),
         s3_endpoint=s3_endpoint,
         s3_access_key=s3_access_key,
         s3_secret_key=s3_secret_key,
@@ -8228,6 +8357,9 @@ def _run_restore_cluster(settings: Settings, target_time: str, confirm: str) -> 
         f"(remove manually after verifying). Restarted productions: "
         f"{', '.join(result['restarted']) or 'none'}."
     )
+    for field in ("failed", "unhealthy"):
+        if result.get(field):
+            print(f"Productions {field}: {', '.join(result[field])}.", file=sys.stderr)
 
 
 def _run_wal(settings: Settings, action: str, confirm: str) -> None:
@@ -8891,13 +9023,14 @@ def _run_cli() -> None:
             "build jobs"
         ),
     )
-    p_cleanup.add_argument(
+    cleanup_mode = p_cleanup.add_mutually_exclusive_group()
+    cleanup_mode.add_argument(
         "--dry-run",
         action="store_true",
         default=False,
         help="Only show what would be removed (default behavior)",
     )
-    p_cleanup.add_argument(
+    cleanup_mode.add_argument(
         "--force",
         action="store_true",
         default=False,
@@ -9058,6 +9191,12 @@ def _run_cli() -> None:
         level=getattr(logging, args.log_level.upper()),
         format="%(asctime)s %(name)s %(levelname)s %(message)s",
     )
+    # The startup watchdog observes INFO heartbeats on the application
+    # logger even when the operator wants only warnings on stderr.
+    console_level = getattr(logging, args.log_level.upper())
+    logging.getLogger("oduflow").setLevel(min(console_level, logging.INFO))
+    for handler in logging.getLogger().handlers:
+        handler.setLevel(console_level)
     logging.getLogger("docker").setLevel(logging.WARNING)
     logging.getLogger("docket").setLevel(logging.WARNING)
 

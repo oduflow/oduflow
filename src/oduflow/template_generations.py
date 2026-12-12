@@ -7,6 +7,7 @@ refresh retains its existing remount semantics for unpinned environments.
 
 from __future__ import annotations
 
+import fcntl
 import json
 import logging
 import os
@@ -24,6 +25,7 @@ from oduflow.naming import (
     get_resource_name,
     get_template_db_name,
     get_workspace_path,
+    odoo_filestore_path,
 )
 from oduflow.settings import Settings, TeamSettings
 
@@ -247,6 +249,64 @@ def require_no_recovery(team: TeamSettings, env_name: str) -> None:
         )
 
 
+def _cleanup_dir(team: TeamSettings) -> Path:
+    return Path(team.data_dir) / "refresh_cleanup"
+
+
+def retry_refresh_cleanup(
+    client: Any, settings: Settings, team: TeamSettings
+) -> list[str]:
+    """Retry only disposable resources. The swap journal still protects live data."""
+    import docker
+    from oduflow.docker_ops import system_ops
+
+    warnings: list[str] = []
+    root = _cleanup_dir(team)
+    # A worker may also run from cron while the server is starting.
+    if not root.is_dir():
+        return warnings
+    with (root / ".lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return warnings
+        for path in root.glob("*.json"):
+            token = path.stem
+            if not re.fullmatch(r"[a-f0-9]{32}", token):
+                continue
+            try:
+                entry = json.loads(path.read_text())
+                runner_name = "oduflow-sanitize-" + token
+                if entry.get("runner"):
+                    try:
+                        runner = client.containers.get(runner_name)
+                        if (
+                            runner.labels.get(settings.managed_label) != "true"
+                            or runner.labels.get(settings.team_label) != team.team_id
+                            or runner.labels.get("oduflow.refresh") != token
+                        ):
+                            raise PrerequisiteNotMetError(
+                                "Refresh runner ownership mismatch"
+                            )
+                        runner.remove(force=True, v=True)
+                    except docker.errors.NotFound:
+                        pass
+                # A crash during promotion leaves no obsolete DB decision. Do
+                # not infer one from a name or from an interrupted journal.
+                if entry.get("obsolete") in ("sync", "previous"):
+                    obsolete = "oduflow_" + entry["obsolete"] + "_" + token
+                    system_ops._exec_sql(
+                        client,
+                        settings,
+                        f'DROP DATABASE IF EXISTS "{obsolete}" WITH (FORCE);',
+                    )
+                path.unlink()
+            except Exception:
+                warnings.append(f"Refresh cleanup pending for {token}")
+                logger.exception("Could not finish refresh cleanup for %s", token)
+    return warnings
+
+
 def refresh_environment(
     client: Any,
     settings: Settings,
@@ -256,7 +316,24 @@ def refresh_environment(
     generation: str,
     snapshot_id: str,
 ) -> None:
+    root = _cleanup_dir(team)
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (root / ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_SH)
+        _refresh(client, settings, team, env_name, template, generation, snapshot_id)
+
+
+def _refresh(
+    client: Any,
+    settings: Settings,
+    team: TeamSettings,
+    env_name: str,
+    template: str,
+    generation: str,
+    snapshot_id: str,
+) -> None:
     from oduflow.docker_ops import env_ops, system_ops
+    from oduflow.docker_ops.stats import default_env_limits
     from oduflow.env_credentials import load_credentials
     from oduflow.odoo_version import major_from_container_labels
     from oduflow.sanitizer import neutralize_environment, sanitize_environment
@@ -272,7 +349,9 @@ def refresh_environment(
     container.reload()
     was_running = container.status == "running"
     restart_policy = container.attrs["HostConfig"].get("RestartPolicy", {"Name": "no"})
-    image = container.attrs["Config"]["Image"]
+    from oduflow.docker_ops.image_policy import inspected_image_id
+
+    image = inspected_image_id(container.image)
     metadata = json.loads(
         (_generation_dir(team, generation) / "metadata.json").read_text()
     )
@@ -284,7 +363,7 @@ def refresh_environment(
         )
     paths = get_filestore_paths(env_name, team.workspaces_dir)
     env_db = get_db_name(env_name, team.team_id)
-    mount_destination = f"/var/lib/odoo/.local/share/Odoo/filestore/{env_db}"
+    mount_destination = odoo_filestore_path(env_db)
     if not any(
         m.get("Destination") == mount_destination and m.get("Source") == paths["merged"]
         for m in container.attrs.get("Mounts", [])
@@ -311,6 +390,7 @@ def refresh_environment(
     staged_db, backup_db = "oduflow_sync_" + token, "oduflow_previous_" + token
     workspace = Path(get_workspace_path(env_name, team.workspaces_dir))
     stage = workspace / (".template-stage-" + token)
+    cleanup = _cleanup_dir(team) / (token + ".json")
     stage.mkdir(mode=0o700)
     stage_paths = {key: str(stage / Path(value).name) for key, value in paths.items()}
     previous_paths = {
@@ -319,6 +399,7 @@ def refresh_environment(
     }
     journal = workspace / JOURNAL
     runner = None
+    runner_may_exist = False
     swapped_db = False
     moved: list[str] = []
     installed: list[str] = []
@@ -353,6 +434,7 @@ def refresh_environment(
             str(journal),
             dict(
                 env_db=env_db,
+                runner="oduflow-sanitize-" + token,
                 staged_db=staged_db,
                 backup_db=backup_db,
                 generation=generation,
@@ -394,18 +476,24 @@ def refresh_environment(
             if mount["Destination"].startswith("/var/lib/odoo"):
                 continue
             volumes[mount["Source"]] = {"bind": mount["Destination"], "mode": "ro"}
+        atomic_write_private_json(str(cleanup), {"runner": True})
+        runner_may_exist = True
         runner = client.containers.run(
             image,
             ["infinity"],
             entrypoint="/bin/sleep",
             detach=True,
             name="oduflow-sanitize-" + token,
+            **default_env_limits(),
             volumes=volumes,
             network=container.attrs["HostConfig"]["NetworkMode"],
             environment=container.attrs["Config"].get("Env", []),
             user=container.attrs["Config"].get("User") or None,
             labels={
-                settings.image_label: container.labels.get(settings.image_label, image)
+                settings.managed_label: "true",
+                settings.team_label: team.team_id,
+                "oduflow.refresh": token,
+                settings.image_label: container.labels.get(settings.image_label, image),
             },
         )
         # Provisioning may have copied odoo.conf into the writable container
@@ -471,6 +559,7 @@ def refresh_environment(
             )
         runner.remove(force=True, v=True)
         runner = None
+        runner_may_exist = False
         unmount(stage_paths)
         container.update(restart_policy={"Name": "no"})
         stopped = True
@@ -559,11 +648,56 @@ def refresh_environment(
         raise
     finally:
         if runner is not None:
-            runner.remove(force=True, v=True)
+            try:
+                runner.remove(force=True, v=True)
+            except Exception:
+                logger.exception("Could not remove refresh runner for %s", env_name)
+            else:
+                runner_may_exist = False
         if not recovery_failed:
-            unmount(stage_paths)
-            sql(
-                f'DROP DATABASE IF EXISTS "{backup_db if committed else staged_db}" WITH (FORCE);'
-            )
-            shutil.rmtree(stage)
-            journal.unlink(missing_ok=True)
+            # The live data is consistent after commit or completed rollback.
+            # Each failed cleanup reports exactly what the operator must remove.
+            obsolete_db = backup_db if committed else staged_db
+            cleanup_recorded = False
+            try:
+                atomic_write_private_json(
+                    str(cleanup),
+                    {
+                        "runner": runner_may_exist,
+                        "obsolete": "previous" if committed else "sync",
+                    },
+                )
+                cleanup_recorded = True
+            except OSError:
+                logger.exception("Could not record refresh cleanup %s", cleanup)
+            try:
+                sql(f'DROP DATABASE IF EXISTS "{obsolete_db}" WITH (FORCE);')
+            except Exception:
+                logger.exception("Could not remove refresh database %s", obsolete_db)
+            else:
+                if not runner_may_exist:
+                    cleanup_recorded = True
+                    try:
+                        cleanup.unlink(missing_ok=True)
+                    except OSError:
+                        logger.exception("Could not remove cleanup record %s", cleanup)
+            try:
+                unmount(stage_paths)
+            except Exception:
+                # A surviving mount may still reference a generation. Keep the
+                # journal so GC retains its lower and an operator can recover.
+                logger.exception(
+                    "Could not unmount refresh staging tree %s; retained %s",
+                    stage,
+                    journal,
+                )
+            else:
+                try:
+                    shutil.rmtree(stage)
+                except OSError:
+                    logger.exception("Could not remove refresh staging tree %s", stage)
+                try:
+                    if cleanup_recorded:
+                        journal.unlink(missing_ok=True)
+                except OSError:
+                    logger.exception("Could not clear refresh journal %s", journal)

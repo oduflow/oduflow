@@ -214,6 +214,7 @@ class TestCollectHealth:
         ):
             result = health.collect_health(settings, force=True)
         assert result["checks"]["s3"]["status"] == "error"
+        assert "denied" not in str(result)
         assert result["ok"] is False
 
     def test_disabled_production_checks_are_off(self, settings):
@@ -393,7 +394,7 @@ class TestDiskCheck:
 
         assert result["status"] == "error"
         assert result["percent"] == 0
-        assert "gone" in result["detail"]
+        assert "gone" not in result["detail"]
 
 
 class TestOverlayCheck:
@@ -459,3 +460,31 @@ class TestOverlayCheck:
 
         assert result["ok"] is False
         assert result["checks"]["overlays"]["status"] == "error"
+
+
+def test_public_checks_hide_backend_errors(settings):
+    failure = RuntimeError("PRIVATE-ENDPOINT")
+    client = MagicMock()
+    client.containers.get.side_effect = failure
+    client.containers.list.side_effect = failure
+    results = [
+        health._check_pg(client, settings, "db"),
+        health._check_traefik(client, settings),
+        health._disabled_production_status(client, settings),
+    ]
+    assert all(result["status"] == "error" for result in results)
+    assert "PRIVATE-ENDPOINT" not in str(results)
+    with patch("oduflow.docker_ops.client.get_client", side_effect=failure):
+        result = health.collect_health(settings, force=True)
+        assert not result["ok"]
+        assert "PRIVATE-ENDPOINT" not in str(result)
+
+
+def test_hung_refresh_cannot_report_success_forever(settings, monkeypatch):
+    monkeypatch.setattr(
+        health,
+        "_cache",
+        {"result": {"ok": True}, "at": 0, "running": True, "started": 20},
+    )
+    with patch.object(health.time, "monotonic", return_value=30):
+        assert not health.collect_health(settings)["ok"]

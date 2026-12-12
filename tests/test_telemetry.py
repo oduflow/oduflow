@@ -31,8 +31,11 @@ class TestGetInstanceId:
         assert instance_id == "existing-uuid"
         assert is_first is False
 
-    def test_handles_unwritable_dir(self):
-        instance_id, is_first = _get_instance_id("/nonexistent/deeply/nested/path")
+    def test_handles_unwritable_dir(self, tmp_path):
+        # Even a root test runner cannot create a subdirectory through a file.
+        blocker = tmp_path / "not-a-directory"
+        blocker.touch()
+        instance_id, is_first = _get_instance_id(str(blocker / "child"))
         assert instance_id == ""
         assert is_first is False
 

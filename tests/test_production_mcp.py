@@ -404,7 +404,7 @@ def test_large_production_output_is_bound_to_team(configured, monkeypatch):
     summary = server._maybe_cache(
         "log line\n" * 2000, "Production logs", "production_logs", "name=erp"
     )
-    output_id = re.search(r"id=([0-9a-f]{8})", summary).group(1)
+    output_id = re.search(r"id=([0-9a-f]{32})", summary).group(1)
     cached = server._output_cache.get(output_id)
     assert cached.production is True
     assert cached.team_id == team.team_id

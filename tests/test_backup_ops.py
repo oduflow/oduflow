@@ -325,6 +325,7 @@ def _env_restore_patches(*, container=None, source_env=None, copy_result=None):
                 backup_ops.production_registry, "get_production", return_value={}
             ),
             patch.object(backup_ops.production_registry, "update_production"),
+            patch.object(backup_ops.production_registry, "set_nested"),
             patch.object(backup_ops, "database_uses_vector", return_value=False),
             patch.object(backup_ops, "get_client", return_value=client),
             patch.object(production_ops, "_source_env_info", return_value=source_env),
@@ -358,17 +359,22 @@ def test_env_restore_swaps_staged_pair_without_backup_config(tmp_path):
         for patcher in patches:
             stack.enter_context(patcher)
         sql = stack.enter_context(patch.object(backup_ops, "_exec_sql"))
+        nested = stack.enter_context(
+            patch.object(backup_ops.production_registry, "set_nested")
+        )
         result = backup_ops.restore_production_from_environment(
             settings, team, "erp", "feature-x"
         )
 
+    # A restored (possibly empty) filestore must not trip the empty-mount guard.
+    nested.assert_called_once_with(team, "erp", "backup", {"last_filestore_files": 0})
     statements = [call.args[2] for call in sql.call_args_list]
     # The scoped role takes ownership after extension provisioning.
     assert [
         call.args[0][-1]
         for call in _client.containers.get.return_value.exec_run.call_args_list
     ] == [
-        f'CREATE DATABASE "{staged}" OWNER "{settings.db_user}";',
+        f'CREATE DATABASE "{staged}" OWNER "{settings.db_user}" TEMPLATE template0;',
         f'REVOKE ALL ON DATABASE "{staged}" FROM PUBLIC;',
         f'ALTER DATABASE "{staged}" OWNER TO "prod_user";',
         'ALTER SCHEMA public OWNER TO "prod_user";',
@@ -578,7 +584,7 @@ class TestClusterPitr:
 
     def test_failed_restore_restarts_stopped_productions(self, tmp_path):
         container = MagicMock(status="running")
-        restarted: list[str] = []
+        settings = self._settings_with_backup(tmp_path)
 
         with (
             patch.object(backup_ops, "get_client", return_value=MagicMock()),
@@ -590,11 +596,8 @@ class TestClusterPitr:
             patch.object(
                 backup_ops.production_ops, "_get_container", return_value=container
             ),
-            patch.object(
-                backup_ops.production_ops,
-                "start_production",
-                side_effect=lambda s, t, n: restarted.append(n),
-            ),
+            patch.object(production_ops, "start_production") as start,
+            patch.object(production_ops, "recheck_production_health") as check,
             patch(
                 "oduflow.walg.pitr_restore_cluster",
                 side_effect=PrerequisiteNotMetError("wal-g exploded"),
@@ -602,7 +605,7 @@ class TestClusterPitr:
         ):
             with pytest.raises(PrerequisiteNotMetError, match="wal-g exploded"):
                 backup_ops.restore_cluster_pitr(
-                    self._settings_with_backup(tmp_path),
+                    settings,
                     self._locks(),
                     confirm="RESTORE-CLUSTER",
                 )
@@ -610,7 +613,57 @@ class TestClusterPitr:
         # The production we stopped was brought back up before the error
         # surfaced, instead of every team being left offline.
         container.stop.assert_called_once()
-        assert restarted == ["erp"]
+        start.assert_called_once_with(
+            settings, settings.teams["1"], "erp", defer_health=True
+        )
+        check.assert_called_once()
+
+    def test_all_stopped_productions_start_before_health_checks(
+        self, tmp_path, monkeypatch
+    ):
+        from oduflow import production_registry, walg
+
+        settings = self._settings_with_backup(tmp_path)
+        team = settings.teams["1"]
+        containers = {
+            name: MagicMock(status="running") for name in ("crm", "erp", "web")
+        }
+        containers["crm"].start.side_effect = RuntimeError("start failed")
+        for name in containers:
+            production_registry.create_production(
+                team, name, {"unhealthy": name == "erp"}
+            )
+        checked = []
+        monkeypatch.setattr(backup_ops, "get_client", MagicMock())
+        monkeypatch.setattr(production_ops, "get_client", MagicMock())
+        monkeypatch.setattr(production_ops, "ensure_prod_infra", MagicMock())
+        monkeypatch.setattr(
+            production_ops,
+            "_get_container",
+            lambda client, settings, team, name: containers[name],
+        )
+        monkeypatch.setattr(
+            walg,
+            "pitr_restore_cluster",
+            lambda *a, **kw: {"target_time": "", "displaced_data_dir": "previous"},
+        )
+
+        def check(client, settings, team, name):
+            assert all(container.start.called for container in containers.values())
+            checked.append(name)
+            # The restored database can break an app that was healthy before PITR.
+            return name != "web"
+
+        monkeypatch.setattr(production_ops, "wait_production_healthy", check)
+        result = backup_ops.restore_cluster_pitr(
+            settings, self._locks(), confirm="RESTORE-CLUSTER"
+        )
+        assert sorted(checked) == ["erp", "web"]
+        assert result["restarted"] == ["1/erp", "1/web"]
+        assert result["failed"] == ["1/crm"]
+        assert result["unhealthy"] == ["1/web"]
+        assert production_registry.get_production(team, "web")["unhealthy"] is True
+        assert production_registry.get_production(team, "erp")["unhealthy"] is False
 
     def test_failed_stop_loop_restarts_already_stopped_productions(self, tmp_path):
         # Two productions: the first stops cleanly, the second fails to stop.
@@ -620,7 +673,7 @@ class TestClusterPitr:
         ok = MagicMock(status="running")
         broken = MagicMock(status="running")
         broken.stop.side_effect = RuntimeError("stop exploded")
-        restarted: list[str] = []
+        settings = self._settings_with_backup(tmp_path)
 
         with (
             patch.object(backup_ops, "get_client", return_value=MagicMock()),
@@ -632,23 +685,23 @@ class TestClusterPitr:
             patch.object(
                 backup_ops.production_ops, "_get_container", side_effect=[ok, broken]
             ),
-            patch.object(
-                backup_ops.production_ops,
-                "start_production",
-                side_effect=lambda s, t, n: restarted.append(n),
-            ),
+            patch.object(production_ops, "start_production") as start,
+            patch.object(production_ops, "recheck_production_health") as check,
             patch("oduflow.walg.pitr_restore_cluster") as restore,
         ):
             with pytest.raises(RuntimeError, match="stop exploded"):
                 backup_ops.restore_cluster_pitr(
-                    self._settings_with_backup(tmp_path),
+                    settings,
                     self._locks(),
                     confirm="RESTORE-CLUSTER",
                 )
 
         restore.assert_not_called()
         ok.stop.assert_called_once()
-        assert restarted == ["erp"]
+        start.assert_called_once_with(
+            settings, settings.teams["1"], "erp", defer_health=True
+        )
+        check.assert_called_once()
 
     def test_missing_backup_section_fails_before_stopping(self, tmp_path):
         container = MagicMock(status="running")
@@ -709,13 +762,16 @@ def test_prune_requires_complete_manifest_inventory(tmp_path, monkeypatch, failu
     settings, team = _restore_settings(tmp_path)
     storage = LocalStorage(str(tmp_path / "store"))
     for i in (1, 2):
+        sid = f"2024010{i}T000000Z"
         manifest = {
             **_manifest(i),
-            "id": str(i),
+            "id": sid,
+            "team": team.team_id,
+            "production": "erp",
             "created_at": f"2024-01-0{i}T00:00:00+00:00",
         }
         manifest["db"]["key"] = (
-            f"{backup_ops._snapshot_prefix(settings.backup, team, 'erp')}/db/{i}.pgdump"
+            f"{backup_ops._snapshot_prefix(settings.backup, team, 'erp')}/db/{sid}.pgdump"
         )
         backup_ops._cache_manifest(team, "erp", manifest)
         if i == 1 and failure == "dump":
@@ -725,7 +781,7 @@ def test_prune_requires_complete_manifest_inventory(tmp_path, monkeypatch, failu
         if i == 1 and failure == "mismatch":
             manifest["id"] = "2"
         storage.put(
-            f"manifests/{i}.json",
+            f"manifests/{sid}.json",
             b"{"
             if i == 1 and failure == "malformed"
             else json.dumps(manifest).encode(),
@@ -733,7 +789,7 @@ def test_prune_requires_complete_manifest_inventory(tmp_path, monkeypatch, failu
     read = storage.get
 
     def load(key):
-        if failure == "timeout" and key == "manifests/1.json":
+        if failure == "timeout" and key == "manifests/20240101T000000Z.json":
             raise TimeoutError("S3 unavailable")
         return read(key)
 
@@ -751,10 +807,13 @@ def test_prune_requires_complete_manifest_inventory(tmp_path, monkeypatch, failu
         with pytest.raises(PrerequisiteNotMetError, match="manifest"):
             backup_ops.prune_backups(settings, team)
         prune.assert_not_called()
-    assert storage.list("manifests/") == ["manifests/1.json", "manifests/2.json"]
+    assert storage.list("manifests/") == [
+        "manifests/20240101T000000Z.json",
+        "manifests/20240102T000000Z.json",
+    ]
     assert [m["id"] for m in backup_ops.list_snapshots(settings, team, "erp")] == [
-        "1",
-        "2",
+        "20240101T000000Z",
+        "20240102T000000Z",
     ]
 
 
@@ -813,3 +872,75 @@ def test_pre_update_snapshot_respects_other_process_pruning(tmp_path, monkeypatc
         snapshot.assert_not_called()
         hook(settings, team, "erp")
         snapshot.assert_called_once_with(settings, team, "erp", trigger="pre-update")
+
+
+def test_restore_checks_snapshot_identity_and_dump_prefix(tmp_path):
+    settings, team = _restore_settings(tmp_path)
+    with pytest.raises(PrerequisiteNotMetError, match="snapshot ID"):
+        backup_ops._load_manifest(settings, team, "erp", "../other")
+    sid = "20240101T000000Z"
+    manifest = dict(
+        _manifest(),
+        id=sid,
+        created_at="2024-01-01T00:00:00+00:00",
+        team=team.team_id,
+        production="erp",
+    )
+    manifest["db"]["key"] = (
+        f"{backup_ops._snapshot_prefix(settings.backup, team, 'other')}/db/{sid}.pgdump"
+    )
+    backup_ops._cache_manifest(team, "erp", manifest)
+    with pytest.raises(PrerequisiteNotMetError, match="mismatched"):
+        backup_ops._load_manifest(settings, team, "erp", sid)
+
+
+def test_purge_retires_only_the_confirmed_productions_snapshots(tmp_path, monkeypatch):
+    import json
+
+    from oduflow import chunkstore
+
+    settings, team = _restore_settings(tmp_path)
+    backup_ops.production_registry.create_production(team, "erp", {})
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "shared").write_bytes(b"shared")
+    store = chunkstore.LocalStorage(str(tmp_path / "chunks"))
+    chunkstore.backup(str(source), store, "other")
+    (source / "private").write_bytes(b"private")
+    chunkstore.backup(str(source), store, "erp")
+    dumps = chunkstore.LocalStorage(str(tmp_path / "dumps"))
+    sid = "20240101T000000Z"
+    prefix = backup_ops._snapshot_prefix(settings.backup, team, "erp")
+    manifest = dict(
+        _manifest(),
+        id=sid,
+        created_at="2024-01-01T00:00:00+00:00",
+        team=team.team_id,
+        production="erp",
+    )
+    manifest["db"]["key"] = f"{prefix}/db/{sid}.pgdump"
+    dumps.put(f"manifests/{sid}.json", json.dumps(manifest).encode())
+    dumps.put(f"db/{sid}.pgdump", b"database dump")
+    dumps.put("db/20230101T000000Z.pgdump", b"abandoned")
+    dumps.put("db/unrelated", b"untouched")
+
+    def get_store(backup, requested):
+        assert requested == prefix
+        return dumps
+
+    monkeypatch.setattr(backup_ops.s3_client, "S3Storage", get_store)
+    monkeypatch.setattr(dumps, "abort_stale_dumps", MagicMock(), raising=False)
+    monkeypatch.setattr(backup_ops, "filestore_storage", lambda *_: store)
+
+    with patch.object(dumps, "delete", side_effect=OSError("storage unavailable")):
+        with pytest.raises(PrerequisiteNotMetError, match="purge incomplete"):
+            backup_ops.purge_production_backups(settings, team, "erp")
+    assert chunkstore.list_revisions(store, "erp") == [1]
+    assert backup_ops.purge_production_backups(settings, team, "erp") == 1
+    assert backup_ops.list_snapshots(settings, team, "erp") == []
+    assert dumps.list("") == ["db/unrelated"]
+    assert chunkstore.list_revisions(store, "erp") == []
+    assert chunkstore.list_revisions(store, "other") == [1]
+    chunkstore.restore(store, "other", 1, str(tmp_path / "restored"))
+    assert (tmp_path / "restored" / "shared").read_bytes() == b"shared"
+    assert backup_ops.purge_production_backups(settings, team, "erp") == 0
