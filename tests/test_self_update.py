@@ -238,6 +238,9 @@ class TestDetectInstall:
         dist = _FakeDistribution(f"{target}{os.sep}")
         with (
             patch.object(self_update, "distribution", return_value=dist),
+            patch.object(
+                self_update.importlib.util, "find_spec", return_value=object()
+            ),
             patch.object(self_update.os, "access", return_value=False),
         ):
             info = self_update.detect_install()
@@ -248,7 +251,12 @@ class TestDetectInstall:
     def test_plain_pip_install_upgrades_via_pip(self, tmp_path):
         dist = _FakeDistribution(f"{tmp_path}{os.sep}site-packages{os.sep}")
         (tmp_path / "site-packages").mkdir()
-        with patch.object(self_update, "distribution", return_value=dist):
+        with (
+            patch.object(self_update, "distribution", return_value=dist),
+            patch.object(
+                self_update.importlib.util, "find_spec", return_value=object()
+            ),
+        ):
             info = self_update.detect_install()
         assert info.kind == "pip"
         assert info.command == [
@@ -287,6 +295,7 @@ class TestRun:
                 return_value=_update_available(),
             ),
             patch.object(self_update, "_installed_version", return_value=version),
+            patch.object(self_update, "_wait_for_restart", return_value=True),
             patch.object(self_update, "UNIT_DIR", tmp_path),
             patch.object(self_update.os, "geteuid", return_value=0),
             patch.object(self_update.subprocess, "run", run),
@@ -317,6 +326,46 @@ class TestRun:
         ):
             assert self_update.run() == 1
         assert run.calls == []
+
+    def test_inconclusive_check_and_unchanged_version_skip_restart(self, capsys):
+        run = _Run()
+        with (
+            patch.object(self_update, "in_container", return_value=False),
+            patch.object(self_update, "detect_install", return_value=_pip_install()),
+            patch.object(
+                self_update.updates,
+                "check_for_update",
+                return_value=UpdateCheck(current="1.79.0", status=STATUS_ERROR),
+            ),
+            patch.object(self_update, "_installed_version", return_value="1.79.0"),
+            patch.object(self_update.subprocess, "run", run),
+        ):
+            assert self_update.run() == 0
+        assert run.calls == [_pip_install().command]
+        assert "Package upgraded" not in capsys.readouterr().out
+
+    def test_restart_requires_health_check(self, tmp_path, capsys):
+        (tmp_path / "oduflow.service").touch()
+        run = _Run()
+        with (
+            patch.object(self_update, "in_container", return_value=False),
+            patch.object(self_update, "detect_install", return_value=_pip_install()),
+            patch.object(
+                self_update.updates,
+                "check_for_update",
+                return_value=_update_available(),
+            ),
+            patch.object(self_update, "_installed_version", return_value="9.0.0"),
+            patch.object(
+                self_update, "_wait_for_restart", return_value=False
+            ) as health,
+            patch.object(self_update, "UNIT_DIR", tmp_path),
+            patch.object(self_update.os, "geteuid", return_value=0),
+            patch.object(self_update.subprocess, "run", run),
+        ):
+            assert self_update.run() == 1
+        health.assert_called_once()
+        assert "did not become healthy" in capsys.readouterr().err
 
     def test_up_to_date_does_nothing(self):
         run = _Run()
@@ -349,6 +398,7 @@ class TestRun:
             patch.object(
                 self_update.shutil, "which", return_value="/other/bin/oduflow"
             ) as which,
+            patch.object(self_update, "_wait_for_restart", return_value=True),
             patch.object(self_update, "UNIT_DIR", tmp_path),
             patch.object(self_update.os, "geteuid", return_value=0),
             patch.object(self_update.subprocess, "run", run),
@@ -374,6 +424,7 @@ class TestRun:
                 ),
             ),
             patch.object(self_update, "_installed_version", return_value="9.0.0"),
+            patch.object(self_update, "_wait_for_restart", return_value=True),
             patch.object(self_update, "UNIT_DIR", tmp_path),  # no unit file
             patch.object(self_update.subprocess, "run", run),
         ):
@@ -408,6 +459,7 @@ class TestRun:
                 return_value=_update_available(),
             ),
             patch.object(self_update, "_installed_version", return_value="9.0.0"),
+            patch.object(self_update, "_wait_for_restart", return_value=True),
             patch.object(self_update, "UNIT_DIR", tmp_path),
             patch.object(self_update.os, "geteuid", return_value=0),
             patch.object(self_update.subprocess, "run", run),
@@ -428,6 +480,7 @@ class TestRun:
                 return_value=_update_available(),
             ),
             patch.object(self_update, "_installed_version", return_value="9.0.0"),
+            patch.object(self_update, "_wait_for_restart", return_value=True),
             patch.object(self_update, "UNIT_DIR", tmp_path),
             patch.object(self_update.os, "geteuid", return_value=1000),
             patch.object(self_update.subprocess, "run", run),
@@ -448,6 +501,7 @@ class TestRun:
                 return_value=_update_available(),
             ),
             patch.object(self_update, "_installed_version", return_value="9.0.0"),
+            patch.object(self_update, "_wait_for_restart", return_value=True),
             patch.object(self_update, "UNIT_DIR", tmp_path),
             patch.object(self_update.os, "geteuid", return_value=0),
             patch.object(self_update.subprocess, "run", run),
@@ -471,6 +525,7 @@ class TestForcedReconcile:
                 "check_for_update",
                 return_value=UpdateCheck(current="9.0.0", status=STATUS_CURRENT),
             ),
+            patch.object(self_update, "_wait_for_restart", return_value=True),
             patch.object(self_update, "UNIT_DIR", tmp_path),
             patch.object(self_update.os, "geteuid", return_value=0),
             patch.object(self_update.subprocess, "run", run),
@@ -491,6 +546,7 @@ class TestForcedReconcile:
                 "check_for_update",
                 return_value=UpdateCheck(current="9.0.0", status=STATUS_CURRENT),
             ),
+            patch.object(self_update, "_wait_for_restart", return_value=True),
             patch.object(self_update, "UNIT_DIR", tmp_path),
             patch.object(self_update.subprocess, "run", run),
         ):

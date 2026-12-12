@@ -30,9 +30,9 @@
 # tag only (see AGENTS.md "Publishing the Coder Image").
 # See specs/0029-agent-console-and-chat.md.
 
-FROM node:24-bookworm-slim
+FROM node:24-bookworm-slim@sha256:115c0283a4266dd3efe6c0cd3841738842d8fd66fb8b4fd2eebbaee2ff7d27b8
 
-ARG CODER_VERSION=0.4.1
+ARG CODER_VERSION=0.4.2
 LABEL org.opencontainers.image.title="oduflow-coder" \
       org.opencontainers.image.version="${CODER_VERSION}" \
       org.opencontainers.image.source="https://github.com/oduflow/oduflow"
@@ -64,6 +64,7 @@ RUN apt-get update \
 # official apt repo (curl + ca-certificates come from the layer above).
 RUN curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
         -o /usr/share/keyrings/githubcli-archive-keyring.gpg \
+    && echo "6084d5d7bd8e288441e0e94fc6275570895da18e6751f70f057485dc2d1a811b  /usr/share/keyrings/githubcli-archive-keyring.gpg" | sha256sum -c - \
     && echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" \
         > /etc/apt/sources.list.d/github-cli.list \
     && apt-get update \
@@ -73,7 +74,7 @@ RUN curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
 # Ruff: fast lint + format for Odoo Python, so the agent can validate a change
 # locally before git push + pull_and_apply. Self-contained binary; Debian marks
 # the system env externally-managed (PEP 668), hence --break-system-packages.
-RUN python3 -m pip install --no-cache-dir --break-system-packages ruff
+RUN python3 -m pip install --no-cache-dir --break-system-packages ruff==0.16.2
 
 # The upstream Node image already reserves uid/gid 1000 for its `node` user.
 # Rename that account instead of inventing another numeric identity: files in
@@ -103,7 +104,7 @@ RUN usermod --login agent --home /home/agent --move-home --shell /bin/bash node 
 RUN npm install -g \
         @openai/codex@0.160.1 \
         @agentclientprotocol/codex-acp@2.2.2 \
-        opencode-ai \
+        opencode-ai@1.19.6 \
         agent-browser@0.32.3 \
     && npm cache clean --force \
     && root="$(npm root -g)" \
@@ -124,7 +125,7 @@ ENV HOME=/home/agent \
     CODEX_HOME=/home/agent/.codex \
     AGENT_BROWSER_EXECUTABLE_PATH=/usr/bin/chromium \
     NPM_CONFIG_PREFIX=/home/agent/.npm-global \
-    PATH=/home/agent/.npm-global/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+    PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/home/agent/.npm-global/current/bin:/home/agent/.npm-global/bin
 
 WORKDIR /workspace
 

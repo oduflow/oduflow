@@ -95,7 +95,7 @@ class TestMakeClient:
 class TestCheckS3:
     def test_reachable_bucket_is_ok(self, monkeypatch):
         client = MagicMock()
-        monkeypatch.setattr(s3_client, "make_client", lambda backup: client)
+        monkeypatch.setattr(s3_client, "make_client", lambda backup, *, probe: client)
 
         assert s3_client.check_s3(_backup()) == {"ok": True, "error": ""}
         client.head_bucket.assert_called_once_with(Bucket="backups")
@@ -103,7 +103,7 @@ class TestCheckS3:
     def test_failure_is_reported_not_raised(self, monkeypatch):
         client = MagicMock()
         client.head_bucket.side_effect = RuntimeError("no such bucket")
-        monkeypatch.setattr(s3_client, "make_client", lambda backup: client)
+        monkeypatch.setattr(s3_client, "make_client", lambda backup, *, probe: client)
 
         result = s3_client.check_s3(_backup())
 
@@ -179,10 +179,8 @@ class TestS3StorageOperations:
         assert self._storage(client).exists("k") is True
         assert client.head_object.call_args.kwargs["Key"] == "p/k"
 
-    @pytest.mark.parametrize("status", [403, 404])
-    def test_missing_or_forbidden_means_absent(self, status):
-        # Buckets without ListBucket answer 403 for a missing key, so both
-        # statuses have to read as "not there".
+    def test_only_404_means_absent(self):
+        status = 404
         client = MagicMock()
         error = _client_error(status)
         client.exceptions.ClientError = error
@@ -190,7 +188,7 @@ class TestS3StorageOperations:
 
         assert self._storage(client).exists("k") is False
 
-    @pytest.mark.parametrize("status", [500, 503])
+    @pytest.mark.parametrize("status", [403, 500, 503])
     def test_other_client_errors_propagate(self, status):
         # Swallowing a server error would make the chunkstore believe every
         # chunk is missing and re-upload the whole backup.

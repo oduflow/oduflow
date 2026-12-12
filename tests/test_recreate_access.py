@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import pytest
 
-from oduflow import env_share, env_tokens, port_registry
+from oduflow import agent_uids, env_share, env_tokens, port_registry
 from oduflow.docker_ops import env_ops, system_ops
 from oduflow.settings import Settings, TeamSettings
 
@@ -72,9 +72,7 @@ def _stub_recreate_prechecks(monkeypatch, container: _FakeContainer) -> None:
     monkeypatch.setattr(env_ops, "_ensure_system_ready", lambda *a, **k: None)
 
 
-def test_recreate_adopts_label_only_token(tmp_path, monkeypatch):
-    """A token living only in the legacy container label (pre-registry backup
-    restore) survives recreate instead of being rotated with the container."""
+def test_recreate_ignores_label_only_token(tmp_path, monkeypatch):
     s, team = _settings(tmp_path)
     container = _FakeContainer({env_tokens.MCP_TOKEN_LABEL: "label-tok"})
     _stub_recreate_prechecks(monkeypatch, container)
@@ -94,7 +92,22 @@ def test_recreate_adopts_label_only_token(tmp_path, monkeypatch):
     env_ops.recreate_environment(s, team, "main")
 
     assert deleted["preserve_access"] is True
-    assert env_tokens.get(team, "main") == "label-tok"
+    assert env_tokens.get(team, "main") is None
+
+
+def test_recreate_keeps_agent_identity_and_replays_stack_fields(tmp_path, monkeypatch):
+    s, team = _settings(tmp_path)
+    stack = {"oduflow.stack": "demo", "oduflow.stack-sanitize": "false"}
+    container = _FakeContainer({**stack, "oduflow.auto_install_modules": "one,two"})
+    _stub_recreate_prechecks(monkeypatch, container)
+    uid = agent_uids.allocate_uid(team, "main")
+    monkeypatch.setattr(env_ops, "delete_environment", lambda *a, **k: [])
+    monkeypatch.setattr(env_ops, "create_environment", lambda *a, **k: k)
+    params = env_ops.recreate_environment(s, team, "main")
+    assert params["auto_install_modules"] == ["one", "two"]
+    assert params["stack_labels"] == stack
+    assert params["sanitize"] is False
+    assert agent_uids.get_uid(team, "main") == uid
 
 
 def test_failed_recreate_revokes_preserved_credentials(tmp_path, monkeypatch):
@@ -105,6 +118,7 @@ def test_failed_recreate_revokes_preserved_credentials(tmp_path, monkeypatch):
     container = _FakeContainer({})
     _stub_recreate_prechecks(monkeypatch, container)
 
+    uid = agent_uids.allocate_uid(team, "main")
     token = env_tokens.create_or_get(team, "main")
     env_share.create_or_get(team, "main")
 
@@ -121,4 +135,6 @@ def test_failed_recreate_revokes_preserved_credentials(tmp_path, monkeypatch):
     assert port_registry.get_port(team.port_registry_path, "main") is None
     assert env_tokens.get(team, "main") is None
     assert env_share.get(team, "main") is None
+    assert agent_uids.get_uid(team, "main") is None
+    assert agent_uids.pending_removals(team) == {uid: "main"}
     assert env_tokens.resolve_token(s, token) is None

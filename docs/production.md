@@ -211,6 +211,7 @@ region = "eu-central-1"
 # basebackup_time = "03:30"    (daily WAL-G base backup)
 # keep = ["30:180", "7:30", "1:7"]  (snapshot retention: interval:age days)
 # walg_keep_full = 7           (base backups retained)
+# pitr_timeout_seconds = 21600 (WAL-G fetch timeout in seconds)
 # upload_threads = 16          (parallel filestore chunk uploads; buffers
 #                               up to max(64 MiB, threads x 4 MiB) in RAM)
 ```
@@ -219,11 +220,17 @@ While disabled, the dashboard tab and production HTTP/webhook routes are not
 registered, production MCP tools return an enablement error, and scheduled
 backup work does not run.
 
-The production PostgreSQL cluster is provisioned lazily and idempotently. If
-production hosting is disabled, Oduflow stops every managed production Odoo
-container and then its dedicated PostgreSQL container without deleting any
-container, volume, database, filestore, or registry data. Re-enabling starts
-PostgreSQL first and then starts all managed production Odoo containers.
+The production PostgreSQL cluster is provisioned lazily and idempotently.
+When hosting is disabled, Oduflow records the running production Odoo
+containers in `.prod-resume.json` under `base_data_dir` before stopping them.
+It then stops the dedicated PostgreSQL container. All containers, volumes,
+databases, filestores and registry data are preserved.
+
+Re-enabling hosting starts PostgreSQL first and resumes only the recorded
+applications. Failed starts remain on the list for the next Oduflow startup.
+If the record is missing, for example after upgrading an older installation
+with hosting disabled, stopped applications stay off. Use
+[`start_production`](mcp-tools.md#start_production) for each one you want to run.
 
 Enabling production also changes the unified host resource plan. New configs
 coordinate dev PostgreSQL, production PostgreSQL, and production Odoo workers
@@ -882,16 +889,21 @@ keeps serving**, and stops Odoo only for the final swap:
    directory is replaced. If the filestore swap fails, the database rename is
    rolled back, so a restored database is never paired with old attachments.
    The old database and filestore are deleted only after both swaps succeed.
-4. Start Odoo again and wait for the health check, then record a `restore`
-   entry in the deploy history.
+4. If Odoo was running, start it again and wait for the health check. Record
+   a `restore` entry in the deploy history.
+
+After a successful swap from a snapshot or environment, Oduflow records how
+many files it restored. If that count was positive and the filestore now
+appears empty, even the first snapshot after the restore is refused. Check
+the filestore mount before retrying.
 
 Free space requirements:
 
 - about **twice the dump size** in `<team-data>/tmp` (the download, checked
   before anything starts);
 - a **full copy of the filestore** on the volume that holds the production
-  workspace, because the old and new filestore coexist until the swap. This
-  one is not pre-checked.
+  workspace, plus the WAL free-space reserve. When both paths share a
+  volume, the restore checks the combined requirement before staging.
 
 A production that was stopped before the restore stays stopped afterwards and
 is not health-probed. If a rollback inside the swap itself fails, Odoo is
@@ -965,11 +977,13 @@ Add `"0:365"` to drop everything older than a year. Retention is decided once,
 from the manifests. Each deleted snapshot loses its manifest and dump, and the
 chunkstore keeps exactly the revisions that surviving manifests reference.
 Unreferenced chunks are deleted in two steps. First they are renamed to
-*fossils*. A later prune deletes them permanently, once every production has
-produced a newer revision and at least an hour has passed, or brings them back
-if something still needs them.
+*fossils*. A later prune holds the team backup lock and checks all surviving
+references. It restores any fossil still in use and can delete unreferenced
+fossils after one hour, even if a production no longer takes snapshots.
+A missing or invalid manifest aborts pruning. The same job removes orphaned
+dumps and abandoned multipart uploads older than one day.
 
-Snapshots of a **deleted** production are not pruned: they stay in the bucket,
+By default, snapshots of a **deleted** production are retained: they stay in the bucket,
 with every filestore revision they reference. A production created later
 with the same name sees them in `list_production_snapshots(refresh=true)`.
 
@@ -980,12 +994,13 @@ The `[backup]` credentials need, on the bucket and `<prefix>/*`:
 - `s3:ListBucket`;
 - `s3:GetObject`, `s3:PutObject` and `s3:DeleteObject`. Prune's rename is a
   copy plus a delete;
-- `s3:AbortMultipartUpload`, so that a failed dump upload does not leave
+- `s3:ListBucketMultipartUploads` for cleanup after an interrupted dump upload,
+  and `s3:AbortMultipartUpload`, so that a failed dump upload does not leave
   billable orphaned parts.
 
-The chunkstore checks whether a chunk exists with a `HEAD` request, and treats
-`403` the same as "missing". Credentials without read access do not fail
-loudly: they re-upload every chunk on every snapshot. WAL-G uses the same
+The chunkstore checks for a chunk with a `HEAD` request. Only
+`404` means the chunk is missing. A `403` stops the snapshot so you
+can correct the bucket permissions. WAL-G uses the same
 credentials under `<prefix>/walg/`. S3-compatible stores without conditional
 writes (`If-None-Match`) work: Oduflow falls back to check-then-write and logs
 a warning.
@@ -997,25 +1012,31 @@ handling.
 
 `oduflow restore-cluster` and **/admin → Cluster DR** run under the system lock:
 
-1. Pick the base backup **before** touching anything: the newest one at or
-   before `--target-time`, or the latest without a target. An unparseable
-   target, an unreadable inventory, or a target older than every base backup
-   fails here, while the cluster is still intact.
-2. Stop every production Odoo container of every team, then stop and remove
-   the production PostgreSQL container. Its volume stays.
-3. In a helper container, move the current data directory aside to
-   `.pitr-old-<timestamp>/` inside the volume (nothing is deleted). Then
-   `wal-g backup-fetch` the base backup and configure recovery: WAL fetch, and
-   when given, the target time with promote.
-4. Recreate PostgreSQL, wait until WAL replay finishes and the cluster
-   promotes, re-enable archiving, and start the productions again.
+1. Stop the production Odoo containers that are running. Before stopping
+   PostgreSQL, inspect `wal-g wal-show --detailed-json` and select the newest
+   eligible base completed by `--target-time`, or the newest eligible base
+   if no time was given. Recovery follows the running cluster's WAL timeline.
+   With PostgreSQL offline, the archive must have a single unambiguous tip.
+   A parent timeline's backup is eligible only if it finished before or at
+   the fork. Oduflow refuses to proceed if the needed WAL history is incomplete
+   or if backups identify more than one cluster.
+2. Stop and remove the production PostgreSQL container, keeping its volume.
+   Fetch the backup into a new staging directory in that volume, then write
+   the recovery settings there, including the selected timeline. Allow enough
+   space for both clusters.
+   `[backup].pitr_timeout_seconds` limits the fetch to six hours by default.
+3. Move the current data directory to `pg_log/.pitr-old-<timestamp>/` in the
+   volume. Move the staged data into place and recreate PostgreSQL. WAL-G
+   excludes `pg_log` from future base backups.
+4. After WAL replay and promotion, clear the recovery settings, re-enable
+   archiving and request a new base backup on this timeline. Restart the
+   productions stopped in step 1 and report any failed health checks.
 
-If the restore fails, Oduflow tries to start the productions it stopped. A
-failure in step 1, or while stopping PostgreSQL, leaves the data directory
-untouched. After the data directory has been moved aside, recovery is manual:
-check `docker logs` of the production PostgreSQL container, and keep in mind
-that the previous data is intact in `.pitr-old-<timestamp>/`. Remove that
-directory by hand once the restored cluster is confirmed good.
+If recovery fails, Oduflow tries to restart the productions it stopped.
+A failed fetch leaves the original data in place. If cutover has already
+started, inspect the volume and the PostgreSQL container logs before
+recovering manually. Remove `pg_log/.pitr-old-<timestamp>/` only after
+verifying the restored cluster.
 
 ### WAL-G certificates and storage health
 
@@ -1277,7 +1298,18 @@ status bar shows the same checks as chips.
 `delete_production` (or **Delete** in the dashboard) removes the container and
 the registry record, but **keeps the database and the workspace** (filestore,
 repo, deploy history) on disk — productions are precious, deleting bytes is
-opt-in. Pass `drop_database=true` over MCP/CLI to remove everything at once.
+opt-in. Pass `drop_database=true` over MCP/CLI to remove the database and
+workspace immediately.
+
+**S3 snapshots are retained by default**, independently of `drop_database`.
+To remove all snapshots stored under this production name, call the MCP
+tool with `purge_backups=true` and `confirm="PURGE-BACKUPS/<name>"`.
+This includes snapshots from earlier uses of the same name. The purge runs
+before production deletion. If it fails, some snapshots may already be gone.
+The production stays registered so you can retry. Shared filestore chunks
+and cluster-wide WAL-G backups are retained. The next eligible prune
+reclaims unreferenced chunks. If your bucket uses versioning, its lifecycle
+policy governs older object versions.
 
 Kept leftovers are *tombstoned* (a `deleted.json` marker in the workspace) so
 they can be reclaimed later:

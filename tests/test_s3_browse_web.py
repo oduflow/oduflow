@@ -58,7 +58,11 @@ def client_and_settings():
 @pytest.fixture
 def logged_in(client_and_settings):
     client, settings = client_and_settings
-    client.cookies.set(_AUTH_COOKIE, _make_ui_token(settings.teams["1"], settings))
+    from oduflow.web_ui import _session_proof
+
+    token = _make_ui_token(settings.teams["1"], settings)
+    client.cookies.set(_AUTH_COOKIE, token)
+    client.headers["X-Oduflow-Session"] = _session_proof(settings, token)
     return client
 
 

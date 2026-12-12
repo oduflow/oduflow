@@ -784,6 +784,8 @@ def test_add_odoo_to_service_stack(setup, tmp_path, target_kind):
         patch("oduflow.stack_ops.service_ops.list_services", return_value=services),
         patch("oduflow.stack_ops.env_ops.list_environments", return_value=[]),
         patch("oduflow.stack_ops.env_ops.create_environment") as create_env,
+        patch("oduflow.stack_ops.get_client"),
+        patch("oduflow.stack_ops.env_ops.assert_environment_storage_free"),
         patch("oduflow.stack_production.apply_production") as apply_prod,
         patch("oduflow.stack_ops.service_ops.restart_service") as restart,
     ):

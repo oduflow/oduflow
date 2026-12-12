@@ -362,7 +362,7 @@ def test_token_verifier(monkeypatch):
 # --- env_ops.get_env_token -------------------------------------------------
 
 
-def test_get_env_token_uses_team_scoped_container_name(monkeypatch):
+def test_get_env_token_uses_team_scoped_container_name(monkeypatch, tmp_path):
     from oduflow.naming import get_resource_name
 
     captured = {}
@@ -379,10 +379,17 @@ def test_get_env_token_uses_team_scoped_container_name(monkeypatch):
         containers = _Containers()
 
     monkeypatch.setattr(env_ops, "get_client", lambda: _Client())
-    settings = Settings(prefix="oduflow-", teams={"7": TeamSettings(team_id="7")})
+    settings = Settings(
+        prefix="oduflow-",
+        teams={"7": TeamSettings(team_id="7", data_dir=str(tmp_path))},
+    )
     team = settings.teams["7"]
 
-    assert env_ops.get_env_token(settings, team, "feature/x") == "sekret"
+    assert env_ops.get_env_token(settings, team, "feature/x") is None
+    from oduflow import env_tokens
+
+    new_token = env_tokens.create_or_get(team, "feature/x")
+    assert env_ops.get_env_token(settings, team, "feature/x") == new_token
     # The container name must be team-scoped (team_id in the name); a missing
     # team_id would raise TypeError from get_resource_name.
     assert captured["name"] == get_resource_name("feature/x", "odoo", "oduflow-", "7")

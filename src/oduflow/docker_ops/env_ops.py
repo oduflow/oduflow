@@ -33,6 +33,8 @@ from oduflow import (
 )
 from oduflow import settings as settings_module
 from oduflow.docker_ops import image_cleanup
+from oduflow.docker_ops.bounded import execute
+from oduflow.docker_ops.bounded import logs as bounded_logs
 from oduflow.docker_ops.client import (
     chown_recursive,
     get_client,
@@ -40,9 +42,11 @@ from oduflow.docker_ops.client import (
     pull_with_progress,
     run_for_output,
 )
+from oduflow.docker_ops.image_policy import inspected_image_id, resolve_image
 from oduflow.docker_ops.stats import default_env_limits
 from oduflow.docker_ops.system_ops import (
     _CONTAINER_CONF_MODE,
+    ENV_DATABASE_OWNERS_SQL,
     _copy_file_to_container,
     _create_pg_role,
     _db_exists,
@@ -56,6 +60,8 @@ from oduflow.docker_ops.system_ops import (
     ensure_team_network,
     ensure_team_tablespace,
     estimate_new_db_bytes,
+    owns_dev_database,
+    owns_dev_pg_name,
     pg_clone_strategy_clause,
     provision_scoped_role,
     reassign_db_ownership,
@@ -104,6 +110,7 @@ from oduflow.naming import (
     get_template_db_name,
     get_workspace_path,
     is_prod_env_name,
+    odoo_filestore_path,
     redact_url_credentials,
     sanitize_repo_url,
     slugify_branch,
@@ -357,6 +364,7 @@ def _probe_loopback_port(
         image=image,
         entrypoint=["/bin/sleep"],
         command=["30"],
+        **default_env_limits(),
         network=get_team_network_name(team.team_id, settings.prefix),
         ports=_odoo_port_binding(settings, port),
     )
@@ -702,8 +710,11 @@ def _ensure_system_ready(
         require_postgres_for_odoo(client, settings, odoo_image)
 
     if template_name is not None:
+        from oduflow.docker_ops.system_ops import require_template_ready
+
+        require_template_ready(team, template_name)
         tpl_db = get_template_db_name(template_name, team.team_id)
-        if not _db_exists(client, settings, tpl_db):
+        if not _db_exists(client, settings, tpl_db, require_template=True):
             raise PrerequisiteNotMetError(
                 f"Template '{template_name}' has no restored database ('{tpl_db}'). "
                 "Restore the template with import-template --refresh before "
@@ -987,7 +998,7 @@ def _mount_filestore(
         uid_str, gid_str = odoo_uid_gid.split(":")
         chown_recursive(merged, int(uid_str), int(gid_str), client, odoo_image)
         odoo_volumes[merged] = {
-            "bind": f"/var/lib/odoo/.local/share/Odoo/filestore/{env_db}",
+            "bind": odoo_filestore_path(env_db),
             "mode": "rw",
         }
         return
@@ -1050,7 +1061,7 @@ def _mount_filestore(
         )
 
     odoo_volumes[paths["merged"]] = {
-        "bind": f"/var/lib/odoo/.local/share/Odoo/filestore/{env_db}",
+        "bind": odoo_filestore_path(env_db),
         "mode": "rw",
     }
     logger.info("Filestore overlay mounted", extra={"env_name": env_name})
@@ -1255,8 +1266,11 @@ def remount_template_overlays(
                         client.containers.get(a["container_name"]).start()
                     except docker.errors.NotFound:
                         pass
-                    except docker.errors.APIError:
-                        pass  # already running
+                    except docker.errors.APIError as exc:
+                        result.failures.append((env_name, f"restart: {exc}"))
+                        logger.warning(
+                            "Could not restart %s after remount: %s", env_name, exc
+                        )
             except Exception as exc:  # noqa: BLE001 - best-effort, reported via result
                 logger.warning("Could not remount overlay for %s: %s", env_name, exc)
                 result.failures.append((env_name, f"remount: {exc}"))
@@ -1656,15 +1670,15 @@ def _install_apt_packages(container: Any, repo_path: str) -> str:
         return warning
 
     logger.info("Updating apt and installing packages: %s", " ".join(packages))
-    exit_code, output = container.exec_run("apt-get update", user="root")
-    output_str = output.decode("utf-8") if isinstance(output, bytes) else str(output)
+    exit_code, output = execute(container, "apt-get update", user="root", seconds=1800)
+    output_str = _decode_exec_output(output)
     if exit_code != 0:
         logger.warning("apt-get update failed (exit %d): %s", exit_code, output_str)
         return f"[APT] apt-get update FAILED (exit {exit_code}): {output_str}"
 
     cmd = "apt-get install -y " + " ".join(packages)
-    exit_code, output = container.exec_run(cmd, user="root")
-    output_str = output.decode("utf-8") if isinstance(output, bytes) else str(output)
+    exit_code, output = execute(container, cmd, user="root", seconds=1800)
+    output_str = _decode_exec_output(output)
     if exit_code != 0:
         logger.warning("apt install failed (exit %d): %s", exit_code, output_str)
         return f"[APT] install FAILED (exit {exit_code}): {output_str}"
@@ -1688,17 +1702,20 @@ def _ensure_user_site_packages(container: Any) -> None:
     (each env would duplicate the full filestore instead of sharing the
     template's lower layer).
     """
-    container.exec_run(
+    execute(
+        container,
         "mkdir -p /var/lib/odoo/.local/lib /var/lib/odoo/.local/bin",
         user="root",
     )
     # Non-recursive on .local so .local/share (the bind-mounted filestore) is
     # never touched; recursive only on the pip dirs, which never hold it.
-    container.exec_run(
+    execute(
+        container,
         "chown odoo:odoo /var/lib/odoo/.local",
         user="root",
     )
-    container.exec_run(
+    execute(
+        container,
         "chown -R odoo:odoo /var/lib/odoo/.local/lib /var/lib/odoo/.local/bin",
         user="root",
     )
@@ -1741,15 +1758,13 @@ def _install_pip_requirements(
 
     cmd = f"pip3 install --user --break-system-packages -r {container_req}"
     logger.info("Installing pip requirements from %s", container_req)
-    exit_code, output = container.exec_run(cmd, user="odoo")
-    output_str = output.decode("utf-8") if isinstance(output, bytes) else str(output)
+    exit_code, output = execute(container, cmd, user="odoo", seconds=1800)
+    output_str = _decode_exec_output(output)
     if exit_code != 0 and "no such option" in output_str.lower():
         logger.info("--break-system-packages not supported, retrying without it")
         cmd = f"pip3 install --user -r {container_req}"
-        exit_code, output = container.exec_run(cmd, user="odoo")
-        output_str = (
-            output.decode("utf-8") if isinstance(output, bytes) else str(output)
-        )
+        exit_code, output = execute(container, cmd, user="odoo", seconds=1800)
+        output_str = _decode_exec_output(output)
     if exit_code != 0:
         logger.warning("pip install failed (exit %d): %s", exit_code, output_str)
         return False, f"[PIP] install FAILED (exit {exit_code}):\n{output_str}"
@@ -1808,7 +1823,7 @@ def _install_repo_dependencies(
 
 
 def _decode_exec_output(output: Any) -> str:
-    """Text of an ``exec_run`` output, never raising on odd bytes.
+    """Text of Docker exec output, never raising on odd bytes.
 
     Odoo's own output is UTF-8, but a traceback can quote bytes from a module's
     data files or a third-party library's log, and a strict decode would then
@@ -1901,7 +1916,7 @@ def _wait_for_container_odoo_ready(
     while True:
         attempts += 1
         try:
-            exit_code, output = container.exec_run(probe)
+            exit_code, output = execute(container, probe, seconds=15, limit=64 * 1024)
             output_str = (
                 output.decode("utf-8", errors="replace")
                 if isinstance(output, bytes)
@@ -1943,7 +1958,7 @@ def _wait_for_container_odoo_ready(
 def _recent_container_logs(container: Any, tail: int = 200) -> str:
     """Return a bounded log tail without masking the readiness failure."""
     try:
-        output = container.logs(tail=tail, stdout=True, stderr=True)
+        output = bounded_logs(container, tail=tail, stdout=True, stderr=True)
     except Exception as exc:
         return f"Could not read container logs: {exc}"
     output_str = (
@@ -2017,7 +2032,8 @@ def _template_module_upgrades(
         )
         mounts = {spec["bind"]: host for host, spec in odoo_volumes.items()}
         available = module_versions.checkout_module_versions(
-            module_versions.host_addons_dirs(addons_path, mounts)
+            module_versions.host_addons_dirs(addons_path, mounts),
+            roots=list(mounts.values()),
         )
         return module_versions.modules_newer_than_installed(installed, available), None
     except Exception as exc:  # noqa: BLE001 - never fail creation over the check
@@ -2069,7 +2085,7 @@ def _upgrade_template_modules(
     upgrade_cmd = (
         f"/entrypoint.sh odoo -d {env_db} -u {modules_str} --stop-after-init --no-http"
     )
-    exit_code, output = container.exec_run(upgrade_cmd)
+    exit_code, output = execute(container, upgrade_cmd, seconds=3610, keep_tail=True)
     output_str = _decode_exec_output(output)
     if exit_code != 0:
         logger.error(
@@ -2123,7 +2139,7 @@ def _auto_install_modules(
     install_cmd = (
         f"/entrypoint.sh odoo -d {env_db} -i {modules_str} --stop-after-init --no-http"
     )
-    exit_code, output = container.exec_run(install_cmd)
+    exit_code, output = execute(container, install_cmd, seconds=3610, keep_tail=True)
     output_str = _decode_exec_output(output)
     if exit_code != 0:
         logger.error(
@@ -2164,7 +2180,11 @@ def _configure_serving_environment(
     # No restart here: the unconditional one below is the single gated restart
     # that picks up both the conf and the freshly installed packages.
     dep_paths = [(repo_path, "/mnt/extra-addons")] + list(extra_mount_paths or [])
-    _, _, dep_logs = _install_repo_dependencies(container, dep_paths)
+    dep_status, _, dep_logs = _install_repo_dependencies(container, dep_paths)
+    if dep_status:
+        raise ExternalCommandError(
+            "install environment dependencies", dep_status, "\n".join(dep_logs)
+        )
     setup_logs.extend(dep_logs)
 
     # Odoo is PID1 and has already booted — with the image's stock conf and
@@ -2283,9 +2303,8 @@ def _cleanup_old_environment(
     team: TeamSettings,
     env_name: str,
 ) -> None:
-    # The rmtree below is the most destructive step of the dev create path,
-    # and it runs before the clone — so a name that folds onto a production
-    # would cost it its data without even needing the branch to exist.
+    # Only called to undo provisioning after this operation created the DB.
+    # Refuse production targets even on this error path.
     odoo_container_name = get_resource_name(
         env_name, "odoo", settings.prefix, team.team_id
     )
@@ -2312,20 +2331,15 @@ def _cleanup_old_environment(
 
     env_db = get_db_name(env_name, team.team_id)
 
+    if _db_exists(client, settings, env_db):
+        _exec_sql(client, settings, f'DROP DATABASE IF EXISTS "{env_db}" WITH (FORCE);')
+    # DROP ROLE must follow DROP DATABASE while the role owns the DB.
     try:
         creds = load_credentials(env_name, team.workspaces_dir, settings.db_user)
-        _drop_pg_role(client, settings, creds["pg_user"])
+        if creds["pg_user"] != settings.db_user:
+            _drop_pg_role(client, settings, creds["pg_user"])
     except Exception:
-        pass
-
-    if _db_exists(client, settings, env_db):
-        try:
-            _exec_sql(
-                client, settings, f'DROP DATABASE IF EXISTS "{env_db}" WITH (FORCE);'
-            )
-            logger.info("Dropped old database %s", env_db)
-        except Exception:
-            pass
+        logger.exception("Could not drop the role of '%s' during rollback", env_name)
 
     workspace_path = get_workspace_path(env_name, team.workspaces_dir)
     if os.path.exists(workspace_path):
@@ -2410,7 +2424,7 @@ def _init_empty_database(
             result.get("StatusCode", -1) if isinstance(result, dict) else int(result)
         )
         try:
-            logs = init_container.logs().decode("utf-8", errors="replace")
+            logs = bounded_logs(init_container).decode("utf-8", errors="replace")
         except Exception:
             logs = ""
     finally:
@@ -3067,6 +3081,33 @@ def adopt_existing_environment(
     }
 
 
+def _check_role_owner(
+    team: TeamSettings, env_name: str, *, excluding: str = ""
+) -> None:
+    from oduflow.env_credentials import generate_pg_username, recorded_roles
+
+    role = generate_pg_username(env_name, team.team_id)
+    for workspace, owner in recorded_roles(team.workspaces_dir).items():
+        if owner == role and workspace != excluding.replace("/", "-"):
+            raise ConflictError(
+                f"Database role '{role}' belongs to workspace '{workspace}'. Choose another environment name."
+            )
+
+
+def assert_environment_storage_free(
+    client: DockerClient, settings: Settings, team: TeamSettings, env_name: str
+) -> None:
+    """A missing container is not permission to discard retained data."""
+    workspace = get_workspace_path(env_name, team.workspaces_dir)
+    if os.path.lexists(workspace) or _db_exists(
+        client, settings, get_db_name(env_name, team.team_id)
+    ):
+        raise ConflictError(
+            f"Environment '{env_name}' has a retained workspace or database. Recover it or explicitly clean up the retained data first."
+        )
+    _check_role_owner(team, env_name)
+
+
 def create_environment(
     settings: Settings,
     team: TeamSettings,
@@ -3088,6 +3129,7 @@ def create_environment(
     branch_provenance: dict[str, str] | None = None,
     *,
     _preflight_port: PortReservation | None = None,
+    _image_id: str | None = None,
 ) -> dict[str, Any]:
     """Allocate routing state, then provision the environment itself.
 
@@ -3208,8 +3250,8 @@ def create_environment(
             if template_name is not None
             else contextlib.nullcontext()
         )
-        with snapshot:
-            return _create_environment_impl(
+        with snapshot, contextlib.ExitStack() as rollback:
+            result = _create_environment_impl(
                 settings,
                 team,
                 branch,
@@ -3229,7 +3271,11 @@ def create_environment(
                 base_branch=base_branch,
                 branch_provenance=branch_provenance,
                 preflight_port=_preflight_port,
+                rollback=rollback,
+                image_id=_image_id,
             )
+            rollback.pop_all()
+            return result
     except Exception:
         if reservation_active:
             try:
@@ -3267,6 +3313,9 @@ def _create_environment_impl(
     base_branch: str = "",
     branch_provenance: dict[str, str] | None = None,
     preflight_port: PortReservation | None = None,
+    *,
+    rollback: contextlib.ExitStack,
+    image_id: str | None,
 ) -> dict[str, Any]:
     env_name = env_name or branch
     if is_prod_env_name(env_name):
@@ -3357,7 +3406,6 @@ def _create_environment_impl(
     )
     ensure_team_network(client, settings, team)
 
-    _cleanup_old_environment(client, settings, team, env_name)
     workspace_path = get_workspace_path(env_name, team.workspaces_dir)
     # Live-mount mode: bind-mount the agent's own checkout
     # directly instead of cloning. The repo lives OUTSIDE the managed
@@ -3435,7 +3483,13 @@ def _create_environment_impl(
         },
     )
 
-    os.makedirs(workspace_path, exist_ok=True)
+    assert_environment_storage_free(client, settings, team, env_name)
+    image_cleanup.note_image_requested(odoo_image)
+    image_id = image_id or resolve_image(client, odoo_image, team)
+    os.makedirs(workspace_path, exist_ok=False)
+    # Until CREATE DATABASE succeeds this operation owns only the workspace.
+    # A concurrent collision at CREATE must never trigger a DROP.
+    rollback.callback(shutil.rmtree, workspace_path, ignore_errors=True)
 
     branch_created = False
     if local_mount:
@@ -3521,17 +3575,20 @@ def _create_environment_impl(
             f'CREATE DATABASE "{env_db}" TEMPLATE "{tpl_db}"{strategy} '
             f'TABLESPACE "{ts_name}";',
         )
+    else:
+        _exec_sql(
+            client,
+            settings,
+            f'CREATE DATABASE "{env_db}" TEMPLATE template0 TABLESPACE "{ts_name}";',
+        )
+    rollback.pop_all()
+    rollback.callback(_rollback_partial_environment, client, settings, team, env_name)
+    if template_name is not None:
         # The scheduled-sync snapshot this database came from, so a later sync
         # of the same snapshot does not reset it.
         from oduflow.template_generations import record_provenance
 
         record_provenance(team, env_name, template_name)
-    else:
-        _exec_sql(
-            client,
-            settings,
-            f'CREATE DATABASE "{env_db}" TABLESPACE "{ts_name}";',
-        )
     # A copy does not inherit its template's privileges: PUBLIC may connect to
     # it again. The role created next becomes the owner and keeps its access.
     restrict_database_access(client, settings, env_db)
@@ -3606,35 +3663,36 @@ def _create_environment_impl(
             team,
             env_name,
             env_db,
-            odoo_image,
+            image_id,
             odoo_volumes,
             template_name=template_name,
         )
-    else:
-        # No template — create a plain filestore directory on the host so data
-        # survives container restarts (no overlay needed).
+    if not any(
+        bind["bind"] == odoo_filestore_path(env_db) for bind in odoo_volumes.values()
+    ):
+        # Greenfield or a dump-only template. Always persist attachments.
         filestore_path = os.path.join(workspace_path, "filestore")
         os.makedirs(filestore_path, mode=0o777, exist_ok=True)
         os.chmod(filestore_path, 0o777)
-        _uid, _gid = get_odoo_uid_gid(client, odoo_image).split(":")
-        chown_recursive(filestore_path, int(_uid), int(_gid), client, odoo_image)
+        _uid, _gid = get_odoo_uid_gid(client, image_id).split(":")
+        chown_recursive(filestore_path, int(_uid), int(_gid), client, image_id)
         odoo_volumes[filestore_path] = {
-            "bind": f"/var/lib/odoo/.local/share/Odoo/filestore/{env_db}",
+            "bind": odoo_filestore_path(env_db),
             "mode": "rw",
         }
 
     sessions_path = os.path.join(workspace_path, "sessions")
     os.makedirs(sessions_path, mode=0o777, exist_ok=True)
     os.chmod(sessions_path, 0o777)
-    uid_str, gid_str = get_odoo_uid_gid(client, odoo_image).split(":")
-    chown_recursive(sessions_path, int(uid_str), int(gid_str), client, odoo_image)
+    uid_str, gid_str = get_odoo_uid_gid(client, image_id).split(":")
+    chown_recursive(sessions_path, int(uid_str), int(gid_str), client, image_id)
     odoo_volumes[sessions_path] = {
         "bind": "/var/lib/odoo/.local/share/Odoo/sessions",
         "mode": "rw",
     }
 
     run_kwargs: dict[str, Any] = dict(
-        image=odoo_image,
+        image=image_id,
         name=odoo_container_name,
         detach=True,
         network=get_team_network_name(team.team_id, settings.prefix),
@@ -3646,13 +3704,6 @@ def _create_environment_impl(
         restart_policy={"Name": "unless-stopped"},
         command=f"odoo -d {env_db} --dev=xml",
     )
-
-    image_cleanup.note_image_requested(odoo_image)
-    try:
-        logger.info("Pulling image %s", odoo_image)
-        client.images.pull(odoo_image)
-    except Exception as exc:
-        logger.warning("Could not pull image %s, using local copy: %s", odoo_image, exc)
 
     setup_logs: list[str] = []
     if template_check_error:
@@ -3674,35 +3725,23 @@ def _create_environment_impl(
             "No template — initialising Odoo with -i base (isolated container)",
             extra={"env_name": env_name},
         )
-        try:
-            init_log = _init_empty_database(
-                client,
-                settings,
-                team,
-                odoo_image,
-                env_db,
-                odoo_env,
-                odoo_volumes,
-                env_name,
-                odoo_conf_to_copy,
-            )
-        except Exception:
-            # Same rollback as a containers.run failure below: the database,
-            # role, filestore and workspace already exist.
-            logger.error(
-                "Base init failed for '%s'; rolling back partial environment",
-                env_name,
-            )
-            _rollback_partial_environment(client, settings, team, env_name)
-            raise
+        init_log = _init_empty_database(
+            client,
+            settings,
+            team,
+            image_id,
+            env_db,
+            odoo_env,
+            odoo_volumes,
+            env_name,
+            odoo_conf_to_copy,
+        )
         setup_logs.append(init_log)
 
     reservation = preflight_port
     try:
         if reservation is None:
-            reservation = _reserve_env_port(
-                client, settings, team, env_name, odoo_image
-            )
+            reservation = _reserve_env_port(client, settings, team, env_name, image_id)
         if settings.routing_mode == "traefik":
             url = f"{settings.public_scheme_for(team)}://{env_hostname(team, env_name, hostname)}"
             if reservation.port is not None:
@@ -3738,7 +3777,6 @@ def _create_environment_impl(
             "Environment startup or setup failed for '%s'; rolling back partial environment",
             env_name,
         )
-        _rollback_partial_environment(client, settings, team, env_name)
         if reservation is not None:
             _rollback_env_port(team, env_name, reservation)
         raise
@@ -3940,7 +3978,8 @@ def agent_env_uid(
     if uid is None:
         return None
     user, env = agent_exec_identity(uid)
-    code, _ = container.exec_run(
+    code, _ = execute(
+        container,
         [
             "sh",
             "-c",
@@ -3981,7 +4020,12 @@ config_path=$1
 mcp_url=$2
 brand_slug=$3
 [ -f "$config_path" ] || exit 0
-tmp_path="${config_path}.tmp.$$"
+checkout=$(dirname "$config_path")
+if git -C "$checkout" ls-files --error-unmatch -- .mcp.json >/dev/null 2>&1 || [ -L "$config_path" ]; then
+    echo "[clone-env] WARNING: preserving repository MCP configuration" >&2
+    exit 0
+fi
+tmp_path=$(mktemp "$config_path.tmp.XXXXXX")
 trap 'rm -f "$tmp_path"' EXIT
 jq --arg url "$mcp_url" --arg name "$4" --arg legacy "$5" \
   '.mcpServers = ((if (.mcpServers | type) == "object" then .mcpServers else {} end)
@@ -4053,6 +4097,7 @@ def _agent_config_hash(
     container_config: dict[str, Any],
     has_git_credentials: bool,
     ssh_key_fingerprint: str = "",
+    git_fingerprint: str = "",
 ) -> str:
     """Fingerprint of the config the agent container was created with.
 
@@ -4071,6 +4116,7 @@ def _agent_config_hash(
         {
             "container": container_config,
             "has_git_credentials": has_git_credentials,
+            "git_fingerprint": git_fingerprint,
             "ssh_key_fingerprint": ssh_key_fingerprint,
         },
         sort_keys=True,
@@ -4113,6 +4159,7 @@ def _prepare_agent_volumes(
         }
 
     script = """
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 if ! id agent >/dev/null 2>&1; then
     echo "incompatible coder image: missing required user 'agent'" >&2
     echo "build the current docker/agent image and configure [agent].image to that tag" >&2
@@ -4136,6 +4183,8 @@ fi
 if [ -f /run/oduflow/git-credentials ]; then
     install -m 600 -o agent -g agent \
         /run/oduflow/git-credentials /home/agent/.git-credentials
+else
+    rm -f -- /home/agent/.git-credentials
 fi
 if [ -f /run/oduflow/ssh-key ]; then
     install -d -m 700 -o agent -g agent /home/agent/.ssh
@@ -4154,7 +4203,27 @@ fi
     )
 
 
+def refresh_agent_credentials(settings: Settings, team: TeamSettings) -> None:
+    """Apply the new credential fingerprint and re-seed every private HOME."""
+    if team.agent_enabled:
+        try:
+            _ensure_agent_container(get_client(), settings, team)
+        except Exception:
+            logger.warning(
+                "Cannot refresh agent credentials for team %s",
+                team.team_id,
+                exc_info=True,
+            )
+
+
 def _ensure_agent_container(
+    client: DockerClient, settings: Settings, team: TeamSettings
+) -> None:
+    with keyed_mutex(f"agent-container:{team.team_id}"):
+        _ensure_agent_container_locked(client, settings, team)
+
+
+def _ensure_agent_container_locked(
     client: DockerClient, settings: Settings, team: TeamSettings
 ) -> None:
     """Ensure the team's coding-agent container (best-effort, opt-in).
@@ -4210,8 +4279,16 @@ def _ensure_agent_container(
         ssh_key_file = git_ops.ssh_key_path(team.ssh_dir())
         ssh_fingerprint = git_ops.ssh_key_fingerprint(team.ssh_dir())
         container_config = _agent_container_config(settings, team, agent_env)
+        import hashlib
+
+        git_fingerprint = ""
+        if has_git_credentials:
+            with contextlib.suppress(FileNotFoundError):
+                git_fingerprint = hashlib.sha256(
+                    pathlib.Path(cred_file).read_bytes()
+                ).hexdigest()
         config_hash = _agent_config_hash(
-            container_config, has_git_credentials, ssh_fingerprint
+            container_config, has_git_credentials, ssh_fingerprint, git_fingerprint
         )
 
         container_name = get_agent_container_name(team.team_id, settings.prefix)
@@ -4333,8 +4410,17 @@ def _agent_exec(
     **kwargs: Any,
 ) -> bool:
     """Run one agent-container exec; log a non-zero exit and report success."""
-    exit_code, output = container.exec_run(cmd, **kwargs)
+    if kwargs.get("user") == "root":
+        kwargs["environment"] = {
+            "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+        }
+    exit_code, output = execute(container, cmd, seconds=300, **kwargs)
     if exit_code in (0, None):
+        if isinstance(output, bytes) and b"[clone-env] WARNING:" in output:
+            logger.warning(
+                "%s: checkout or local configuration preserved. Review the agent workspace before continuing.",
+                what,
+            )
         return True
     detail = (
         output.decode("utf-8", "replace")
@@ -4558,7 +4644,8 @@ def _agent_rename_env(
         # Root: the parents belong to the shared agent user, the directories
         # to the environment.
         with contextlib.suppress(Exception):
-            container.exec_run(
+            execute(
+                container,
                 [
                     "sh",
                     "-c",
@@ -4608,7 +4695,8 @@ def _agent_remove_env(
     # An environment from before per-environment identities: its checkout
     # and attachments still belong to the shared agent user.
     with contextlib.suppress(Exception):
-        container.exec_run(
+        execute(
+            container,
             [
                 "rm",
                 "-rf",
@@ -4618,6 +4706,16 @@ def _agent_remove_env(
             ],
             user="root",
         )
+
+
+def _forget_agent_environment(
+    client: DockerClient, settings: Settings, team: TeamSettings, env_name: str
+) -> None:
+    from oduflow import agent_sessions
+
+    _agent_remove_env(client, settings, team, env_name)
+    with contextlib.suppress(Exception):
+        agent_sessions.clear_session(team, env_name)
 
 
 def _remove_agent_container(
@@ -4708,29 +4806,15 @@ def require_environment(settings: Settings, team: TeamSettings, env_name: str) -
 def get_env_token(settings: Settings, team: TeamSettings, env_name: str) -> str | None:
     """Return the per-environment MCP access token.
 
-    The token lives in the team's registry (``mcp_tokens.json``), keyed by the
-    environment name, so it survives container recreation. A container whose
-    team registry has no record (state restored from a pre-registry backup)
-    falls back to the legacy ``oduflow.mcp_token`` label and adopts it into the
-    registry so it resolves again. Returns ``None`` for environments created
-    before tokens existed.
+    Only the team registry can authorize an existing environment.
     """
     client = get_client()
     container_name = get_resource_name(env_name, "odoo", settings.prefix, team.team_id)
     try:
-        container = client.containers.get(container_name)
+        client.containers.get(container_name)
     except docker.errors.NotFound:
         raise NotFoundError(f"Environment '{env_name}' does not exist.")
-    token = env_tokens.get(team, env_name)
-    if token:
-        return token
-    legacy = container.labels.get(env_tokens.MCP_TOKEN_LABEL) or None
-    if legacy:
-        try:
-            env_tokens.adopt(team, env_name, legacy)
-        except (OSError, ValueError) as e:
-            logger.warning("Could not adopt legacy MCP token for '%s': %s", env_name, e)
-    return legacy
+    return env_tokens.get(team, env_name)
 
 
 def get_note(settings: Settings, team: TeamSettings, env_name: str) -> str:
@@ -4759,6 +4843,16 @@ def set_note(
     return {"env_name": env_name, "note": note}
 
 
+def _require_canonical_name(
+    labels: dict[str, str], settings: Settings, env_name: str
+) -> None:
+    canonical = labels.get(settings.branch_label)
+    if isinstance(canonical, str) and canonical and canonical != env_name:
+        raise ConflictError(
+            f"Use this environment's recorded name '{canonical}' instead of '{env_name}'."
+        )
+
+
 def delete_environment(
     settings: Settings,
     team: TeamSettings,
@@ -4772,7 +4866,8 @@ def delete_environment(
     ``preserve_access=True`` (the recreate paths) keeps the environment's
     name-keyed credentials — the dashboard share secret and the scoped MCP
     token — so links and MCP clients configured against this name keep working
-    on the replacement environment. A plain delete revokes both: a *future*
+    on the replacement environment. Its agent UID, HOME, checkout, attachments
+    and chat sessions also survive. A plain delete revokes both credentials: a *future*
     unrelated environment under the same name must not be reachable with
     credentials handed out for this one.
 
@@ -4835,8 +4930,38 @@ def delete_environment(
     if label is not None and label != team.team_id:
         existing = None
         container_labels = {}
+    _require_canonical_name(container_labels, settings, env_name)
     if existing is None and not os.path.exists(workspace_path):
         raise NotFoundError(f"Environment '{env_name}' does not exist.")
+
+    # Validate both the workspace record and the cluster's own catalog
+    # before removing the container, credentials or other recovery state.
+    creds = load_credentials(env_name, team.workspaces_dir, settings.db_user)
+    role = creds["pg_user"]
+    if not owns_dev_pg_name(settings, team, env_db) or (
+        role != settings.db_user
+        and not owns_dev_pg_name(settings, team, role, role=True)
+    ):
+        raise ConflictError(
+            "Cannot verify ownership of the environment database or role."
+        )
+    predicate = f"d.datname = '{env_db}'"
+    if role != settings.db_user:
+        # A renamed environment can legitimately use its original role.
+        # That role must never be dropped while it owns a different DB.
+        predicate += f" OR pg_get_userbyid(d.datdba) = '{role}'"
+    rows = _exec_sql(client, settings, ENV_DATABASE_OWNERS_SQL + f"WHERE {predicate};")
+    for row in rows.splitlines():
+        db_name, _, rest = row.partition("|")
+        placement, _, owner = rest.partition("|")
+        if (
+            db_name != env_db
+            or not owns_dev_database(settings, team, db_name, placement, owner)
+            or (role != settings.db_user and owner not in {role, settings.db_user})
+        ):
+            raise ConflictError(
+                "Cannot verify ownership of the environment database or role."
+            )
 
     warnings: list[str] = []
 
@@ -4844,18 +4969,10 @@ def delete_environment(
 
     logger.info("Deleting environment", extra={"env_name": env_name})
 
-    _agent_remove_env(client, settings, team, env_name)
-
-    # Forget any stored ACP chat sessions for this env (host-side state, so
-    # cleared regardless of the agent container's presence) — a later env of the
-    # same name then starts a fresh conversation instead of resuming this one.
-    from oduflow import agent_sessions
-
-    with contextlib.suppress(Exception):
-        agent_sessions.clear_session(team, env_name)
-
-    if team.hostname_registry_path or team.data_dir:
-        release_hostname(_hostname_registry_path(team), env_name)
+    if not preserve_access:
+        _forget_agent_environment(client, settings, team, env_name)
+        if team.hostname_registry_path or team.data_dir:
+            release_hostname(_hostname_registry_path(team), env_name)
 
     if existing is not None:
         try:
@@ -4878,13 +4995,14 @@ def delete_environment(
         logger.warning(msg, extra={"env_name": env_name})
         warnings.append(msg)
 
-    creds = load_credentials(env_name, team.workspaces_dir, settings.db_user)
-    try:
-        _drop_pg_role(client, settings, creds["pg_user"])
-    except Exception as exc:
-        msg = f'Failed to drop PG role "{creds["pg_user"]}": {exc}'
-        logger.warning(msg, extra={"env_name": env_name})
-        warnings.append(msg)
+    else:
+        if role != settings.db_user:
+            try:
+                _drop_pg_role(client, settings, role)
+            except Exception as exc:
+                msg = f'Failed to drop PG role "{role}": {exc}'
+                logger.warning(msg, extra={"env_name": env_name})
+                warnings.append(msg)
 
     if delete_branch:
         # Deliberately late: every step that can still abort the teardown
@@ -4927,6 +5045,15 @@ def delete_environment(
     return warnings
 
 
+def _preflight_extras(team: TeamSettings, extras: dict[str, str] | None) -> None:
+    if extras:
+        from oduflow.extra_addons import ensure_shared_checkout, validate_extra_addons
+
+        validate_extra_addons(extras)
+        for repo, ref in extras.items():
+            ensure_shared_checkout(team, repo, ref)
+
+
 def recreate_environment(
     settings: Settings,
     team: TeamSettings,
@@ -4966,6 +5093,7 @@ def recreate_environment(
     except docker.errors.NotFound:
         raise NotFoundError(f"Environment '{env_name}' not found.")
 
+    _require_canonical_name(labels, settings, env_name)
     repo_url = labels.get(settings.repo_label, "")
     odoo_image = labels.get(settings.image_label, "")
     template_raw = labels.get("oduflow.template", "")
@@ -5029,24 +5157,39 @@ def recreate_environment(
     # Same for a stopped database server or a template without its database.
     _ensure_system_ready(client, settings, team, template_name, odoo_image)
 
-    # A token still living only in the legacy container label (registry record
-    # lost to a pre-registry backup restore or a failed migration adopt) dies
-    # with the container below. Adopt it into the registry first — same
-    # pattern as get_env_token — so the recreate preserves it instead of
-    # rotating exactly the credential preserve_access exists to keep.
-    legacy_token = labels.get(env_tokens.MCP_TOKEN_LABEL) or None
-    if legacy_token:
+    if local_path and not os.path.isdir(local_path):
+        raise PrerequisiteNotMetError("The live-mounted checkout is missing.")
+    if repo_url and not local_path:
+        from oduflow.git_ops import inject_credential_user
+
         try:
-            env_tokens.adopt(team, env_name, legacy_token)
-        except (OSError, ValueError) as e:
-            logger.warning("Could not adopt legacy MCP token for '%s': %s", env_name, e)
+            subprocess.run(
+                [
+                    "git",
+                    "ls-remote",
+                    "--exit-code",
+                    "--heads",
+                    "--",
+                    inject_credential_user(repo_url, git_user),
+                    f"refs/heads/{git_branch}",
+                ],
+                env=git_env_for_team(team.git_credentials_file(), team.ssh_dir()),
+                capture_output=True,
+                timeout=60,
+                check=True,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise PrerequisiteNotMetError(
+                f"Cannot fetch branch '{git_branch}'. Existing environment retained."
+            ) from exc
+    _preflight_extras(team, extra_addons)
+    image_id = resolve_image(client, odoo_image, team) if odoo_image else None
 
     # A legacy Traefik environment can have no port yet. Check capacity while
     # the existing environment is still intact, and retain the reservation
     # across the delete/create gap.
-    # Use the existing image for the inert probe. The recorded tag might no
-    # longer be local even though the old container still has its image.
-    probe_image = str(container.attrs.get("Image") or odoo_image)
+    # Use the inspected immutable image for the inert publication probe.
+    probe_image = image_id or str(container.attrs.get("Image") or odoo_image)
     reservation = _reserve_env_port(
         client, settings, team, env_name, probe_image, container
     )
@@ -5071,7 +5214,19 @@ def recreate_environment(
             hostname=hostname,
             hostname_source=hostname_source,
             branch_provenance=branch_provenance or None,
+            auto_install_modules=[
+                m
+                for m in labels.get("oduflow.auto_install_modules", "").split(",")
+                if m
+            ]
+            or None,
+            stack_labels={
+                k: v for k, v in labels.items() if k.startswith("oduflow.stack")
+            }
+            or None,
+            sanitize=labels.get("oduflow.stack-sanitize", "true") != "false",
             _preflight_port=reservation,
+            _image_id=image_id,
         )
     except BaseException:
         # The old environment is gone and its replacement never appeared, so
@@ -5079,9 +5234,12 @@ def recreate_environment(
         # propagating: a future unrelated environment created under this name
         # must not be reachable with them (delete_environment's invariant).
         _rollback_env_port(team, env_name, reservation)
+        if team.hostname_registry_path or team.data_dir:
+            release_hostname(_hostname_registry_path(team), env_name)
         env_share.remove(team, env_name)
         env_tokens.remove(team, env_name)
         invalidate_cache()
+        _forget_agent_environment(client, settings, team, env_name)
         raise
 
 
@@ -5218,7 +5376,7 @@ def list_environments(
             env["status"] = "partial"
         else:
             env["status"] = "running"
-        rec = records.get(env_name, {})
+        rec = records.get(env_name.replace("/", "-"), {})
         env["last_activity"] = rec.get("last_activity", "")
         env["stopped_at"] = rec.get("stopped_at", "")
         env["stopped_by"] = rec.get("stopped_by", "")
@@ -5321,6 +5479,14 @@ def restart_environment(
             f"Environment '{env_name}' does not exist. Use create_environment first."
         )
     _assert_team_owns(odoo_container, settings, team, env_name)
+    ensure_overlay_mounted(
+        client,
+        settings,
+        team,
+        env_name,
+        odoo_container.labels,
+        _container_image(odoo_container, settings),
+    )
     odoo_container.restart()
 
     logger.info("Environment restarted", extra={"env_name": env_name})
@@ -5630,7 +5796,7 @@ def get_environment_info(
                 f"Environment '{env_name}' does not exist. Use create_environment first."
             )
 
-    rec = activity.get_all(team).get(env_name, {})
+    rec = activity.get_all(team).get(env_name.replace("/", "-"), {})
     result["protected"] = is_protected(settings, team, env_name)
     result["last_activity"] = rec.get("last_activity", "")
     result["stopped_at"] = rec.get("stopped_at", "")
@@ -6163,9 +6329,10 @@ def _narrow_auto_plan(
         names.update(m for m in unit_owners if m)
         names.update(rec["modules_to_upgrade"])
 
-    # These names come from repository paths: one that is not a plain module
-    # name never reaches SQL, and the plan keeps it exactly as classified.
-    lookup = tuple(sorted(m for m in names if _MODULE_NAME_RE.match(m)))
+    # A data file can sit outside any module. Invalid directory names
+    # cannot be passed to the upgrade command, even when lookup fails.
+    invalid = {m for m in names if not _MODULE_NAME_RE.fullmatch(m)}
+    lookup = tuple(sorted(names - invalid))
     states: dict[str, str] = {}
     if lookup:
         try:
@@ -6211,11 +6378,15 @@ def _narrow_auto_plan(
         to_install: list[str] = []
         to_upgrade: list[str] = []
         for module in rec["modules_to_upgrade"]:
+            if module in invalid:
+                continue
             if module in known and not installed(module):
                 not_installed.add(module)
             else:
                 to_upgrade.append(module)
         for module in rec["modules_to_install"]:
+            if module in invalid:
+                continue
             if installed(module):
                 to_upgrade.append(module)
             elif is_production:
@@ -6236,6 +6407,8 @@ def _narrow_auto_plan(
         )
 
     warnings: list[str] = []
+    if invalid:
+        warnings.append(f"Skipped invalid module names: {', '.join(sorted(invalid))}.")
     if skipped_new:
         warnings.append(
             "Skipped new modules (auto mode never installs modules on a "
@@ -6249,6 +6422,23 @@ def _narrow_auto_plan(
             "installed modules; install them explicitly if they are wanted."
         )
     return merge_recommendations(narrowed), warnings
+
+
+def _apply_marker(team: TeamSettings, env_name: str) -> pathlib.Path:
+    return (
+        pathlib.Path(get_workspace_path(env_name, team.workspaces_dir))
+        / ".pending-apply.json"
+    )
+
+
+def _pending_apply(team: TeamSettings, env_name: str) -> dict[str, Any]:
+    try:
+        pending = json.loads(_apply_marker(team, env_name).read_text())
+    except FileNotFoundError:
+        return {}
+    if not isinstance(pending, dict):
+        raise PrerequisiteNotMetError("The pending module update record is unreadable.")
+    return pending
 
 
 def pull_environment(
@@ -6304,13 +6494,14 @@ def pull_environment(
     an auto action other than ``none``). Production hangs its pre-update
     snapshot here, so a deploy with nothing to apply never pays for it.
     """
+    from oduflow.fsutil import atomic_write_private_json
     from oduflow.git_analysis import (
         _is_active_dep_file,
         guardrail_warnings,
         merge_recommendations,
         recommend,
     )
-    from oduflow.git_ops import pull_repo
+    from oduflow.git_ops import diff_names, pull_repo
 
     client = get_client()
     odoo_container_name = get_resource_name(
@@ -6342,6 +6533,25 @@ def pull_environment(
     pending_extra_checkouts: dict[str, str] = {}
     pending_extra_revisions: dict[str, str] = {}
     extra_mount_switch_needed = False
+    # A checkout can move before dependencies or module upgrades succeed.
+    # Retain the last applied base outside the bind mount until all steps pass.
+    tracked = not is_local and not is_production
+    pending = _pending_apply(team, env_name) if tracked else {}
+    retry_head = pending.get("head")
+    reinstall_all_deps = reinstall_all_deps or bool(pending.get("dependencies"))
+
+    def remember_base(head: str) -> None:
+        if not tracked:
+            return
+        pending.setdefault("head", head)
+        if reinstall_all_deps:
+            pending["dependencies"] = True
+        atomic_write_private_json(str(_apply_marker(team, env_name)), pending)
+
+    def complete_apply() -> None:
+        if tracked and pending:
+            _apply_marker(team, env_name).unlink(missing_ok=True)
+
     if is_local:
         _trace("pull_environment(%s): live-mount, detecting local changes", env_name)
         base_ref, all_changed = _detect_local_changes(repo_path, env_name, team)
@@ -6355,8 +6565,16 @@ def pull_environment(
             _trace("pull_environment(%s): git pull started", env_name)
             git_branch = container_obj.labels.get("oduflow.git_branch", env_name)
             old_head, changed_files = pull_repo(
-                repo_path, git_branch, cred_file=team.git_credentials_file()
+                repo_path,
+                git_branch,
+                cred_file=team.git_credentials_file(),
+                before_reset=remember_base if tracked else None,
             )
+        if tracked and (changed_files or reinstall_all_deps):
+            remember_base(old_head)
+        if retry_head and retry_head != old_head:
+            old_head = retry_head
+            changed_files = diff_names(repo_path, old_head)
         base_ref = old_head
         classify_units.append((repo_path, old_head, changed_files))
 
@@ -6409,10 +6627,15 @@ def pull_environment(
                 stored_revisions = {}
             if not isinstance(stored_revisions, dict):
                 stored_revisions = {}
+            if tracked and "extras" not in pending:
+                pending["extras"] = dict(stored_revisions)
+                remember_base(old_head)
             current_sources = _extra_checkout_sources(container_obj, iter(extra_addons))
             for repo_name, branch in extra_addons.items():
                 source = current_sources.get(repo_name, "")
-                current_revision = str(stored_revisions.get(repo_name, ""))
+                current_revision = str(
+                    pending.get("extras", stored_revisions).get(repo_name, "")
+                )
                 if not current_revision and source:
                     current_revision = checkout_revision(source)
                 checkout = ensure_shared_checkout(
@@ -6557,6 +6780,9 @@ def pull_environment(
                 # recreate destroys them. update_environment reinstalls apt +
                 # pip for the main repo and every extra checkout from the new
                 # mount sources, which is exactly the recovery needed here.
+                if tracked:
+                    pending["dependencies"] = True
+                    remember_base(old_head)
                 updated = update_environment(
                     settings,
                     team,
@@ -6581,6 +6807,7 @@ def pull_environment(
                         updated["exit_code"],
                         "\n".join(updated["setup_logs"]),
                     )
+                complete_apply()
                 return {
                     "action": "none",
                     "extra_addons_cache_migrated": True,
@@ -6590,6 +6817,7 @@ def pull_environment(
                         "shared immutable checkout cache."
                     ),
                 }
+            complete_apply()
             return {
                 "action": "none",
                 "message": (
@@ -6642,6 +6870,9 @@ def pull_environment(
             )
         if rename_to:
             recreate_kwargs["rename_to"] = rename_to
+        if tracked:
+            pending["dependencies"] = True
+            remember_base(old_head)
         updated = update_environment(
             settings,
             team,
@@ -6712,8 +6943,10 @@ def pull_environment(
             "Nothing to apply: the pulled changes only touch modules that are "
             "not installed in this database (see warnings)."
         )
-    if is_local and int(result.get("exit_code", 0)) == 0:
-        _write_local_snapshot(repo_path, env_name, team)
+    if int(result.get("exit_code", 0)) == 0:
+        complete_apply()
+        if is_local:
+            _write_local_snapshot(repo_path, env_name, team)
     return result
 
 
@@ -6859,6 +7092,7 @@ def switch_environment_branch(
         return result
 
     fetch_branch(repo_path, branch, cred_file=team.git_credentials_file())
+    _preflight_extras(team, extra_override)
 
     # fetch_branch above succeeded, so the target branch exists on origin and
     # was not created by this switch: what the container recorded about the
@@ -6879,6 +7113,15 @@ def switch_environment_branch(
     # dependencies whose descriptors are unchanged between the two branches.
     # A requested rename rides on this same recreate.
     previous_env_name = env_name
+    # A failed checkout after label replacement still needs to restore all
+    # dependencies on the next pull, including on an otherwise empty diff.
+    marker = _apply_marker(team, env_name)
+    if marker.parent.is_dir():
+        from oduflow.fsutil import atomic_write_private_json
+
+        atomic_write_private_json(
+            str(marker), {**_pending_apply(team, env_name), "dependencies": True}
+        )
     update_environment(
         settings,
         team,
@@ -7032,6 +7275,7 @@ def check_rename_target(
 
     old_db = get_db_name(env_name, team.team_id)
     new_db = get_db_name(new_name, team.team_id)
+    _check_role_owner(team, new_name, excluding=env_name)
     if new_db != old_db and _db_exists(client, settings, new_db):
         raise ConflictError(
             f"Database '{new_db}' (derived from '{new_name}') already exists. "
@@ -7269,6 +7513,7 @@ def update_environment(
             "Updating a live-mounted environment requires the local CLI or stdio MCP."
         )
 
+    _require_canonical_name(container.labels, settings, env_name)
     if rename_to == env_name:
         rename_to = None
     if rename_to:
@@ -7297,24 +7542,13 @@ def update_environment(
     # as sha256:..., so prefer the persisted tag before falling back to it.
     # Capture the current digest so we can report whether the running image
     # actually changed after the pull.
-    try:
-        current_image = container.image.tags[0]
-    except (IndexError, Exception):
-        current_image = (
-            labels.get(settings.image_label) or container.attrs["Config"]["Image"]
-        )
-    odoo_image = image_override or current_image
+    odoo_image = image_override or _container_image(container, settings)
     if image_override:
         require_postgres_for_odoo(client, settings, odoo_image)
     try:
         old_digest = container.image.id
     except Exception:
         old_digest = container.attrs.get("Image", "")
-    run_image = (
-        old_digest
-        if not pull_image and not image_override and old_digest
-        else odoo_image
-    )
 
     # User-supplied environment variables: an explicit override wins (full
     # replace), otherwise restore from the persisted label. The DB connection
@@ -7353,26 +7587,14 @@ def update_environment(
     raw_cmd = container.attrs["Config"].get("Cmd") or []
     command = " ".join(raw_cmd) if raw_cmd else None
 
-    # Validate the target image is available BEFORE removing the old container,
-    # so a bad or unreachable image does not leave the env with no container
-    # at all (#49). If the pull fails, fall back to a local copy; if there is
-    # none, abort with the existing environment left untouched.
-    image_updated = False
+    # Resolve before touching the old container. A failed pull must not
+    # select an arbitrary image from another team's local cache.
     image_cleanup.note_image_requested(odoo_image)
-    if pull_image:
-        try:
-            logger.info("Pulling image %s", odoo_image)
-            new_image_obj = client.images.pull(odoo_image)
-            image_updated = bool(old_digest) and new_image_obj.id != old_digest
-        except Exception as exc:
-            logger.warning("Could not pull image %s: %s", odoo_image, exc)
-            try:
-                client.images.get(odoo_image)
-            except docker.errors.ImageNotFound:
-                raise PrerequisiteNotMetError(
-                    f"Image '{odoo_image}' could not be pulled and is not available "
-                    "locally; leaving the existing environment untouched."
-                ) from exc
+    if pull_image or image_override:
+        run_image = resolve_image(client, odoo_image, team)
+    else:
+        run_image = inspected_image_id(container.image)
+    image_updated = bool(old_digest) and run_image != old_digest
 
     target_env = rename_to or env_name
     if requested_hostname:
@@ -7423,10 +7645,12 @@ def update_environment(
     role_provisioned = False
     was_running = container.status == "running"
 
+    ensure_overlay_mounted(client, settings, team, env_name, labels, run_image)
     reservation = _reserve_env_port(
         client, settings, team, env_name, run_image, container, keep_port_binding=True
     )
     setup_logs: list[str] = []
+    stopped_after_rename = False
 
     try:
         logger.info(
@@ -7480,12 +7704,29 @@ def update_environment(
             except Exception as exc:
                 # The old container is already removed and cannot be brought back
                 # from here; a bare ALTER DATABASE / rename error would hide that.
-                # State exactly what the failed operation left behind.
+                # Registry errors can follow a successful workspace and DB
+                # move. Report only state we can still establish.
+                workspace_names = [
+                    n
+                    for n in (env_name, rename_to)
+                    if os.path.isdir(get_workspace_path(n, team.workspaces_dir))
+                ]
+                database_names = []
+                try:
+                    database_names = [
+                        n
+                        for n in (env_name, rename_to)
+                        if _db_exists(client, settings, get_db_name(n, team.team_id))
+                    ]
+                except Exception:
+                    logger.warning("Cannot inspect databases after rename failure")
                 raise FlowError(
                     f"Renaming '{env_name}' to '{rename_to}' failed after the old "
-                    f"container was already removed: {exc} The database and "
-                    f"workspace are intact under '{env_name}', but the environment "
-                    "currently has no container."
+                    f"container was already removed: {exc} "
+                    f"Workspace found under {', '.join(workspace_names) or 'an unknown name'}. "
+                    f"Database found under {', '.join(database_names) or 'an unknown name'}. "
+                    f"Check registry entries under both '{env_name}' and '{rename_to}' "
+                    "before recovery. The environment currently has no container."
                 ) from exc
             renamed_from = env_name
             # A move, not a re-clone: the checkout can hold the agent's uncommitted
@@ -7512,34 +7753,6 @@ def update_environment(
                 command = command.replace(old_db_name, new_db_name)
 
         # ------------------------------------------------------------------
-        # 3. Re-mount filestore overlay if needed (only for overlay-mode envs)
-        # ------------------------------------------------------------------
-        fs_paths = get_filestore_paths(env_name, team.workspaces_dir)
-        merged = fs_paths["merged"]
-        has_overlay_dirs = os.path.isdir(fs_paths["upper"])
-        # ``os.path.isdir(merged)`` used to be part of this condition and silently
-        # excluded the stale case, where it reports False (ENOTCONN) — the one
-        # state that most needs a remount.
-        if has_overlay_dirs and overlay_mount_state(merged) != MOUNT_ALIVE:
-            env_db = get_db_name(env_name, team.team_id)
-            template_name = labels.get("oduflow.template", "none")
-            if template_name and template_name != "none":
-                try:
-                    _tmp_vols: dict[str, Any] = {}
-                    _mount_filestore(
-                        client,
-                        settings,
-                        team,
-                        env_name,
-                        env_db,
-                        run_image,
-                        _tmp_vols,
-                        template_name=template_name,
-                        force_overlay=True,
-                    )
-                except Exception as exc:
-                    logger.warning("Could not re-mount filestore overlay: %s", exc)
-
         # Re-create PG role in case PG container was recreated
         if not role_provisioned:
             env_db = get_db_name(env_name, team.team_id)
@@ -7614,13 +7827,36 @@ def update_environment(
                 creds["pg_user"],
                 url,
             )
+        # A rename unmounts the overlay. If it cannot be restored, keep the
+        # replacement inspectable under its new name and retain its port.
+        # Docker must never start Odoo against the raw merged directory.
+        if renamed_from:
+            try:
+                ensure_overlay_mounted(
+                    client, settings, team, env_name, labels, run_image
+                )
+            except Exception as exc:
+                if reservation.port is not None:
+                    run_kwargs["ports"] = _odoo_port_binding(settings, reservation.port)
+                stopped = client.containers.create(**run_kwargs)
+                stopped_after_rename = True
+                try:
+                    _reapply_odoo_conf(settings, team, env_name, stopped)
+                except Exception:
+                    logger.exception("Could not stage configuration for '%s'", env_name)
+                raise FlowError(
+                    f"Renamed to '{env_name}', but the filestore could not be mounted. "
+                    "The replacement container remains stopped. Repair the mount "
+                    "and run update_environment to finish setup."
+                ) from exc
         new_container, host_port = _run_env_container(
             client, settings, reservation.port, run_kwargs, setup_logs
         )
         if host_port is None:
             _rollback_env_port(team, env_name, reservation)
     except BaseException:
-        _rollback_env_port(team, env_name, reservation)
+        if not stopped_after_rename:
+            _rollback_env_port(team, env_name, reservation)
         raise
 
     if clear_hostname_after_update:

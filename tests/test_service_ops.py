@@ -21,6 +21,8 @@ from oduflow.settings import Settings, TeamSettings
 
 TEST_TEAM = TeamSettings(
     team_id="1",
+    allow_host_mode=True,
+    allow_privileged_services=True,
     data_dir="/tmp/flow-test",
     port_registry_path="/tmp/flow-test/ports.json",
     port_range_start=50000,
@@ -82,6 +84,8 @@ def _fake_team_network(monkeypatch):
 
 TRAEFIK_TEAM = TeamSettings(
     team_id="1",
+    allow_host_mode=True,
+    allow_privileged_services=True,
     hostname="example.com",
     data_dir="/tmp/flow-test",
     port_registry_path="/tmp/flow-test/ports.json",
@@ -107,6 +111,8 @@ def mock_docker_client():
         patch("oduflow.docker_ops.volume_ops.get_client") as vol_mock,
     ):
         client_instance = MagicMock()
+        client_instance.images.pull.return_value.id = "sha256:registry"
+        client_instance.images.get.return_value.id = "sha256:built"
         svc_mock.return_value = client_instance
         sys_mock.return_value = client_instance
         vol_mock.return_value = client_instance
@@ -462,7 +468,8 @@ class TestCreateService:
 
         run_kwargs = mock_docker_client.containers.run.call_args
         assert run_kwargs[1]["name"] == "oduflow-1-svc-redis"
-        assert run_kwargs[1]["image"] == "redis:7"
+        assert run_kwargs[1]["image"] == "sha256:registry"
+        assert run_kwargs[1]["labels"]["oduflow.service_image"] == "redis:7"
         assert run_kwargs[1]["network"] == "oduflow-1-net"
         assert run_kwargs[1]["ports"] == {"6379/tcp": 6379}
         assert run_kwargs[1]["labels"]["oduflow.managed"] == "true"
@@ -704,6 +711,13 @@ class TestCreateService:
         mock_docker_client.images.pull.assert_not_called()
 
     def test_create_traefik_mounts_acme_with_user_volumes(self, mock_docker_client):
+        mock_docker_client.volumes.get.return_value.attrs = {
+            "Labels": {
+                "oduflow.team": "1",
+                "oduflow.managed": "true",
+                "oduflow.volume": "data",
+            }
+        }
         mock_docker_client.containers.get.side_effect = docker.errors.NotFound("nf")
 
         service_ops.create_service(
@@ -721,6 +735,13 @@ class TestCreateService:
         }
 
     def test_create_traefik_host_mode_mounts_acme(self, mock_docker_client):
+        mock_docker_client.volumes.get.return_value.attrs = {
+            "Labels": {
+                "oduflow.team": "1",
+                "oduflow.managed": "true",
+                "oduflow.volume": "fs-sounds",
+            }
+        }
         mock_docker_client.containers.get.side_effect = docker.errors.NotFound("nf")
 
         service_ops.create_service(
@@ -752,6 +773,13 @@ class TestCreateService:
     def test_create_traefik_rejects_user_mount_at_reserved_path(
         self, mock_docker_client
     ):
+        mock_docker_client.volumes.get.return_value.attrs = {
+            "Labels": {
+                "oduflow.team": "1",
+                "oduflow.managed": "true",
+                "oduflow.volume": "config",
+            }
+        }
         mock_docker_client.containers.get.side_effect = docker.errors.NotFound("nf")
 
         with pytest.raises(ConflictError, match="inside reserved '/etc/traefik'"):
@@ -1391,6 +1419,7 @@ class TestUpdateService:
     def _make_container(self, image_tags, labels, attrs):
         container = MagicMock()
         container.image.tags = image_tags
+        container.image.id = "sha256:old"
         container.labels = {"oduflow.team": "1", **labels}
         container.attrs = attrs
         return container
@@ -1513,7 +1542,7 @@ class TestUpdateService:
             # Update verifies before the pull and again before removal.
             # Creation resolves the actual binds under the same lock.
             assert mock_resolve.call_count == 3
-            mock_resolve.assert_any_call(TEST_TEAM, volumes)
+            mock_resolve.assert_any_call(TEST_TEAM, volumes, TEST_SETTINGS)
 
     def test_update_preserves_preset_command(self, mock_docker_client):
         """An update with no command override keeps the preset's command."""
@@ -2328,7 +2357,7 @@ class TestUpdateService:
         run_kwargs = mock_docker_client.containers.run.call_args
         assert run_kwargs[1]["ports"] == {"6380/tcp": 6380}
 
-    def test_update_port_conflict_points_at_create_service(self, mock_docker_client):
+    def test_update_port_conflict_restores_previous_service(self, mock_docker_client):
         container = self._make_container(
             image_tags=["redis:7"],
             labels={"oduflow.managed": "true", "oduflow.service": "redis"},
@@ -2368,11 +2397,11 @@ class TestUpdateService:
                 TEST_SETTINGS, TEST_TEAM, "redis", port_override=6380
             )
 
-        # The old container is already gone, so the retry path is create_service.
         assert "host port 6380 is already allocated" in str(exc_info.value)
-        assert "call create_service again" in str(exc_info.value)
+        assert "call update_service" in str(exc_info.value)
         container.stop.assert_called_once()
-        container.remove.assert_called_once_with(v=True)
+        container.remove.assert_not_called()
+        container.rename.assert_called_with("oduflow-1-svc-redis")
 
     def test_update_port_override_repairs_legacy_host_mode(self, mock_docker_client):
         """port_override repairs a legacy host-mode service whose port cannot be inferred.
@@ -2775,7 +2804,9 @@ class TestGetServiceLogs:
 
         assert "log line 1" in output
         assert "log line 2" in output
-        container.logs.assert_called_with(tail=50, timestamps=True)
+        container.logs.assert_called_with(
+            stream=True, follow=False, tail=50, timestamps=True
+        )
 
     def test_logs_default_lines(self, mock_docker_client):
         container = _service_container()
@@ -2784,7 +2815,9 @@ class TestGetServiceLogs:
 
         service_ops.get_service_logs(TEST_SETTINGS, TEST_TEAM, "redis")
 
-        container.logs.assert_called_with(tail=100, timestamps=True)
+        container.logs.assert_called_with(
+            stream=True, follow=False, tail=100, timestamps=True
+        )
 
     def test_logs_not_found(self, mock_docker_client):
         mock_docker_client.containers.get.side_effect = docker.errors.NotFound("nf")
@@ -2794,20 +2827,31 @@ class TestGetServiceLogs:
 
 
 class TestRunCommandInService:
-    def test_runs_through_a_shell_by_default(self, mock_docker_client):
-        container = _service_container()
-        container.exec_run.return_value = (0, b"PONG\n")
+    @pytest.mark.parametrize("options", [{}, {"shell": False}])
+    def test_runs_through_a_shell_by_default(self, mock_docker_client, options):
+        container = docker.models.containers.Container(
+            attrs={"Id": "id", "Config": {"Labels": _service_labels()}},
+            client=mock_docker_client,
+        )
+        api = mock_docker_client.api
+        api.exec_create.return_value = {"Id": "exec"}
+        api.exec_start.return_value = iter([b"PONG\n"])
+        api.exec_inspect.return_value = {"Running": False, "ExitCode": 0}
         mock_docker_client.containers.get.return_value = container
 
         result = service_ops.run_command_in_service(
-            TEST_SETTINGS, TEST_TEAM, "redis", "redis-cli ping"
+            TEST_SETTINGS, TEST_TEAM, "redis", "redis-cli ping", **options
         )
 
         assert result == {"exit_code": 0, "output": "PONG\n"}
         mock_docker_client.containers.get.assert_called_once_with("oduflow-1-svc-redis")
-        container.exec_run.assert_called_once_with(
-            ["sh", "-c", "redis-cli ping"], user="root"
-        )
+        cmd = api.exec_create.call_args.args[1]
+        assert cmd[:4] == ["timeout", "-k", "5", "3600"]
+        if options.get("shell", True):
+            assert cmd[-3:] == ["sh", "-c", "redis-cli ping"]
+        else:
+            assert cmd[4:] == ["redis-cli", "ping"]
+        assert api.exec_create.call_args.kwargs["user"] == "root"
 
     def test_not_found(self, mock_docker_client):
         mock_docker_client.containers.get.side_effect = docker.errors.NotFound("nf")
@@ -3455,7 +3499,9 @@ class TestStagingImageServices:
             if operation != "create"
             else docker.errors.NotFound("nf")
         )
-        local_image = SimpleNamespace(id="sha256:built", tags=[self.OWN_TAG])
+        local_image = SimpleNamespace(
+            attrs={"Config": {}}, id="sha256:built", tags=[self.OWN_TAG]
+        )
         client.images.get.return_value = local_image
         old_job = SimpleNamespace(
             build_id="bld-abcdef123456",
@@ -3488,7 +3534,13 @@ class TestStagingImageServices:
                 prune_finished.set()
 
         def run(**kwargs):
-            live.append(SimpleNamespace(attrs={"Config": {"Image": kwargs["image"]}}))
+            live.append(
+                SimpleNamespace(
+                    attrs={
+                        "Config": {"Image": kwargs["image"], "Labels": kwargs["labels"]}
+                    }
+                )
+            )
 
         client.containers.run.side_effect = run
         preset = {
@@ -3522,7 +3574,7 @@ class TestStagingImageServices:
                 return local_image
 
             def remove(**kwargs):
-                live.clear()
+                live.remove(container)
                 start_pruning()
 
             client.images.get.side_effect = inspect
@@ -3544,7 +3596,10 @@ class TestStagingImageServices:
 
         assert prune_finished.is_set()
         client.images.remove.assert_not_called()
-        assert live[0].attrs["Config"]["Image"] == self.OWN_TAG
+        assert live[0].attrs["Config"]["Image"] == local_image.id
+        assert (
+            live[0].attrs["Config"]["Labels"]["oduflow.service_image"] == self.OWN_TAG
+        )
 
     def test_pruned_update_target_leaves_old_service_untouched(
         self, mock_docker_client
@@ -3556,7 +3611,7 @@ class TestStagingImageServices:
         container.attrs = {"Config": {"Image": "redis:7", "Env": []}}
         client.containers.get.return_value = container
         client.images.get.side_effect = [
-            SimpleNamespace(id="sha256:built"),
+            SimpleNamespace(attrs={"Config": {}}, id="sha256:built"),
             docker.errors.ImageNotFound("pruned before acquiring the registry lock"),
         ]
         preset = {
@@ -3592,8 +3647,9 @@ class TestStagingImageServices:
         assert result["image"] == self.OWN_TAG
         mock_docker_client.images.get.assert_called_once_with(self.OWN_TAG)
         mock_docker_client.images.pull.assert_not_called()
-        assert mock_docker_client.containers.run.call_args.kwargs["image"] == (
-            self.OWN_TAG
+        assert (
+            mock_docker_client.containers.run.call_args.kwargs["image"]
+            == "sha256:built"
         )
 
     def test_create_rejects_another_teams_staging_image(self, mock_docker_client):
@@ -3809,7 +3865,7 @@ def running_redis(mock_docker_client, monkeypatch):
         docker.errors.NotFound("nf"),
     ]
     mock_docker_client.images.pull.side_effect = [
-        SimpleNamespace(id="sha256:new"),
+        SimpleNamespace(attrs={"Config": {}}, id="sha256:new"),
         docker.errors.APIError("offline"),
     ]
     monkeypatch.setattr(

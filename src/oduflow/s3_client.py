@@ -8,7 +8,9 @@ pg_dump snapshots, and the health check's HeadBucket.
 
 from __future__ import annotations
 
+import datetime
 import logging
+import re
 from collections.abc import Iterator
 from typing import Any
 
@@ -33,7 +35,7 @@ def _part_size(part_number: int) -> int:
     return min(_PART_SIZE_MAX, _PART_SIZE << ((part_number - 1) // 1000))
 
 
-def make_client(backup: BackupSettings) -> Any:
+def make_client(backup: BackupSettings, *, probe: bool = False) -> Any:
     import boto3
     from botocore.config import Config
 
@@ -41,7 +43,9 @@ def make_client(backup: BackupSettings) -> Any:
         "aws_access_key_id": backup.access_key,
         "aws_secret_access_key": backup.secret_key,
         "config": Config(
-            retries={"max_attempts": 3, "mode": "standard"},
+            connect_timeout=2 if probe else 60,
+            read_timeout=3 if probe else 60,
+            retries={"max_attempts": 0 if probe else 3, "mode": "standard"},
             # Parallel chunk uploads must not starve on the connection
             # pool (botocore's default is 10 < upload_threads).
             max_pool_connections=max(10, backup.upload_threads + 4),
@@ -58,7 +62,7 @@ def make_client(backup: BackupSettings) -> Any:
 def check_s3(backup: BackupSettings) -> dict[str, Any]:
     """HeadBucket health probe. Returns {"ok": bool, "error": str}."""
     try:
-        make_client(backup).head_bucket(Bucket=backup.bucket)
+        make_client(backup, probe=True).head_bucket(Bucket=backup.bucket)
         return {"ok": True, "error": ""}
     except Exception as exc:
         return {"ok": False, "error": str(exc)}
@@ -81,7 +85,7 @@ class S3Storage:
             return True
         except self.client.exceptions.ClientError as exc:
             code = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
-            if code in (403, 404):
+            if code == 404:
                 return False
             raise
 
@@ -142,6 +146,26 @@ class S3Storage:
                     key = key[len(self.prefix) + 1 :]
                 keys.append(key)
         return sorted(keys)
+
+    def abort_stale_dumps(self, before: datetime.datetime) -> None:
+        """Clean up after a crash. Some stores lack multipart listing rights."""
+        prefix = self._key("db/")
+        try:
+            pages = self.client.get_paginator("list_multipart_uploads")
+            for page in pages.paginate(Bucket=self.bucket, Prefix=prefix):
+                for upload in page.get("Uploads", []):
+                    if upload["Initiated"] < before and re.fullmatch(
+                        re.escape(prefix) + r"[0-9]{8}T[0-9]{6}Z\.pgdump", upload["Key"]
+                    ):
+                        self.client.abort_multipart_upload(
+                            Bucket=self.bucket,
+                            Key=upload["Key"],
+                            UploadId=upload["UploadId"],
+                        )
+        except Exception:
+            logger.warning(
+                "Failed to clean up stale multipart database uploads", exc_info=True
+            )
 
     def rename(self, src: str, dst: str) -> None:
         # S3 has no rename: CopyObject + DeleteObject (fossilization path).

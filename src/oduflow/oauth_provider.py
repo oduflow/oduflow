@@ -23,6 +23,7 @@ import json
 import logging
 import os
 import re
+import time
 from collections.abc import Awaitable, Callable, Mapping
 from functools import partial
 from typing import Any
@@ -44,6 +45,7 @@ from mcp.server.auth.provider import (
 )
 from mcp.server.auth.provider import (
     AuthorizationCode,
+    AuthorizationParams,
     RefreshToken,
 )
 from mcp.server.auth.routes import build_metadata, cors_middleware
@@ -690,6 +692,10 @@ class OduflowOAuthProvider(InMemoryOAuthProvider):
         # get_access() drops the token and returns None once expired.
         record = self._token_store.get_access(token)
         if record is not None:
+            # Check the stored raw ID before translating it to a public
+            # client ID. A removed tenant's ID must never resolve to an alias.
+            if record.get("client_id") not in self._settings.teams:
+                return None
             return AccessToken(
                 token=token,
                 client_id=public_client_id(str(record.get("client_id", ""))),
@@ -714,6 +720,32 @@ class OduflowOAuthProvider(InMemoryOAuthProvider):
             "client: client_id = team_<id> (e.g. team_1), client_secret = that "
             "team's auth_token from oduflow.toml."
         )
+
+    async def authorize(
+        self, client: OAuthClientInformationFull, params: AuthorizationParams
+    ) -> str:
+        # FastMCP retains even expired codes until they are explicitly looked up.
+        now = time.time()
+        for key, code in list(self.auth_codes.items()):
+            if code.expires_at <= now:
+                self.auth_codes.pop(key, None)
+
+        # Authorization needs no credentials, so evict the oldest pending
+        # codes instead of refusing: a flood must not lock out real clients.
+        def oldest(keys: list[str], keep: int) -> list[str]:
+            keys.sort(key=lambda key: self.auth_codes[key].expires_at)
+            return keys[: max(0, len(keys) - keep)]
+
+        mine = [
+            key
+            for key, code in self.auth_codes.items()
+            if code.client_id == client.client_id
+        ]
+        for key in oldest(mine, 127):
+            self.auth_codes.pop(key)
+        for key in oldest(list(self.auth_codes), 4095):
+            self.auth_codes.pop(key)
+        return await super().authorize(client, params)
 
     async def exchange_authorization_code(
         self,
@@ -762,7 +794,7 @@ class OduflowOAuthProvider(InMemoryOAuthProvider):
             token=refresh_token,
             client_id=cid,
             scopes=list(record.get("scopes", [])),
-            expires_at=None,
+            expires_at=int(record["expires_at"]),
         )
 
     async def exchange_refresh_token(

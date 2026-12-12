@@ -97,7 +97,7 @@ prod_purge_hours = 0              # purge DB/files kept by a production deletion
 # deployment-wide bits; changes apply on server restart (the agent container
 # is recreated automatically when its config changed).
 # [agent]
-# image = "oduist/oduflow-coder:0.4.1"
+# image = "oduist/oduflow-coder:0.4.2"
 # claude_model = ""                # optional model override; empty = CLI default
 # codex_model = ""                 # optional model override; empty = CLI default
 # opencode_model = ""              # optional provider/model; empty = OpenCode default
@@ -148,6 +148,7 @@ prod_purge_hours = 0              # purge DB/files kept by a production deletion
 # basebackup_time = "03:30"       # daily WAL-G base backup
 # keep = ["30:180", "7:30", "1:7"]  # snapshot retention: "interval_days:age_days"
 # walg_keep_full = 7              # WAL-G base backups retained
+# pitr_timeout_seconds = 21600    # WAL-G backup fetch timeout for cluster recovery
 # upload_threads = 16             # parallel filestore chunk uploads (1 = sequential);
 #                                 # buffers up to max(64 MiB, threads x 4 MiB) in RAM
 
@@ -160,6 +161,10 @@ hostname = "localhost"            # required and unique; OAuth issuer host for t
                                    # port: http://{hostname}:{port}, traefik: https://{slug}.{hostname}
 environment_slots = 20            # maximum concurrent environments; 0 = unlimited
 environment_hostname_mode = "branch" # "branch": feature.dev.example.com; "slots": dev1.example.com..devN.example.com
+# Only grant these permissions to trusted administrators of the Docker host.
+allow_privileged_services = false # also controls additional Linux capabilities
+allow_host_mode = false
+allow_external_volumes = false
 service_slots = 10                # maximum managed auxiliary services; 0 = unlimited
 production_token = ""             # separate 32+ character Bearer key for /production; synchronized to odumcp
 auth_token = ""                   # MCP bearer token / OAuth client_secret (auto-generated on first run; HTTP refuses to start if empty)

@@ -124,6 +124,14 @@ power to anyone holding its token.
   login made there; shared environments should use team provider credentials
   instead of a personal subscription.
 
+- 2026-12-12 — Port routing shares a host with Odoo, so the browser sends
+  session cookies to Odoo as well. The server now requires an additional
+  origin-private credential for API calls and WebSockets in this mode.
+  The sign-in or share exchange delivers a keyed digest of the cookie.
+  Local storage isolates it by port. An operator can still preview a share
+  and return to the original session. Existing API clients must retain the
+  header from login, and browsers need local storage on the dashboard origin.
+
 ## History
 
 - 2026-09-02 — shared single-environment dashboard: `/env/<name>` page, per-env

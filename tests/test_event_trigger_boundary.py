@@ -78,7 +78,7 @@ class _Cluster:
         self.container.exec_run.side_effect = self._exec
 
     def _exec(self, cmd, **kwargs):
-        assert set(kwargs) <= {"environment"}, kwargs
+        assert set(kwargs) <= {"environment", "demux"}, kwargs
         environment = kwargs.get("environment")
         call = psql_call(cmd, SUPERUSER)
         if call is None:
@@ -168,7 +168,7 @@ def test_an_older_server_is_not_sent_a_setting_it_does_not_know(tmp_path, versio
 
     assert cluster.sessions[-1] == (SUPERUSER, ENV_DB, "SELECT 1;", None)
     # No ``environment`` argument at all, as before.
-    assert cluster.container.exec_run.call_args.kwargs == {}
+    assert cluster.container.exec_run.call_args.kwargs == {"demux": True}
 
 
 @pytest.mark.parametrize(

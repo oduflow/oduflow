@@ -29,6 +29,13 @@ TEST_SETTINGS = Settings(
 def mock_docker_client():
     with patch("oduflow.docker_ops.volume_file_ops.get_client") as mock:
         client_instance = MagicMock()
+        client_instance.volumes.get.return_value.attrs = {
+            "Labels": {
+                "oduflow.team": "1",
+                "oduflow.managed": "true",
+                "oduflow.volume": "mydata",
+            }
+        }
         client_instance.containers.create.return_value.wait.return_value = {
             "StatusCode": 0
         }
@@ -76,7 +83,6 @@ class TestSafePath:
 
 class TestReadFileInVolume:
     def test_read_file(self, mock_docker_client):
-        mock_docker_client.volumes.get.return_value = MagicMock()
         mock_docker_client.containers.create.return_value.logs.return_value = (
             b"TYPE:FILE\nSIZE:42\nCONTENT_START\nhello world\n"
         )
@@ -89,8 +95,18 @@ class TestReadFileInVolume:
         assert "hello world" in result["output"]
         assert result["size"] == 42
 
+    def test_non_utf8_file_is_measured_in_bytes_read(self, mock_docker_client):
+        mock_docker_client.containers.create.return_value.logs.return_value = (
+            b"TYPE:FILE\nSIZE:8\nCONTENT_START\n" + "Привет\n".encode("cp1251")
+        )
+
+        result = volume_file_ops.read_file_in_volume(
+            TEST_SETTINGS, TEST_TEAM, "mydata", "file.txt", max_bytes=10
+        )
+
+        assert result["type"] == "file"
+
     def test_read_directory(self, mock_docker_client):
-        mock_docker_client.volumes.get.return_value = MagicMock()
         mock_docker_client.containers.create.return_value.logs.return_value = (
             b"TYPE:DIR\ntotal 4\ndrwxr-xr-x 2 root root 4096 data\n"
         )
@@ -103,7 +119,6 @@ class TestReadFileInVolume:
         assert "data" in result["output"]
 
     def test_not_found(self, mock_docker_client):
-        mock_docker_client.volumes.get.return_value = MagicMock()
         mock_docker_client.containers.create.return_value.logs.return_value = (
             b"TYPE:NOTFOUND\n"
         )
@@ -116,7 +131,6 @@ class TestReadFileInVolume:
         assert "not found" in result["error"].lower()
 
     def test_binary_file(self, mock_docker_client):
-        mock_docker_client.volumes.get.return_value = MagicMock()
         mock_docker_client.containers.create.return_value.logs.return_value = (
             b"TYPE:BINARY\nSIZE:1024\n"
         )
@@ -129,7 +143,6 @@ class TestReadFileInVolume:
         assert "binary" in result["error"].lower()
 
     def test_file_too_large(self, mock_docker_client):
-        mock_docker_client.volumes.get.return_value = MagicMock()
         mock_docker_client.containers.create.return_value.logs.return_value = (
             b"TYPE:TOOLARGE\nSIZE:200000\n"
         )
@@ -142,7 +155,6 @@ class TestReadFileInVolume:
         assert "too large" in result["error"].lower()
 
     def test_read_range(self, mock_docker_client):
-        mock_docker_client.volumes.get.return_value = MagicMock()
         mock_docker_client.containers.create.return_value.logs.return_value = (
             b"TYPE:FILE\nSIZE:5000\nCONTENT_START\nline 10\nline 11\n"
         )
@@ -193,10 +205,14 @@ class TestWriteFileInVolume:
                 assert member.isfile()
                 archive.extract(member, tmp_path)
 
+        container.exec_run.return_value = (0, b"")
         container.put_archive.side_effect = extract_archive
         timestamps = [1_789_253_700.125, 1_789_253_700.875]
         observed = []
-        with patch.object(volume_file_ops.time, "time", side_effect=timestamps):
+        # Do not replace time.time process-wide: logging and other threads
+        # can otherwise consume the timestamps reserved for the tar headers.
+        with patch.object(volume_file_ops, "time") as clock:
+            clock.time.side_effect = timestamps
             for content in ("version=1", "version=2"):
                 volume_file_ops.write_file_in_volume(
                     TEST_SETTINGS, TEST_TEAM, "mydata", "app.conf", content
@@ -210,8 +226,8 @@ class TestWriteFileInVolume:
         assert observed[0] != observed[1]
 
     def test_write_file(self, mock_docker_client):
-        mock_docker_client.volumes.get.return_value = MagicMock()
         mock_container = MagicMock()
+        mock_container.exec_run.return_value = (0, b"")
         mock_docker_client.containers.run.return_value = mock_container
 
         result = volume_file_ops.write_file_in_volume(
@@ -254,7 +270,6 @@ class TestWriteFileInVolume:
             )
 
     def test_cleanup_on_error(self, mock_docker_client):
-        mock_docker_client.volumes.get.return_value = MagicMock()
         mock_container = MagicMock()
         mock_container.exec_run.side_effect = RuntimeError("container error")
         mock_docker_client.containers.run.return_value = mock_container
@@ -276,7 +291,6 @@ class TestWriteFileInVolume:
 
 class TestSearchInVolume:
     def test_matches_found(self, mock_docker_client):
-        mock_docker_client.volumes.get.return_value = MagicMock()
         mock_docker_client.containers.create.return_value.logs.return_value = (
             b"/mnt/volume/config/app.conf:3:key=value\n"
             b"/mnt/volume/config/app.conf:7:key=other\n"
@@ -293,7 +307,6 @@ class TestSearchInVolume:
         assert "/mnt/volume/" not in result["output"]
 
     def test_no_matches(self, mock_docker_client):
-        mock_docker_client.volumes.get.return_value = MagicMock()
         helper = mock_docker_client.containers.create.return_value
         helper.wait.return_value = {"StatusCode": 1}
         helper.logs.return_value = b""
@@ -306,7 +319,6 @@ class TestSearchInVolume:
         assert result["output"] == ""
 
     def test_truncation(self, mock_docker_client):
-        mock_docker_client.volumes.get.return_value = MagicMock()
         lines = "\n".join(f"/mnt/volume/file.txt:{i}:match" for i in range(100))
         mock_docker_client.containers.create.return_value.logs.return_value = (
             lines.encode()
@@ -328,7 +340,6 @@ class TestSearchInVolume:
             )
 
     def test_non_exit1_error_reraised(self, mock_docker_client):
-        mock_docker_client.volumes.get.return_value = MagicMock()
         helper = mock_docker_client.containers.create.return_value
         helper.wait.return_value = {"StatusCode": 2}
         helper.logs.return_value = b"grep: invalid option"
@@ -339,7 +350,6 @@ class TestSearchInVolume:
             )
 
     def test_search_with_path(self, mock_docker_client):
-        mock_docker_client.volumes.get.return_value = MagicMock()
         mock_docker_client.containers.create.return_value.logs.return_value = (
             b"/mnt/volume/subdir/file.txt:1:found\n"
         )
@@ -354,7 +364,6 @@ class TestSearchInVolume:
         """P-H14: the helper image ships busybox grep, which has no GNU
         `--include` — the old command exited 2 on every real search. The
         default glob needs no filter at all."""
-        mock_docker_client.volumes.get.return_value = MagicMock()
         mock_docker_client.containers.create.return_value.logs.return_value = b""
 
         volume_file_ops.search_in_volume(TEST_SETTINGS, TEST_TEAM, "mydata", "key")
@@ -372,7 +381,6 @@ class TestSearchInVolume:
     def test_custom_glob_uses_find_exec_grep(self, mock_docker_client):
         """A real filename filter goes through find -name … -exec grep {} + —
         POSIX/busybox primitives only, still a plain exec array (no shell)."""
-        mock_docker_client.volumes.get.return_value = MagicMock()
         mock_docker_client.containers.create.return_value.logs.return_value = b""
 
         volume_file_ops.search_in_volume(
@@ -406,7 +414,6 @@ class TestSearchInVolume:
 
 class TestDeleteFileInVolume:
     def test_delete_file(self, mock_docker_client):
-        mock_docker_client.volumes.get.return_value = MagicMock()
         mock_docker_client.containers.create.return_value.logs.return_value = (
             b"DELETED\n"
         )
@@ -419,7 +426,6 @@ class TestDeleteFileInVolume:
         assert result["path"] == "old/data.txt"
 
     def test_not_found(self, mock_docker_client):
-        mock_docker_client.volumes.get.return_value = MagicMock()
         mock_docker_client.containers.create.return_value.logs.return_value = (
             b"NOTFOUND\n"
         )
@@ -465,7 +471,7 @@ class TestDeleteFileInVolume:
 
 def _helper_with_logs(output: bytes):
     def create(**kwargs):
-        assert kwargs["log_config"] == {"type": "json-file"}
+        assert kwargs["log_config"]["type"] == "json-file"
         helper = MagicMock()
         helper.wait.return_value = {"StatusCode": 0}
         helper.logs.return_value = output

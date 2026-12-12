@@ -405,3 +405,23 @@ def test_snapshot_tolerates_files_vanishing_from_a_live_source(tmp_path, caplog)
     assert transferred == ["bb/edited"]
     assert "vanished" in caplog.text
     assert "full copy" not in caplog.text
+
+
+def test_publish_to_a_different_template_keeps_the_source_overlay(tmp_path):
+    from oduflow.docker_ops import env_ops
+    from oduflow.naming import get_filestore_paths
+    from oduflow.settings import TeamSettings
+
+    team = TeamSettings(team_id="1", data_dir=str(tmp_path))
+    merged = get_filestore_paths("feature-x", team.workspaces_dir)["merged"]
+    unmount = MagicMock()
+    _publish(
+        tmp_path,
+        env_template="source",
+        target_template="target",
+        extra_patches=(
+            patch.object(system_ops.os.path, "ismount", lambda path: path == merged),
+            patch.object(env_ops, "_unmount_filestore", unmount),
+        ),
+    )
+    unmount.assert_not_called()

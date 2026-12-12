@@ -30,6 +30,20 @@ def _vol_labels(vol: Any) -> dict[str, str]:
     return vol.attrs.get("Labels") or {}
 
 
+def assert_volume_owner(
+    vol: Any, team: TeamSettings, name: str, settings: Settings | None = None
+) -> None:
+    """Check identity independently of potentially ambiguous Docker names."""
+    labels = _vol_labels(vol)
+    if (
+        labels.get(settings.team_label if settings else "oduflow.team") != team.team_id
+        or labels.get(settings.managed_label if settings else "oduflow.managed")
+        != "true"
+        or labels.get("oduflow.volume") != name
+    ):
+        raise NotFoundError(f"Volume '{name}' not found.")
+
+
 def docker_volume_name(team: TeamSettings, name: str) -> str:
     """Return the Docker volume name: ``oduflow-vol-{team_id}-{name}``."""
     return f"oduflow-vol-{team.team_id}-{name}"
@@ -128,6 +142,7 @@ def inspect_volume(settings: Settings, team: TeamSettings, name: str) -> dict[st
     except docker.errors.NotFound:
         raise NotFoundError(f"Volume '{name}' not found.")
 
+    assert_volume_owner(vol, team, name, settings)
     labels = _vol_labels(vol)
     usage = _find_all_volume_usage(settings, team)
     used_by = usage.get(docker_name, [])
@@ -156,6 +171,7 @@ def delete_volume(settings: Settings, team: TeamSettings, name: str) -> dict[str
     except docker.errors.NotFound:
         raise NotFoundError(f"Volume '{name}' not found.")
 
+    assert_volume_owner(vol, team, name, settings)
     # Same registry key service creation/update takes around attaching volumes,
     # so "no service uses this" cannot go stale between the check and the
     # removal — including while an update_service has its container removed.
@@ -259,6 +275,7 @@ def parse_volume_mounts(raw: str) -> list[dict[str, str]]:
 def resolve_volume_binds(
     team: TeamSettings,
     volume_mounts: list[dict[str, str]],
+    settings: Settings | None = None,
 ) -> dict[str, dict[str, str]]:
     """Convert parsed volume mounts to Docker SDK volume binds dict.
 
@@ -278,7 +295,8 @@ def resolve_volume_binds(
             vol_name = vol_name[len(prefix) :]
         docker_name = docker_volume_name(team, vol_name)
         try:
-            client.volumes.get(docker_name)
+            vol = client.volumes.get(docker_name)
+            assert_volume_owner(vol, team, vol_name, settings)
         except docker.errors.NotFound:
             # Fall back to an external (non-Oduflow) volume mounted by its raw
             # name. Never allow raw access to an Oduflow-managed volume — the
@@ -290,6 +308,8 @@ def resolve_volume_binds(
                 raise NotFoundError(
                     f"Volume '{raw}' is reserved and cannot be mounted directly."
                 )
+            if not team.allow_external_volumes or not _VOLUME_NAME_RE.fullmatch(raw):
+                raise NotFoundError(f"Volume '{raw}' not found. Create it first.")
             try:
                 client.volumes.get(raw)
                 docker_name = raw

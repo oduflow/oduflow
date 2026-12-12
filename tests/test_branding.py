@@ -8,7 +8,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 from starlette.applications import Starlette
-from starlette.testclient import TestClient
+from ui_client import SessionClient as TestClient
 
 from oduflow import branding, git_ops, licensing
 from oduflow.locking import LockManager

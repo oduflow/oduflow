@@ -180,6 +180,18 @@ class TestTeamScopedNamesMigration:
         assert env.name == "oduflow-1-feature-x-odoo"
         assert svc.name == "oduflow-1-svc-redis"
 
+    def test_idempotent_when_branch_equals_team(self, monkeypatch):
+        env = _FakeContainer(
+            "oduflow-main-main-odoo",
+            {
+                "oduflow.managed": "true",
+                "oduflow.team": "main",
+                "oduflow.branch": "main",
+            },
+        )
+        self._run(monkeypatch, [env], teams=("main",))
+        assert env.renamed_to is None
+
     def test_idempotent_on_rerun(self, monkeypatch):
         env = _FakeContainer(
             "oduflow-1-main-odoo",
@@ -211,6 +223,27 @@ class TestTeamScopedNamesMigration:
 
 
 class TestResourceLimitsMigration:
+    def test_limits_existing_services_without_overwriting_custom_memory(
+        self, monkeypatch
+    ):
+        from unittest.mock import MagicMock
+
+        from oduflow.migrations import _migrate_service_limits
+        from oduflow.settings import TeamSettings
+
+        service = MagicMock()
+        service.attrs = {"HostConfig": {"Memory": 1000000000, "PidsLimit": -1}}
+        client = MagicMock()
+        client.containers.list.return_value = [service]
+        monkeypatch.setattr("oduflow.docker_ops.client.get_client", lambda: client)
+        _migrate_service_limits(Settings(teams={"1": TeamSettings(team_id="1")}))
+        assert (
+            "oduflow.service"
+            in client.containers.list.call_args.kwargs["filters"]["label"]
+        )
+        assert client.api._post_json.call_args.kwargs["data"] == {"PidsLimit": 4096}
+        client.api._raise_for_status.assert_called_once()
+
     def test_updates_env_containers_only(self, monkeypatch):
         from unittest.mock import MagicMock
 
@@ -240,7 +273,10 @@ class TestResourceLimitsMigration:
         settings = Settings(teams={"1": TeamSettings(team_id="1")})
         _migrate_env_resource_limits(settings)
 
-        env.update.assert_called_once_with(mem_limit=2**31, pids_limit=4096)
+        client.api._url.assert_called_once_with("/containers/{0}/update", env.id)
+        client.api._post_json.assert_called_once_with(
+            client.api._url.return_value, data={"Memory": 2**31, "PidsLimit": 4096}
+        )
         svc.update.assert_not_called()
 
     def test_update_failure_is_logged_not_fatal(self, monkeypatch):
@@ -255,8 +291,8 @@ class TestResourceLimitsMigration:
             "oduflow.team": "1",
             "oduflow.branch": "main",
         }
-        env.update.side_effect = RuntimeError("kernel says no")
         client = MagicMock()
+        client.api._post_json.side_effect = RuntimeError("kernel says no")
         client.containers.list.return_value = [env]
         monkeypatch.setattr("oduflow.docker_ops.client.get_client", lambda: client)
 

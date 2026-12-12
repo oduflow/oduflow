@@ -331,7 +331,7 @@ class TestPruneExpired:
         assert store_mod._prune_expired(data, now=10**9) is False
         assert "a" in data["access"]
 
-    def test_refresh_records_are_never_pruned(self):
+    def test_expired_refresh_records_are_pruned(self):
         data = {
             "access": {"a": {"expires_at": 1}},
             "refresh": {"r": {"expires_at": 1}},
@@ -339,4 +339,11 @@ class TestPruneExpired:
 
         store_mod._prune_expired(data, now=100)
 
-        assert data["refresh"] == {"r": {"expires_at": 1}}
+        assert data["refresh"] == {}
+
+    def test_existing_refresh_records_get_one_grace_period(self):
+        data = {"access": {}, "refresh": {"old": {"client_id": "1"}}}
+        assert store_mod._prune_expired(data, now=10)
+        assert not store_mod._prune_expired(data, now=11)
+        assert store_mod._prune_expired(data, now=10 + store_mod._REFRESH_IDLE)
+        assert not data["refresh"]

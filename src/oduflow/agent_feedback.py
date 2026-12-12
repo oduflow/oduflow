@@ -88,7 +88,8 @@ def scrub(text: str, known_names: tuple[str, ...] = ()) -> str:
     """
     if not text:
         return ""
-    cleaned = text
+    # Bound work before applying the redaction regexes, even on runs of punctuation.
+    cleaned = text[: MAX_SUGGESTION_CHARS * 2]
     for name in sorted({n for n in known_names if len(n) >= 3}, key=len, reverse=True):
         cleaned = re.sub(
             rf"(?<!\w){re.escape(name)}(?!\w)",

@@ -64,7 +64,7 @@ exists to remove); a separate tool per source (two doors for one act); keeping
   fixes filestore ownership, recomputes sizes/overlay mode, and remounts live
   overlays — everything the old `reload-template` silently left stale.
 - **S3 credential resolution, most explicit wins:** `s3_*` tool parameters →
-  the `[backup]` settings when the bucket matches → anonymous (explicitly
+  the `[backup]` settings only on single-team installations when the bucket matches → anonymous (explicitly
   UNSIGNED, so ambient host credentials are never silently used). A custom
   endpoint passes the same SSRF gate as HTTP imports.
 - **Metadata from the restored database.** There is no manifest in the raw

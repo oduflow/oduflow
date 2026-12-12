@@ -262,7 +262,7 @@ class TestConcurrencyAndFailures:
 
         reaper.sweep(settings, locks)
 
-        locks.release_env.assert_called_once_with("main")
+        locks.release_env.assert_called_once_with("main", "1")
 
     def test_the_lock_is_released_when_the_stop_fails(self, settings, team, ops):
         ops.list.return_value = [_env()]
@@ -275,7 +275,7 @@ class TestConcurrencyAndFailures:
 
         reaper.sweep(settings, locks)  # must not raise
 
-        locks.release_env.assert_called_once_with("main")
+        locks.release_env.assert_called_once_with("main", "1")
 
     def test_an_unlistable_team_does_not_abort_the_sweep(self, settings, tmp_path):
         other = TeamSettings(

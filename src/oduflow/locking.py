@@ -19,6 +19,7 @@ import threading
 import time
 from contextlib import contextmanager
 from typing import Iterator, cast
+from weakref import WeakValueDictionary
 
 from oduflow.errors import BusyError, PrerequisiteNotMetError
 from oduflow.naming import get_db_name, get_template_db_name, slugify_branch
@@ -28,25 +29,13 @@ from oduflow.naming import get_db_name, get_template_db_name, slugify_branch
 PROD_KEY_PREFIX = "prod:"
 
 
-def _canonical_env_key(key: str) -> str:
-    """Canonical lock key for a plain dev-environment name.
-
-    Every name-derived resource folds the branch name through the same
-    normalisation (``get_db_name`` via ``slugify_branch``; container/workspace
-    names via ``replace('/', '-')``), so ``feature/x`` and ``feature-x`` are the
-    SAME environment on disk and in PostgreSQL. Locking on the raw name let two
-    spellings of one environment run destructive operations concurrently — and
-    made the create-time DB-collision guard (#41) a TOCTOU, since the colliding
-    creates never serialised. Structured keys ("kind:..." — prod/svc/tpl/...)
-    contain ':' , which git refnames cannot, and pass through untouched.
-
-    Deliberately NOT team-scoped: release_env() is called without a team id all
-    over the codebase, so same-named environments in different teams still
-    contend (a brief false BusyError, never corruption).
-    """
-    if ":" in key:
+def _canonical_env_key(key: str, team_id: str | None = None) -> str:
+    """Only trusted, pre-built keys omit the team and contain a colon."""
+    if team_id is None and ":" in key:
         return key
-    return slugify_branch(key)
+    from oduflow.naming import validate_env_name
+
+    return f"env:{team_id or '1'}:{slugify_branch(validate_env_name(key))}"
 
 
 def _is_prod_key(key: str) -> bool:
@@ -63,7 +52,7 @@ def _is_prod_key(key: str) -> bool:
 
 def prod_lock_key(team_id: str, name: str) -> str:
     """Lock key for a production — team-scoped so two teams' same-named
-    productions never contend (unlike raw env keys)."""
+    productions never contend."""
     return f"{PROD_KEY_PREFIX}{team_id}:{name}"
 
 
@@ -155,10 +144,10 @@ def image_cleanup_lock_key() -> str:
 
 def env_wake_key(team_id: str, env_name: str) -> str:
     """Auto-start of one environment (see :func:`keyed_mutex`)."""
-    return f"wake:{team_id}:{env_name}"
+    return f"wake:{team_id}:{slugify_branch(env_name)}"
 
 
-_keyed_mutexes: dict[str, threading.RLock] = {}
+_keyed_mutexes: WeakValueDictionary[str, threading.RLock] = WeakValueDictionary()
 _keyed_mutexes_guard = threading.Lock()
 
 
@@ -294,6 +283,8 @@ def _describe_key(key: str, with_team: bool = False) -> str:
     keys (the raw 'prod:<team>:<name>' means nothing to the reader),
     "environment 'main'" otherwise. *with_team* names the team for messages
     that span teams."""
+    if key.startswith("env:"):
+        key = key.split(":", 2)[2]
     if _is_prod_key(key):
         parts = key.split(":", 2)
         if len(parts) < 3:
@@ -310,9 +301,14 @@ def _describe_key(key: str, with_team: bool = False) -> str:
 class _Holder:
     """Which operation took a lock, and when."""
 
-    __slots__ = ("operation", "acquired_at", "key")
+    __slots__ = ("operation", "acquired_at", "key", "_lock")
 
-    def __init__(self, operation: str, key: str = "") -> None:
+    def __init__(
+        self, operation: str, key: str = "", lock: threading.Lock | None = None
+    ) -> None:
+        # Keep the acquired lock alive between acquire and release. Waiting
+        # callers hold their own references until they leave the queue.
+        self._lock = lock
         self.operation = operation
         self.acquired_at = time.monotonic()
         self.key = key
@@ -365,7 +361,9 @@ class LockManager:
     def __init__(self, lock_dir: str | None = None) -> None:
         self.lock_dir = lock_dir
         self._file_handles: dict[tuple[str, str], list[int]] = {}
-        self._env_locks: dict[str, threading.Lock] = {}
+        self._env_locks: WeakValueDictionary[str, threading.Lock] = (
+            WeakValueDictionary()
+        )
         self._team_locks: dict[str, threading.Lock] = {}
         self._active_team_locks: set[str] = set()
         self._env_lock_teams: dict[str, str] = {}
@@ -429,9 +427,11 @@ class LockManager:
 
     def _get_env_lock(self, env_name: str) -> threading.Lock:
         with self._map_lock:
-            if env_name not in self._env_locks:
-                self._env_locks[env_name] = threading.Lock()
-            return self._env_locks[env_name]
+            lock = self._env_locks.get(env_name)
+            if lock is None:
+                lock = threading.Lock()
+                self._env_locks[env_name] = lock
+            return lock
 
     def _env_holder_hint(self, env_name: str) -> str:
         holder = self._env_holders.get(env_name)
@@ -449,7 +449,8 @@ class LockManager:
         self, env_name: str, team_id: str | None = None, operation: str = ""
     ) -> None:
         raw_name = env_name
-        env_name = _canonical_env_key(env_name)
+        env_name = _canonical_env_key(env_name, team_id)
+        lock = self._get_env_lock(env_name)
         with self._map_lock:
             if team_id is not None and team_id in self._active_team_locks:
                 raise BusyError(
@@ -462,9 +463,6 @@ class LockManager:
                     f"A system-level operation{self._system_holder_hint()} is in "
                     "progress. Try again later."
                 )
-            if env_name not in self._env_locks:
-                self._env_locks[env_name] = threading.Lock()
-            lock = self._env_locks[env_name]
             if not lock.acquire(blocking=False):
                 raise BusyError(
                     f"Another operation on {_describe_key(raw_name)}"
@@ -475,11 +473,7 @@ class LockManager:
             gates = [("key:" + env_name, True)]
             # The full slug remains the release/progress key. A second gate
             # covers slugs that collide only after PostgreSQL adds the prefix.
-            database = (
-                get_db_name(env_name, team_id)
-                if team_id is not None and ":" not in env_name
-                else None
-            )
+            database = get_db_name(raw_name, team_id) if team_id is not None else None
             if database is not None:
                 if database in self._active_env_databases:
                     lock.release()
@@ -496,7 +490,7 @@ class LockManager:
             except Exception:
                 lock.release()
                 raise
-            self._env_holders[env_name] = _Holder(operation, env_name)
+            self._env_holders[env_name] = _Holder(operation, env_name, lock)
             if _is_prod_key(env_name):
                 self._active_prod_keys.add(env_name)
             if team_id is not None:
@@ -546,7 +540,7 @@ class LockManager:
                         lock.release()
                         raise
                     else:
-                        self._env_holders[env_name] = _Holder(operation, env_name)
+                        self._env_holders[env_name] = _Holder(operation, env_name, lock)
                         if _is_prod_key(env_name):
                             self._active_prod_keys.add(env_name)
                         return True
@@ -565,9 +559,9 @@ class LockManager:
                 else:
                     _waiters.pop(env_name, None)
 
-    def describe_env_holder(self, env_name: str) -> str:
+    def describe_env_holder(self, env_name: str, team_id: str | None = None) -> str:
         """Holder hint for callers that report contention without raising."""
-        env_name = _canonical_env_key(env_name)
+        env_name = _canonical_env_key(env_name, team_id)
         with self._map_lock:
             return self._env_holder_hint(env_name)
 
@@ -581,10 +575,10 @@ class LockManager:
         try:
             yield
         finally:
-            self.release_env(env_name)
+            self.release_env(env_name, team_id)
 
-    def release_env(self, env_name: str) -> None:
-        env_name = _canonical_env_key(env_name)
+    def release_env(self, env_name: str, team_id: str | None = None) -> None:
+        env_name = _canonical_env_key(env_name, team_id)
         with self._map_lock:
             lock = self._env_locks.get(env_name)
             if lock is None:
@@ -599,8 +593,9 @@ class LockManager:
             self._active_prod_keys.discard(env_name)
             team_id = self._env_lock_teams.pop(env_name, None)
             if team_id is not None:
-                if ":" not in env_name:
-                    self._active_env_databases.discard(get_db_name(env_name, team_id))
+                self._active_env_databases.discard(
+                    get_db_name(env_name.split(":", 2)[2], team_id)
+                )
                 count = self._active_env_counts_by_team.get(team_id, 0) - 1
                 if count > 0:
                     self._active_env_counts_by_team[team_id] = count

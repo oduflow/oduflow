@@ -39,6 +39,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import docker
+from oduflow.docker_ops.bounded import execute
 from oduflow.docker_ops.client import get_client
 from oduflow.errors import ExternalCommandError, NotFoundError
 from oduflow.naming import get_resource_name
@@ -431,11 +432,17 @@ def _exec_rpc(
         # The session id lives only inside the script file: never in argv (`ps`)
         # and never in the exec environment — the same rule PGPASSWORD follows in
         # run_odoo_shell.
-        exit_code, streams = container.exec_run(
-            ["python3", script_path], user="root", demux=True
+        exit_code, streams = execute(
+            container,
+            ["python3", script_path],
+            user="root",
+            demux=True,
+            seconds=timeout + 10,
+            limit=MAX_RESPONSE_BYTES
+            + 64 * 1024,  # status header and helper diagnostics
         )
     finally:
-        container.exec_run(["rm", "-f", script_path], user="root")
+        execute(container, ["rm", "-f", script_path], user="root", seconds=30)
 
     stdout, stderr = streams if isinstance(streams, tuple) else (streams, b"")
     stdout = stdout or b""
@@ -478,7 +485,7 @@ def _wait_http_ready(container: Any, timeout: int = READY_TIMEOUT) -> bool:
     deadline = time.monotonic() + timeout
     while True:
         try:
-            if container.exec_run(_READY_PROBE)[0] == 0:
+            if execute(container, _READY_PROBE, seconds=10, limit=64 * 1024)[0] == 0:
                 return True
         except docker.errors.APIError:
             pass

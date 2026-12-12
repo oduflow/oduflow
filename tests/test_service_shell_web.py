@@ -289,10 +289,12 @@ def test_image_without_sh_surfaces_the_exec_error(tmp_path):
     docker_client, exec_end = _docker_client()
     exec_end.close()
     docker_client.api.exec_start.side_effect = docker.errors.APIError(
-        'exec: "sh": executable file not found in $PATH'
+        'exec: "sh": executable file not found in /private/host/path'
     )
 
     with patch("oduflow.docker_ops.client.get_client", return_value=docker_client):
         with client.websocket_connect("/api/services/redis/shell") as ws:
-            assert "executable file not found" in ws.receive_text()
+            error = ws.receive_text()
+            assert "executable file not found" in error
+            assert "/private/host/path" not in error
             assert ws.receive()["type"] == "websocket.close"

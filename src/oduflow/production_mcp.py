@@ -134,7 +134,9 @@ def _checkout_major(checkout: Path) -> int | None:
     from oduflow.git_ops import parse_manifest
 
     try:
-        return _series_major(parse_manifest(str(checkout / _MANIFEST)).get("version"))
+        return _series_major(
+            parse_manifest(str(checkout / _MANIFEST), root=str(checkout)).get("version")
+        )
     except Exception:
         return None
 

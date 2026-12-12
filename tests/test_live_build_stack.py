@@ -20,12 +20,12 @@ import time
 import uuid
 from contextlib import suppress
 from dataclasses import replace
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import URLError
 from urllib.request import urlopen
 
 import pytest
+from live_git import serve_repo
 
 import docker
 from oduflow import image_builds, stack_ops
@@ -99,51 +99,8 @@ def source(build_team, tmp_path):
         ["git", "rev-parse", "HEAD"], cwd=repo, text=True
     ).strip()
 
-    class UploadPack(BaseHTTPRequestHandler):
-        def reply(self, kind, data):
-            self.send_response(200)
-            self.send_header("Content-Type", "application/x-git-upload-pack-" + kind)
-            self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
-            self.wfile.write(data)
-
-        def do_GET(self):
-            if self.path != "/fixture.git/info/refs?service=git-upload-pack":
-                return self.send_error(404)
-            refs = subprocess.check_output(
-                [
-                    "git",
-                    "upload-pack",
-                    "--stateless-rpc",
-                    "--advertise-refs",
-                    str(repo),
-                ],
-                timeout=10,
-            )
-            self.reply("advertisement", b"001e# service=git-upload-pack\n0000" + refs)
-
-        def do_POST(self):
-            if self.path != "/fixture.git/git-upload-pack":
-                return self.send_error(404)
-            size = int(self.headers.get("Content-Length", 0))
-            if not 0 < size <= 65536:
-                return self.send_error(413)
-            result = subprocess.check_output(
-                ["git", "upload-pack", "--stateless-rpc", str(repo)],
-                input=self.rfile.read(size),
-                timeout=10,
-            )
-            self.reply("result", result)
-
-    gateway = get_client().networks.get("bridge").attrs["IPAM"]["Config"][0]["Gateway"]
-    with ThreadingHTTPServer((gateway, 0), UploadPack) as httpd:
-        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
-        thread.start()
-        try:
-            yield f"http://{gateway}:{httpd.server_port}/fixture.git", commit, payload
-        finally:
-            httpd.shutdown()
-            thread.join()
+    with serve_repo(repo) as url:
+        yield url, commit, payload
 
 
 @pytest.fixture
@@ -449,7 +406,8 @@ spec:
     client = get_client()
     container = service_ops.find_service_container(client, settings, team, "probe")
     assert container.attrs["Image"] == job.image_id
-    assert container.attrs["Config"]["Image"] == job.local_tag
+    assert container.attrs["Config"]["Image"] == job.image_id
+    assert container.labels["oduflow.service_image"] == job.local_tag
     assert container.labels["oduflow.stack-resource"] == "services.probe"
     assert container.exec_run(["cp", "/payload", "/data/proof"]).exit_code == 0
     assert stack_ops.apply_stack(*args).actions == ()
@@ -483,3 +441,29 @@ spec:
     deleted = volume_ops.delete_volume(settings, team, volume)
     with pytest.raises(docker.errors.NotFound):
         client.volumes.get(deleted["docker_name"])
+
+
+def test_stack_preserves_image_declared_volume(build_team, tmp_path):
+    settings, team = build_team
+    path = tmp_path / "stack.yaml"
+    path.write_text(f"""apiVersion: oduflow.dev/v1alpha1
+kind: Stack
+metadata: {{name: live-redis}}
+spec:
+  services:
+    cache:
+      image: redis:7-alpine
+      port: {_free_port()}
+""")
+    args = settings, team, load_stack(path), str(path)
+    stack_ops.apply_stack(*args)
+    client = get_client()
+    cache = service_ops.find_service_container(client, settings, team, "cache")
+    assert any(m["Destination"] == "/data" for m in cache.attrs["Mounts"])
+    assert cache.exec_run(["touch", "/data/proof"]).exit_code == 0
+    assert stack_ops.apply_stack(*args).actions == ()
+    assert (
+        service_ops.find_service_container(client, settings, team, "cache").id
+        == cache.id
+    )
+    assert cache.exec_run(["test", "-f", "/data/proof"]).exit_code == 0

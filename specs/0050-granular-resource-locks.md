@@ -134,6 +134,13 @@ was a fixed per-team filename (safe only because the team lock serialised
 imports) and is now unique per call, with explicit cleanup — a partial download
 is no longer self-healing.
 
+Dev environment locks now include the team and the normalized environment
+name. A second gate covers PostgreSQL's truncation of identifiers, so two
+names resolving to the same database serialize even across CLI and server
+processes. Stack reconciliation also takes each declared service, volume
+and database lock in sorted order before planning mutations. This matters
+because those keys are deliberately independent of the team lock.
+
 ## History
 
 - `3a26c70` (2026-02-06) — global mutex.

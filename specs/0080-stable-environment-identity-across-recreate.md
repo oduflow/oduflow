@@ -36,8 +36,7 @@ and make "replace" a first-class operation distinct from "retire":
   frozen at container creation, names are not. Minted at create, carried across
   rename and recreate, revoked on delete. Startup migration
   `0012-env-mcp-token-registry` adopts existing label tokens so already
-  configured clients keep working; the label is no longer written (a read-only
-  fallback adopts tokens from pre-registry backups).
+  configured clients keep working. Only migration 0012 reads the label.
 - **Token resolution drops the Docker scan.** `resolve_token` reads the
   registries through an in-memory reverse map revalidated by one `os.stat` per
   team, replacing the rate-limited full container scan and its negative-cache
@@ -59,6 +58,9 @@ and make "replace" a first-class operation distinct from "retire":
   default-deny), same as every lifecycle tool.
 - Image-build ownership (`environment_owner_id`) hashes the token, so build
   jobs now survive recreate too and still detach on true delete.
+
+The same lifecycle applies to the agent UID, private HOME, checkout, attachments
+and conversation described in [[0079-per-environment-agent-identities]].
 
 ## Consequences
 

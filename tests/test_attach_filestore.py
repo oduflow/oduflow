@@ -128,7 +128,8 @@ def test_attach_filestore_rsync_source_uses_rsync_and_normalizes(monkeypatch, tm
     (source / "odoo19-mirage" / "60" / HASH_60).write_bytes(b"one")
     calls = []
 
-    def fake_run(cmd, check, capture_output):
+    def fake_run(cmd, check, capture_output, timeout):
+        assert timeout > 0
         calls.append(cmd)
         src = cmd[-2].rstrip("/")
         dest = cmd[-1].rstrip("/")
@@ -138,7 +139,7 @@ def test_attach_filestore_rsync_source_uses_rsync_and_normalizes(monkeypatch, tm
 
     result = system_ops.attach_filestore(settings, team, "prod", str(source))
 
-    assert calls[0][:3] == ["rsync", "-a", "--delete"]
+    assert calls[0][:3] == ["rsync", "-rt", "--delete"]
     assert result["source_kind"] == "rsync"
     assert result["strip_prefix"] == "odoo19-mirage"
     assert os.path.isfile(
@@ -152,7 +153,8 @@ def test_attach_filestore_remote_source_builds_rsync_command(monkeypatch, tmp_pa
     _patch_attach_dependencies(monkeypatch)
     calls = []
 
-    def fake_run(cmd, check, capture_output):
+    def fake_run(cmd, check, capture_output, timeout):
+        assert timeout > 0
         calls.append(cmd)
         dest = cmd[-1].rstrip("/")
         os.makedirs(os.path.join(dest, "60"))
@@ -199,3 +201,13 @@ def test_attach_filestore_restores_previous_on_replace_failure(monkeypatch, tmp_
     assert os.path.isfile(old_file)
     assert open(old_file, "rb").read() == b"old"
     assert not os.path.exists(os.path.join(target, "61", HASH_61))
+
+
+def test_http_transport_cannot_start_rsync_or_read_local_files(monkeypatch, tmp_path):
+    monkeypatch.setattr(system_ops.settings_module, "TRANSPORT", "http")
+    rsync = MagicMock()
+    monkeypatch.setattr(system_ops, "_run_rsync_source", rsync)
+    for source in ("user@example.test:/source", str(tmp_path)):
+        with pytest.raises(PrerequisiteNotMetError, match="local CLI"):
+            system_ops._stage_filestore_source(source, "raw", "prepared")
+    rsync.assert_not_called()

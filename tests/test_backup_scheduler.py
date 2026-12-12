@@ -477,3 +477,21 @@ def test_prune_does_not_overwrite_concurrent_base_backup_state(settings):
     with patch("oduflow.backup_ops.prune_backups", side_effect=finish_backup):
         sched._run_prune_job(settings, LockManager(), _dt(10, 8), _dt(10, 4, 30))
     assert sched._load_cluster_state(settings)["basebackup"] == saved["basebackup"]
+
+
+def test_retention_failure_does_not_repeat_committed_base_backup(settings):
+    locks = LockManager()
+    with (
+        patch("oduflow.docker_ops.client.get_client"),
+        patch.object(walg, "storage_status", return_value={"status": "ok"}),
+        patch.object(walg, "backup_push") as push,
+        patch.object(
+            walg, "delete_retain", side_effect=RuntimeError("storage unavailable")
+        ),
+    ):
+        for _ in range(2):
+            sched._run_basebackup_job(settings, locks, _dt(10, 8), _dt(10, 3, 30))
+    push.assert_called_once()
+    state = sched._load_cluster_state(settings)["basebackup"]
+    assert state["last_success_at"] == _dt(10, 8).isoformat()
+    assert "retention" in state["last_error"]

@@ -85,6 +85,8 @@ _FS_IMAGES = {"fs": PlannedImage(image="example/fs:1")}
 def allow_example_repo_urls():
     with (
         patch("oduflow.stack_ops.git_ops.validate_repo_url"),
+        patch("oduflow.stack_ops.get_client"),
+        patch("oduflow.stack_ops.env_ops.assert_environment_storage_free"),
         patch(
             "oduflow.stack_ops.system_ops.list_templates",
             return_value=[{"template_name": "default", "db_loaded": True}],
@@ -171,6 +173,36 @@ def test_database_is_looked_up_once_per_resource_not_once_per_variable(stack_fix
     assert get_database.call_count == 1
     assert resolved["PGPORT"] == "5432"
     assert resolved["DATABASE_URL"] == live["url"]
+
+
+@patch("oduflow.extra_addons.list_extra_repos", return_value=[])
+@patch("oduflow.stack_ops.volume_ops.list_volumes", return_value=[])
+@patch("oduflow.stack_ops.env_ops.list_environments", return_value=[])
+@patch("oduflow.stack_ops.service_ops.list_services", return_value=[])
+def test_stack_preflights_retained_storage_and_protected_services(
+    _services, _envs, _volumes, _repos, stack_fixture
+):
+    settings, team, manifest, path = stack_fixture
+    _services.return_value = [
+        {
+            "name": "fs",
+            "stack": "acme",
+            "stack_resource": "services.fs",
+            "protected": True,
+        }
+    ]
+    with patch(
+        "oduflow.stack_ops.env_ops.assert_environment_storage_free",
+        side_effect=ConflictError("retained storage"),
+    ):
+        plan = build_plan(settings, team, manifest, path)
+    assert {a.resource for a in plan.actions if a.conflict} == {
+        "environment",
+        "services.fs",
+    }
+    assert not any(
+        a.operation == "create" and a.resource == "environment" for a in plan.actions
+    )
 
 
 @patch("oduflow.extra_addons.list_extra_repos", return_value=[])
@@ -1823,7 +1855,9 @@ def test_apply_builds_before_it_takes_the_team_lock(build_stack):
     )
     events = []
 
-    class Locks:
+    from oduflow.locking import LockManager
+
+    class Locks(LockManager):
         def acquire_team(self, team_id, operation=""):
             events.append("lock")
 

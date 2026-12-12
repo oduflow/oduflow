@@ -30,6 +30,7 @@ import os
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from typing import Any
 
 from oduflow.errors import PrerequisiteNotMetError
 from oduflow.settings import Settings
@@ -87,6 +88,8 @@ def _migrate_team_scoped_names(settings: Settings) -> None:
                     svc_name, settings.prefix, team_id
                 )
             elif branch:
+                if name == get_resource_name(branch, "odoo", settings.prefix, team_id):
+                    continue
                 old_prefix = f"{settings.prefix}{branch.replace('/', '-')}-"
                 if not name.startswith(old_prefix):
                     continue  # already team-scoped
@@ -166,7 +169,7 @@ def _migrate_team_pg_tablespaces(settings: Settings) -> None:
     rows = system_ops._exec_sql(
         client,
         settings,
-        "SELECT d.datname, COALESCE(t.spcname, '') FROM pg_database d "
+        "SELECT d.datname, COALESCE(t.spcname, ''), d.datallowconn FROM pg_database d "
         "LEFT JOIN pg_tablespace t ON d.dattablespace = t.oid "
         "WHERE NOT d.datistemplate;",
     )
@@ -174,26 +177,34 @@ def _migrate_team_pg_tablespaces(settings: Settings) -> None:
     for line in rows.splitlines():
         name, _, spc = line.partition("|")
         if name:
-            db_tablespaces[name] = spc
+            db_tablespaces[name] = spc.partition("|")
 
     for team_id, team in settings.teams.items():
         ts_name = get_tablespace_name(team_id)
         system_ops.ensure_team_tablespace(client, settings, team)
         prefixes = (f"oduflow_{team_id}_", f"oduflow_template_{team_id}_")
-        for db, current in sorted(db_tablespaces.items()):
-            if not db.startswith(prefixes) or current == ts_name:
+        for db, (current, _, allowed) in sorted(db_tablespaces.items()):
+            if not db.startswith(prefixes):
+                continue
+            if current == ts_name:
+                if allowed == "f":
+                    system_ops._exec_sql(
+                        client,
+                        settings,
+                        f'ALTER DATABASE "{db}" WITH ALLOW_CONNECTIONS true;',
+                    )
                 continue
             logger.info("Moving database %s to tablespace %s", db, ts_name)
             system_ops._exec_sql(
                 client, settings, f'ALTER DATABASE "{db}" WITH ALLOW_CONNECTIONS false;'
             )
-            system_ops._exec_sql(
-                client,
-                settings,
-                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
-                f"WHERE datname = '{db}';",
-            )
             try:
+                system_ops._exec_sql(
+                    client,
+                    settings,
+                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                    f"WHERE datname = '{db}';",
+                )
                 system_ops._exec_sql(
                     client,
                     settings,
@@ -270,6 +281,49 @@ def _migrate_per_team_networks(settings: Settings) -> None:
             logger.info("Moved container %s to %s", container.name, net_name)
 
 
+def _update_limits(client: Any, container: Any, **limits: int) -> None:
+    # Docker SDK 7.x Container.update() does not accept pids_limit. Use the
+    # daemon's versioned API over the same authenticated client connection.
+    api = client.api
+    payload = {}
+    if "mem_limit" in limits:
+        payload["Memory"] = limits["mem_limit"]
+    if "pids_limit" in limits:
+        payload["PidsLimit"] = limits["pids_limit"]
+    url = api._url("/containers/{0}/update", container.id)
+    response = api._post_json(url, data=payload)
+    api._raise_for_status(response)
+
+
+def _migrate_service_limits(settings: Settings) -> None:
+    from oduflow.docker_ops.client import get_client
+    from oduflow.docker_ops.stats import default_env_limits
+
+    client = get_client()
+    limits = default_env_limits()
+    for team in settings.teams:
+        labels = [
+            f"{settings.managed_label}=true",
+            f"{settings.team_label}={team}",
+            "oduflow.service",
+        ]
+        for container in client.containers.list(all=True, filters={"label": labels}):
+            host = container.attrs.get("HostConfig") or {}
+            missing = {}
+            if not host.get("Memory"):
+                missing["mem_limit"] = limits["mem_limit"]
+            if (host.get("PidsLimit") or 0) <= 0:
+                missing["pids_limit"] = limits["pids_limit"]
+            if missing:
+                try:
+                    _update_limits(client, container, **missing)
+                except Exception:
+                    logger.exception(
+                        "Could not limit service %s. Update the service to apply limits.",
+                        container.name,
+                    )
+
+
 def _migrate_env_resource_limits(settings: Settings) -> None:
     """Apply the default memory/pids limits to existing environment containers.
 
@@ -297,7 +351,7 @@ def _migrate_env_resource_limits(settings: Settings) -> None:
             if not container.labels.get(settings.branch_label):
                 continue
             try:
-                container.update(**limits)
+                _update_limits(client, container, **limits)
                 logger.info("Applied resource limits to %s", container.name)
             except Exception as exc:
                 logger.warning(
@@ -513,8 +567,7 @@ def _migrate_env_mcp_token_registry(settings: Settings) -> None:
     truth so the token survives recreation. Adoption keeps the already-issued
     credential, so configured MCP clients keep working. Idempotent: an
     environment that already has a registry record is left alone. Best effort
-    per container: a team whose registry cannot be written is logged and its
-    environments fall back to the label at their point of use.
+    per container: a team whose registry cannot be written is logged. Recreate an environment to mint a missing token.
     """
     from oduflow import env_tokens
     from oduflow.docker_ops.client import get_client
@@ -644,6 +697,11 @@ MIGRATIONS: list[Migration] = [
             "token survives environment recreation"
         ),
         apply=_migrate_env_mcp_token_registry,
+    ),
+    Migration(
+        id="0013-service-limits",
+        description="Apply missing memory and process limits to existing services",
+        apply=_migrate_service_limits,
     ),
 ]
 

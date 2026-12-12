@@ -17,10 +17,15 @@ from oduflow.locking import LockManager
 from oduflow.settings import Settings, TeamSettings
 
 
-def _client(tmp_path):
+def _client(tmp_path, *, allow_privileged_services=False):
     from oduflow.web_ui import mount_web_ui
 
-    team = TeamSettings(team_id="1", hostname="example.com", data_dir=str(tmp_path))
+    team = TeamSettings(
+        team_id="1",
+        hostname="example.com",
+        data_dir=str(tmp_path),
+        allow_privileged_services=allow_privileged_services,
+    )
     settings = Settings(
         routing_mode="port", base_data_dir=str(tmp_path), teams={"1": team}
     )
@@ -320,7 +325,7 @@ def test_a_full_round_trip_payload_changes_nothing(tmp_path):
     below did not, the update would report a config change and recreate the
     container for no reason.
     """
-    client = _client(tmp_path)
+    client = _client(tmp_path, allow_privileged_services=True)
     container = _container()
     container.image.id = "sha256:same"
     container.attrs = {

@@ -156,3 +156,54 @@ setImmediate(() => console.log(JSON.stringify({
     else:
         assert state["builds"] == 0
         assert state["draft"] == "draft"
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is not installed")
+def test_stop_cancels_permissions_but_waits_for_the_running_turn_to_finish():
+    body, separator, _ = _CHAT_JS.read_text(encoding="utf-8").rpartition("})();")
+    harness = (
+        "global.window = {}; global.document = {};\n"
+        + body
+        + """
+const assert = require('node:assert/strict');
+let done;
+const input = {value: 'draft', focus() {}}, send = {}, replies = [], cancelled = [];
+const inst = {
+  status:'ready', sessionId: 'original', titled: true, busy: false, attachments: [],
+  client: {
+    cancel: id => cancelled.push(id),
+    respondPermission: (id, value) => replies.push([id, value]),
+    prompt: () => new Promise(resolve => done = resolve)
+  },
+  el: {querySelector: s => s === '.chat-input' ? input : s === '.chat-send' ? send : null}
+};
+renderPermission = addUser = renderPendingAttachments = setComposerError = function() {};
+buildPromptBlocks = () => Promise.resolve([]);
+sendPrompt(inst);
+setImmediate(() => {
+  queuePermission(inst, {requestId:1, params:{}});
+  queuePermission(inst, {requestId:2, params:{}});
+  stopPrompt(inst);
+  stopPrompt(inst);
+  queuePermission(inst, {requestId:3, params:{}});
+  assert.deepEqual(replies, [[1,null],[2,null],[3,null]]);
+  assert.deepEqual(cancelled, ['original']);
+  assert.equal(inst.status, 'stopping');
+  assert.equal(inst.busy, true);
+  input.value = 'next request';
+  sendPrompt(inst);
+  assert.equal(input.value,'next request');
+  done();
+  setImmediate(() => {
+    assert.equal(inst.status,'ready');
+    assert.equal(inst.busy,false);
+    assert.equal(send.disabled,false);
+    inst.client.closed=true;
+    sendPrompt(inst);
+    assert.equal(input.value,'next request');
+  });
+});
+"""
+        + separator
+    )
+    subprocess.run(["node", "-"], input=harness, text=True, check=True, timeout=15)

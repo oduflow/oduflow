@@ -393,3 +393,12 @@ class TestSlidingExpiry:
         assert issubclass(
             import_tokens.ExpiredImportTokenError, PrerequisiteNotMetError
         )
+
+
+def test_private_token_store_tightens_existing_directory(tmp_path):
+    directory = tmp_path / "import_tokens"
+    directory.mkdir()
+    directory.chmod(0o755)
+    token = import_tokens.create_token(_team(tmp_path), "demo")["token"]
+    assert directory.stat().st_mode & 0o777 == 0o700
+    assert (directory / (token + ".json")).stat().st_mode & 0o777 == 0o600

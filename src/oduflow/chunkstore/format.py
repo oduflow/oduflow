@@ -93,6 +93,11 @@ def ensure_config(storage: Storage) -> StoreConfig:
     """
     if storage.exists(CONFIG_KEY):
         return _parse_config(json.loads(storage.get(CONFIG_KEY).decode("utf-8")))
+    if storage.list("snapshots/") or storage.list("chunks/"):
+        # A concurrent initializer might have completed after the HEAD.
+        if storage.exists(CONFIG_KEY):
+            return _parse_config(json.loads(storage.get(CONFIG_KEY).decode("utf-8")))
+        raise ValueError("Missing chunkstore config for a non-empty store")
     config = StoreConfig(
         seed=secrets.token_bytes(32),
         hash_key=secrets.token_bytes(32),

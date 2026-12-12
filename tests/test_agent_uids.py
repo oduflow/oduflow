@@ -81,8 +81,16 @@ def test_rename_keeps_the_uid(team):
 
     assert agent_uids.get_uid(team, "new") == uid
     assert agent_uids.get_uid(team, "old") is None
+    assert agent_uids.pending_removals(team) == {stale: "new"}
     # The replaced stale uid is retired, not handed out again.
     assert agent_uids.allocate_uid(team, "next") == stale + 1
+
+
+def test_rename_with_no_source_retires_stale_destination(team):
+    stale = agent_uids.allocate_uid(team, "new")
+    agent_uids.rename_env(team, "old", "new")
+    assert agent_uids.pending_removals(team) == {stale: "new"}
+    assert agent_uids.get_uid(team, "new") is None
 
 
 def test_rename_retire_and_forget_of_unknown_env_are_noops(team):

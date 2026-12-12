@@ -29,7 +29,7 @@ from urllib.parse import quote, urlsplit
 from itsdangerous import BadData, URLSafeTimedSerializer
 from starlette.applications import Starlette
 from starlette.concurrency import run_in_threadpool
-from starlette.datastructures import Headers
+from starlette.datastructures import Headers, MutableHeaders
 from starlette.exceptions import HTTPException
 from starlette.requests import ClientDisconnect, HTTPConnection, Request
 from starlette.responses import (
@@ -39,7 +39,7 @@ from starlette.responses import (
     Response,
 )
 from starlette.routing import BaseRoute, Route, WebSocketRoute
-from starlette.types import ASGIApp, Receive, Scope, Send
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from starlette.websockets import WebSocket
 
 from oduflow import (
@@ -375,6 +375,48 @@ def _is_cross_origin(headers: Headers) -> bool:
     return netloc != host
 
 
+def _session_proof(settings: Settings, token: str) -> str:
+    """Cookies ignore ports. A sibling server can see the cookie, but cannot
+    derive the second credential delivered only to the dashboard origin."""
+    return hmac.new(
+        _get_secret(settings).encode(),
+        b"port-proof-v1\0" + token.encode(),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def _has_session_proof(conn: HTTPConnection, settings: Settings, token: str) -> bool:
+    if settings.routing_mode != "port":
+        return True
+    expected = _session_proof(settings, token)
+    values = conn.headers.get("x-oduflow-session", "").split()
+    if conn.scope["type"] == "websocket":
+        values.extend(
+            s[6:] for s in conn.scope.get("subprotocols", []) if s.startswith("proof.")
+        )
+    return any(
+        value.isascii() and hmac.compare_digest(expected, value) for value in values
+    )
+
+
+def _login_success(
+    request: Request, settings: Settings, token: str, target: str, kind: str
+) -> Response:
+    response: Response = RedirectResponse(target, status_code=303)
+    if settings.routing_mode == "port":
+        proof = _session_proof(settings, token)
+        if request.query_params.get("browser") == "1":
+            # Never include credentials in a redirect URL, log or referrer.
+            response = HTMLResponse(
+                '<!doctype html><meta charset="utf-8"><title>Signing in</title>'
+                f'<script>localStorage.setItem("oduflow-{kind}", "{proof}");'
+                f'location.replace("{target}");</script>'
+            )
+        response.headers["X-Oduflow-Session"] = proof
+        response.headers["Cache-Control"] = "no-store"
+    return response
+
+
 class UIAuthMiddleware:
     def __init__(self, app: ASGIApp, get_settings: Callable[[], Settings]) -> None:
         self._app = app
@@ -406,10 +448,11 @@ class UIAuthMiddleware:
         team: TeamSettings | None = None
         scoped_env: str | None = None
         if share:
+            token = conn.cookies[ui_scope.SHARE_COOKIE]
             team = share[0]
             scoped_env = share[1]
         if not team:
-            token = conn.cookies.get(_AUTH_COOKIE)
+            token = conn.cookies.get(_AUTH_COOKIE, "")
             if token:
                 team = _check_cookie_token(token, self._get_settings())
         if team:
@@ -436,6 +479,18 @@ class UIAuthMiddleware:
                     )
                     await forbidden(scope, receive, send)
                 return
+            # Page loads fetch the HTML shell. Every data request and socket
+            # also needs the origin-private proof, including read-only APIs.
+            if (
+                path.startswith("/api/") or scope["type"] == "websocket"
+            ) and not _has_session_proof(conn, self._get_settings(), token or ""):
+                if scope["type"] == "websocket":
+                    await WebSocket(scope, receive, send).close(code=1008)
+                else:
+                    await JSONResponse(
+                        {"ok": False, "error": "Sign in again."}, status_code=401
+                    )(scope, receive, send)
+                return
             # Scoped sessions are default-deny: only the single-environment
             # surface of ui_scope, and only for their own environment.
             if scoped_env is not None and not ui_scope.is_allowed(
@@ -458,6 +513,17 @@ class UIAuthMiddleware:
                     )
                     await denied(scope, receive, send)
                 return
+            if scope["type"] == "websocket" and "oduflow" in scope.get(
+                "subprotocols", []
+            ):
+                original_send = send
+
+                async def accept_protocol(message: Message) -> None:
+                    if message["type"] == "websocket.accept":
+                        message["subprotocol"] = "oduflow"
+                    await original_send(message)
+
+                send = accept_protocol
             scope.setdefault("state", {})["team"] = team
             scope["state"]["scoped_env"] = scoped_env
             await self._app(scope, receive, send)
@@ -554,11 +620,29 @@ async def _read_form_field(request: Request, name: str) -> str:
     return (parsed.get(name, [""])[0]).strip()
 
 
+async def _bounded_body(request: Request, limit: int) -> bytes | None:
+    length = request.headers.get("content-length")
+    if length is not None:
+        try:
+            if not 0 <= int(length) <= limit:
+                return None
+        except ValueError:
+            return None
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(chunk) > limit - len(body):
+            return None
+        body.extend(chunk)
+    return bytes(body)
+
+
 async def _read_login_credentials(request: Request) -> tuple[str, str]:
     """Read form/JSON credentials without a multipart dependency."""
     import urllib.parse
 
-    body = await request.body()
+    body = await _bounded_body(request, _MAX_PUBLIC_FORM_BYTES)
+    if body is None:
+        return "", ""
     if "application/json" in request.headers.get("content-type", ""):
         try:
             data = json.loads(body or b"{}")
@@ -701,6 +785,12 @@ def _end_lingering_exec(
 # in recv() for as long as it lives, so on the event loop's default executor
 # (min(32, CPUs + 4) threads) a dozen terminals would starve each other's
 # keystrokes — and everything else that offloads work there.
+_RELAY_IO = concurrent.futures.ThreadPoolExecutor(
+    max_workers=32, thread_name_prefix="oduflow-relay-io"
+)
+_ACP_READERS = concurrent.futures.ThreadPoolExecutor(
+    max_workers=64, thread_name_prefix="oduflow-acp"
+)
 _PTY_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
     max_workers=128, thread_name_prefix="oduflow-pty"
 )
@@ -865,7 +955,7 @@ async def _run_exec_pty(
     loop = asyncio.get_running_loop()
 
     def offload(func: Callable[..., Any], *args: Any) -> asyncio.Future[Any]:
-        return loop.run_in_executor(_PTY_EXECUTOR, func, *args)
+        return loop.run_in_executor(_RELAY_IO, func, *args)
 
     def start() -> _ExecSession:
         exec_id = client.api.exec_create(
@@ -884,7 +974,7 @@ async def _run_exec_pty(
 
     # Submitted directly rather than through run_in_executor: a cancellation
     # of this handler must not lose track of an exec that is already starting.
-    starting = _PTY_EXECUTOR.submit(start)
+    starting = _RELAY_IO.submit(start)
     started = asyncio.wrap_future(starting)
     try:
         session: _ExecSession = await asyncio.shield(started)
@@ -920,7 +1010,7 @@ async def _run_exec_pty(
 
     async def docker_to_browser() -> None:
         try:
-            data = await offload(session.read_pid_line)
+            data = await loop.run_in_executor(_PTY_EXECUTOR, session.read_pid_line)
             await release_input()
             while True:
                 text = decoder.decode(data)
@@ -928,7 +1018,7 @@ async def _run_exec_pty(
                     await websocket.send_text(text)
                 if closed.is_set():
                     break
-                data = await offload(raw_sock.recv, 4096)
+                data = await loop.run_in_executor(_PTY_EXECUTOR, raw_sock.recv, 4096)
                 if not data:
                     # A character the stream ended in the middle of.
                     text = decoder.decode(b"", final=True)
@@ -995,7 +1085,8 @@ def _validate_dev_env_name(env_name: str) -> str:
     if is_prod_env_name(env_name):
         raise ValueError(
             f"'{env_name}' is a production environment. Use the production "
-            "deployment workflow instead of the dev environment operations."
+            "deployment workflow. This name is reserved for production. "
+            "Ask an operator to migrate any legacy development environment."
         )
     return env_name
 
@@ -1545,12 +1636,10 @@ def _build_routes(
     login_limiter = _LoginRateLimiter()
     import_staging_locks = _ImportStagingLocks()
 
-    def _set_session_cookie(
-        response: Response, team: TeamSettings, request: Request, mfa_version: str
-    ) -> None:
+    def _set_session_cookie(response: Response, request: Request, token: str) -> None:
         response.set_cookie(
             _AUTH_COOKIE,
-            _make_ui_token(team, get_settings(), mfa_version=mfa_version),
+            token,
             max_age=_SESSION_MAX_AGE,
             httponly=True,
             samesite="strict",
@@ -1563,6 +1652,7 @@ def _build_routes(
         scoped_env: str = "",
         team: TeamSettings | None = None,
         admin: bool = False,
+        share_session: bool = False,
     ) -> str:
         """Render the dashboard page. With ``scoped_env`` set it renders in
         shared single-environment mode (see oduflow.ui_scope): the client-side
@@ -1571,6 +1661,14 @@ def _build_routes(
         html_path = _TEMPLATE_DIR / "dashboard.html"
         return (
             _apply_branding(html_path.read_text(encoding="utf-8"))
+            .replace(
+                "__PORT_AUTH__",
+                "true"
+                if settings.routing_mode == "port"
+                and any(t.ui_password for t in settings.teams.values())
+                else "false",
+            )
+            .replace("__SHARE_SESSION__", "true" if share_session else "false")
             .replace(
                 "__PRODUCTION_TAB_HIDDEN__",
                 "" if settings.prod_enabled and not scoped_env else "hidden",
@@ -1643,14 +1741,14 @@ def _build_routes(
                 return team
         return None
 
-    def _share_landing_page(target: str) -> str:
+    def _share_landing_page(target: str, proof: str) -> str:
         url = html.escape(target, quote=True)
         return (
             '<!doctype html><html><head><meta charset="utf-8">'
             f'<meta http-equiv="refresh" content="0;url={url}">'
             "<title>Opening environment</title></head>"
             f'<body><p><a href="{url}">Open the environment</a></p>'
-            f"<script>location.replace({json.dumps(target)});</script>"
+            f'<script>localStorage.setItem("oduflow-share", "{proof}");location.replace({json.dumps(target)});</script>'
             "</body></html>"
         )
 
@@ -1682,7 +1780,6 @@ def _build_routes(
                     "Ask for a new one.",
                     403,
                 )
-            login_limiter.clear(client_ip)
             # Land on the clean URL so the key leaves the address bar, browser
             # history, and any Referer sent by the page's own requests.
             target = ui_scope.PAGE_PREFIX + quote(env_name, safe="/")
@@ -1690,13 +1787,21 @@ def _build_routes(
             # button) keeps that site as the initiator across redirects, so the
             # browser withholds the SameSite=Strict cookie on the landing
             # request. A navigation started by this page is same-site.
+            token = _make_share_token(settings, team, env_name, key)
+            proof = (
+                _session_proof(settings, token)
+                if settings.routing_mode == "port"
+                else ""
+            )
             response: Response = HTMLResponse(
-                _share_landing_page(target),
+                _share_landing_page(target, proof),
                 headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
             )
+            if proof:
+                response.headers["X-Oduflow-Session"] = proof
             response.set_cookie(
                 ui_scope.SHARE_COOKIE,
-                _make_share_token(settings, team, env_name, key),
+                token,
                 max_age=_SESSION_MAX_AGE,
                 httponly=True,
                 samesite="strict",
@@ -1709,7 +1814,13 @@ def _build_routes(
             request.cookies.get(ui_scope.SHARE_COOKIE, ""), settings
         )
         if share and share[1] == env_name:
-            return HTMLResponse(_render_dashboard(settings, scoped_env=env_name))
+            if "again" in request.query_params:
+                return _share_link_error(
+                    "Reopen the original share link to sign in again.", 401
+                )
+            return HTMLResponse(
+                _render_dashboard(settings, scoped_env=env_name, share_session=True)
+            )
 
         auth_enabled = any(t.ui_password for t in settings.teams.values())
         session = request.cookies.get(_AUTH_COOKIE, "")
@@ -1730,7 +1841,11 @@ def _build_routes(
             return RedirectResponse("/", status_code=302)
         # Already signed in (valid session cookie) -> go straight to the app.
         token = request.cookies.get(_AUTH_COOKIE)
-        if token and _check_cookie_token(token, settings) is not None:
+        if (
+            token
+            and _check_cookie_token(token, settings) is not None
+            and "again" not in request.query_params
+        ):
             return RedirectResponse("/", status_code=302)
         if request.method == "POST":
             client_ip = request.client.host if request.client else "unknown"
@@ -1768,9 +1883,9 @@ def _build_routes(
                         status_code=503,
                     )
                 if mfa_version is not None:
-                    login_limiter.clear(client_ip)
-                    response: Response = RedirectResponse("/", status_code=303)
-                    _set_session_cookie(response, team, request, mfa_version)
+                    token = _make_ui_token(team, settings, mfa_version=mfa_version)
+                    response = _login_success(request, settings, token, "/", "team")
+                    _set_session_cookie(response, request, token)
                     return response
             login_limiter.record_failure(client_ip)
             return HTMLResponse(
@@ -1922,7 +2037,7 @@ def _build_routes(
                 {"ok": False, "error": "Internal server error."}, status_code=500
             )
         finally:
-            locks.release_env(branch)
+            locks.release_env(branch, team.team_id)
 
     def api_stop(request: Request) -> JSONResponse:
         branch = request.path_params["branch"]
@@ -1943,7 +2058,7 @@ def _build_routes(
                 {"ok": False, "error": "Internal server error."}, status_code=500
             )
         finally:
-            locks.release_env(branch)
+            locks.release_env(branch, team.team_id)
 
     def api_restart(request: Request) -> JSONResponse:
         branch = request.path_params["branch"]
@@ -1964,7 +2079,7 @@ def _build_routes(
                 {"ok": False, "error": "Internal server error."}, status_code=500
             )
         finally:
-            locks.release_env(branch)
+            locks.release_env(branch, team.team_id)
 
     def api_sync(request: Request) -> JSONResponse:
         branch = request.path_params["branch"]
@@ -1986,7 +2101,7 @@ def _build_routes(
                 {"ok": False, "error": "Internal server error."}, status_code=500
             )
         finally:
-            locks.release_env(branch)
+            locks.release_env(branch, team.team_id)
 
     def api_modules(request: Request) -> JSONResponse:
         """Installed modules, for the dashboard's Upgrade modules picker."""
@@ -2131,7 +2246,7 @@ def _build_routes(
                 {"ok": False, "error": "Internal server error."}, status_code=500
             )
         finally:
-            locks.release_env(branch)
+            locks.release_env(branch, team.team_id)
 
     async def api_switch_branch(request: Request) -> JSONResponse:
         branch = request.path_params["branch"]
@@ -2156,9 +2271,13 @@ def _build_routes(
         # the name while the environment is moving onto it.
         if new_name:
             try:
+                _validate_dev_env_name(new_name)
                 locks.acquire_env(new_name, team.team_id)
+            except ValueError as exc:
+                locks.release_env(branch, team.team_id)
+                return _error_text_response(exc)
             except BusyError as e:
-                locks.release_env(branch)
+                locks.release_env(branch, team.team_id)
                 return _error_response(e)
         try:
             settings = get_settings()
@@ -2187,8 +2306,8 @@ def _build_routes(
             )
         finally:
             if new_name:
-                locks.release_env(new_name)
-            locks.release_env(branch)
+                locks.release_env(new_name, team.team_id)
+            locks.release_env(branch, team.team_id)
 
     async def api_delete(request: Request) -> JSONResponse:
         branch = request.path_params["branch"]
@@ -2238,7 +2357,7 @@ def _build_routes(
                 {"ok": False, "error": "Internal server error."}, status_code=500
             )
         finally:
-            locks.release_env(branch)
+            locks.release_env(branch, team.team_id)
 
     async def api_update(request: Request) -> JSONResponse:
         branch = request.path_params["branch"]
@@ -2264,9 +2383,13 @@ def _build_routes(
         # the name while the environment is moving onto it.
         if new_name:
             try:
+                _validate_dev_env_name(new_name)
                 locks.acquire_env(new_name, team.team_id)
+            except ValueError as exc:
+                locks.release_env(branch, team.team_id)
+                return _error_text_response(exc)
             except BusyError as e:
-                locks.release_env(branch)
+                locks.release_env(branch, team.team_id)
                 return _error_response(e)
         try:
             settings = get_settings()
@@ -2303,8 +2426,8 @@ def _build_routes(
             )
         finally:
             if new_name:
-                locks.release_env(new_name)
-            locks.release_env(branch)
+                locks.release_env(new_name, team.team_id)
+            locks.release_env(branch, team.team_id)
 
     def api_env_vars(request: Request) -> JSONResponse:
         branch = request.path_params["branch"]
@@ -2356,7 +2479,7 @@ def _build_routes(
                 {"ok": False, "error": "Internal server error."}, status_code=500
             )
         finally:
-            locks.release_env(branch)
+            locks.release_env(branch, team.team_id)
 
     @contextlib.contextmanager
     def _template_locks(
@@ -2769,15 +2892,22 @@ def _build_routes(
                 {"ok": False, "error": "Internal server error."}, status_code=500
             )
         finally:
-            locks.release_env(env_name)
+            locks.release_env(env_name, team.team_id)
+
+    def _log_lines(request: Request, parameter: str = "n") -> int:
+        try:
+            return max(1, min(int(request.query_params.get(parameter, "200")), 2000))
+        except (ValueError, TypeError):
+            return 200
 
     def api_logs(request: Request) -> JSONResponse:
         branch = request.path_params["branch"]
-        try:
-            n = int(request.query_params.get("n", "200"))
-        except (ValueError, TypeError):
-            n = 200
-        container = request.query_params.get("container", "")
+        n = _log_lines(request)
+        container = (
+            ""
+            if getattr(request.state, "scoped_env", None)
+            else request.query_params.get("container", "")
+        )
         try:
             logs = get_environment_logs(
                 get_settings(),
@@ -3129,12 +3259,19 @@ def _build_routes(
                 team,
                 template_name,
                 operation="import_template",
-                team_wide=overwrite or refresh,
+                team_wide=False,
             ):
                 result = await _offload(
                     system_ops.import_template,
                     get_settings(),
                     team,
+                    lock=lambda: (
+                        locks.team_lock_blocking(
+                            team.team_id, 300, operation="import_template"
+                        )
+                        if overwrite or refresh
+                        else contextlib.nullcontext()
+                    ),
                     source=source,
                     master_pwd=master_pwd,
                     db_name=db_name,
@@ -4613,10 +4750,7 @@ def _build_routes(
 
     def api_service_logs(request: Request) -> JSONResponse:
         name = request.path_params["name"]
-        try:
-            n = int(request.query_params.get("n", "200"))
-        except (ValueError, TypeError):
-            n = 200
+        n = _log_lines(request)
         try:
             logs = service_ops.get_service_logs(
                 get_settings(), _get_ui_team(request), name, n
@@ -5032,8 +5166,7 @@ def _build_routes(
                 return _error_response(e)
             try:
                 source.seek(0)
-                attachment = await asyncio.get_running_loop().run_in_executor(
-                    None,
+                attachment = await _offload(
                     lambda: agent_uploads.store_attachment(
                         get_settings(),
                         team,
@@ -5059,7 +5192,7 @@ def _build_routes(
                     status_code=500,
                 )
             finally:
-                locks.release_env(branch)
+                locks.release_env(branch, team.team_id)
 
     async def api_agent_acp_attachment_delete(request: Request) -> JSONResponse:
         """Remove one attachment that has not been sent in a prompt."""
@@ -5071,8 +5204,7 @@ def _build_routes(
         except BusyError as e:
             return _error_response(e)
         try:
-            await asyncio.get_running_loop().run_in_executor(
-                None,
+            await _offload(
                 lambda: agent_uploads.delete_attachment(
                     get_settings(), team, branch, upload_id
                 ),
@@ -5088,7 +5220,7 @@ def _build_routes(
                 {"ok": False, "error": "Internal server error."}, status_code=500
             )
         finally:
-            locks.release_env(branch)
+            locks.release_env(branch, team.team_id)
 
     def _white_label_hidden() -> JSONResponse | None:
         # Under white label the operator's clients use this dashboard; the
@@ -5626,6 +5758,7 @@ def _build_routes(
                     repo_url,
                     cred_file=team.git_credentials_file(),
                 )
+            await _offload(env_ops.refresh_agent_credentials, get_settings(), team)
             return JSONResponse({"ok": True, "result": result})
         except FlowError as e:
             return _error_response(e)
@@ -5660,6 +5793,10 @@ def _build_routes(
                 removed = delete_credential(
                     host, username, cred_file=team.git_credentials_file()
                 )
+                if removed:
+                    await _offload(
+                        env_ops.refresh_agent_credentials, get_settings(), team
+                    )
             finally:
                 locks.release_env(key)
             if not removed:
@@ -6056,7 +6193,7 @@ def _build_routes(
             )
         finally:
             if lock_acquired:
-                locks.release_env(branch)
+                locks.release_env(branch, team.team_id)
 
     async def api_connect_open(request: Request) -> Response:
         """ "Open": mint a session and land the browser in the env already
@@ -6098,7 +6235,11 @@ def _build_routes(
                     f"/oduflow-connect?token={token}"
                 )
                 return RedirectResponse(landing, status_code=303)
-            response: Response = RedirectResponse(result["url"], status_code=303)
+            response: Response
+            if request.headers.get("x-oduflow-session"):
+                response = JSONResponse({"ok": True, "url": result["url"]})
+            else:
+                response = RedirectResponse(result["url"], status_code=303)
             # Host-only cookie (no domain): scoped to the dashboard's host and,
             # since cookies ignore ports, sent to the env on the same host.
             # HttpOnly mirrors Odoo's own session_id so it overrides it cleanly.
@@ -6125,7 +6266,7 @@ def _build_routes(
             )
         finally:
             if lock_acquired:
-                locks.release_env(branch)
+                locks.release_env(branch, team.team_id)
 
     def _connect_page(
         status_code: int, heading: str, paragraphs: list[str], **form: Any
@@ -6241,7 +6382,7 @@ def _build_routes(
                 connect_tokens.discard(token)
                 raise
             finally:
-                locks.release_env(grant.env_name)
+                locks.release_env(grant.env_name, team.team_id)
 
         try:
             sid = await _offload(redeem)
@@ -6382,7 +6523,7 @@ def _build_routes(
 
             settings = get_settings()
             team = _get_ui_team(websocket)
-            client = _get_client()
+            client = await _offload(_get_client)
             container_name = get_resource_name(
                 branch, "odoo", settings.prefix, team.team_id
             )
@@ -6422,10 +6563,10 @@ def _build_routes(
                 ],
             )
 
-        except Exception as e:
+        except Exception:
             logger.exception("WebSocket terminal error for branch %s", branch)
             try:
-                await websocket.send_text(_term_error(e))
+                await websocket.send_text("Internal error. Check server logs.\r\n")
                 await websocket.close(code=1011)
             except Exception:
                 pass
@@ -6445,7 +6586,7 @@ def _build_routes(
 
             settings = get_settings()
             team = _get_ui_team(websocket)
-            client = _get_client()
+            client = await _offload(_get_client)
 
             def resolve() -> odoo_ops.ScopedPsql:
                 target = odoo_ops.scoped_psql(client, settings, team, branch)
@@ -6476,10 +6617,10 @@ def _build_routes(
                 environment=target.environment,
             )
 
-        except Exception as e:
+        except Exception:
             logger.exception("WebSocket SQL terminal error for branch %s", branch)
             try:
-                await websocket.send_text(_term_error(e))
+                await websocket.send_text("Internal error. Check server logs.\r\n")
                 await websocket.close(code=1011)
             except Exception:
                 pass
@@ -6498,7 +6639,7 @@ def _build_routes(
 
             settings = get_settings()
             team = _get_ui_team(websocket)
-            client = _get_client()
+            client = await _offload(_get_client)
             try:
                 container = await run_in_threadpool(
                     service_ops.find_service_container, client, settings, team, name
@@ -6523,10 +6664,17 @@ def _build_routes(
 
             await _run_exec_pty(websocket, client, container, ["sh"])
 
-        except Exception as e:
+        except Exception as exc:
             logger.exception("WebSocket shell error for service %s", name)
+            # A distroless image has no shell. Report this actionable case
+            # without forwarding Docker's diagnostics or host paths.
+            message = (
+                "Cannot open sh: executable file not found in the service image."
+                if "executable file not found" in str(exc)
+                else "Internal error. Check server logs."
+            )
             try:
-                await websocket.send_text(_term_error(e))
+                await websocket.send_text(message + "\r\n")
                 await websocket.close(code=1011)
             except Exception:
                 pass
@@ -6552,7 +6700,7 @@ def _build_routes(
 
             settings = get_settings()
             team = _get_ui_team(websocket)
-            client = _get_client()
+            client = await _offload(_get_client)
 
             if not team.agent_enabled:
                 await websocket.send_text(
@@ -6599,13 +6747,12 @@ def _build_routes(
             def _ready_uid() -> int | None:
                 return env_ops.agent_env_uid(container, team, branch)
 
-            uid = await asyncio.get_event_loop().run_in_executor(None, _ready_uid)
+            uid = await _offload(_ready_uid)
             if uid is None:
-                await asyncio.get_event_loop().run_in_executor(
-                    None,
+                await _offload(
                     lambda: env_ops.ensure_agent_env_checkout(settings, team, branch),
                 )
-                uid = await asyncio.get_event_loop().run_in_executor(None, _ready_uid)
+                uid = await _offload(_ready_uid)
             if uid is None:
                 await websocket.send_text(
                     "\x1b[31mError: no checkout at "
@@ -6621,8 +6768,7 @@ def _build_routes(
             # Persistent checkouts may carry an MCP URL generated by an older
             # Oduflow version. Refresh only that generated entry before Claude
             # reads .mcp.json; no git fetch/reset and no token is written.
-            await asyncio.get_event_loop().run_in_executor(
-                None,
+            await _offload(
                 lambda: env_ops.refresh_agent_mcp_config(
                     container, settings, team, branch, env_uid
                 ),
@@ -6634,8 +6780,8 @@ def _build_routes(
             # only ever see a credential for the environment they already hold.
             mcp_url = env_ops.get_agent_mcp_url(settings, team, branch)
             try:
-                mcp_token = await asyncio.get_event_loop().run_in_executor(
-                    None, lambda: env_ops.get_env_token(settings, team, branch)
+                mcp_token = await _offload(
+                    lambda: env_ops.get_env_token(settings, team, branch)
                 )
             except Exception:
                 mcp_token = None
@@ -6780,7 +6926,7 @@ def _build_routes(
 
             settings = get_settings()
             team = _get_ui_team(websocket)
-            client = _get_client()
+            client = await _offload(_get_client)
 
             if not team.agent_enabled:
                 await _err(
@@ -6802,7 +6948,7 @@ def _build_routes(
 
             container_name = get_agent_container_name(team.team_id, settings.prefix)
             try:
-                container = client.containers.get(container_name)
+                container = await _offload(client.containers.get, container_name)
             except _docker.errors.NotFound:
                 await _err(
                     "agent container not found "
@@ -6818,13 +6964,12 @@ def _build_routes(
             def _ready_uid() -> int | None:
                 return env_ops.agent_env_uid(container, team, branch)
 
-            uid = await asyncio.get_event_loop().run_in_executor(None, _ready_uid)
+            uid = await _offload(_ready_uid)
             if uid is None:
-                await asyncio.get_event_loop().run_in_executor(
-                    None,
+                await _offload(
                     lambda: env_ops.ensure_agent_env_checkout(settings, team, branch),
                 )
-                uid = await asyncio.get_event_loop().run_in_executor(None, _ready_uid)
+                uid = await _offload(_ready_uid)
             if uid is None:
                 await _err(
                     f"no checkout at {checkout} — could not build it "
@@ -6837,8 +6982,7 @@ def _build_routes(
             # Keep Claude ACP's project-scoped .mcp.json current for persistent
             # checkouts. Codex/OpenCode receive the same URL through session
             # wiring.
-            await asyncio.get_event_loop().run_in_executor(
-                None,
+            await _offload(
                 lambda: env_ops.refresh_agent_mcp_config(
                     container, settings, team, branch, env_uid
                 ),
@@ -6850,8 +6994,8 @@ def _build_routes(
             # Codex/OpenCode ACP receive the same server through their native
             # session request contract in browser_to_docker below.
             try:
-                mcp_token = await asyncio.get_event_loop().run_in_executor(
-                    None, lambda: env_ops.get_env_token(settings, team, branch)
+                mcp_token = await _offload(
+                    lambda: env_ops.get_env_token(settings, team, branch)
                 )
             except Exception:
                 mcp_token = None
@@ -6888,18 +7032,23 @@ def _build_routes(
                 if provider_warning:
                     await _notice(provider_warning)
 
-            exec_id = client.api.exec_create(
-                container.id,
-                env_ops.agent_session_command(_acp_adapter_cmd(agent_type)),
-                stdin=True,
-                tty=False,
-                stdout=True,
-                stderr=True,
-                workdir=checkout,
-                environment=exec_env,
-                user=exec_user,
+            exec_id = (
+                await _offload(
+                    client.api.exec_create,
+                    container.id,
+                    env_ops.agent_session_command(_acp_adapter_cmd(agent_type)),
+                    stdin=True,
+                    tty=False,
+                    stdout=True,
+                    stderr=True,
+                    workdir=checkout,
+                    environment=exec_env,
+                    user=exec_user,
+                )
             )["Id"]
-            sock = client.api.exec_start(exec_id, detach=False, tty=False, socket=True)
+            sock = await _offload(
+                client.api.exec_start, exec_id, detach=False, tty=False, socket=True
+            )
             raw_sock = sock._sock
 
             loop = asyncio.get_event_loop()
@@ -6910,14 +7059,16 @@ def _build_routes(
                 try:
                     while not closed.is_set():
                         stream, length = await loop.run_in_executor(
-                            None, next_frame_header, raw_sock
+                            _ACP_READERS, next_frame_header, raw_sock
                         )
                         if stream == -1 or length < 0:
                             break
                         if length == 0:
                             continue
+                        if length > 16 * 1024 * 1024:
+                            raise ValueError("ACP frame too large")
                         payload = await loop.run_in_executor(
-                            None, read_exactly, raw_sock, length
+                            _ACP_READERS, read_exactly, raw_sock, length
                         )
                         if stream == STDERR:
                             logger.info(
@@ -6930,6 +7081,8 @@ def _build_routes(
                         # stdout carries NDJSON JSON-RPC. Frame boundaries do NOT
                         # align with lines, so buffer and emit one complete line
                         # (one JSON-RPC frame) per WebSocket message.
+                        if len(buf) + len(payload) > 16 * 1024 * 1024:
+                            raise ValueError("ACP message too large")
                         buf += payload
                         while b"\n" in buf:
                             line, buf = buf.split(b"\n", 1)
@@ -6967,7 +7120,7 @@ def _build_routes(
                             )
                         frame = text if text.endswith("\n") else text + "\n"
                         await loop.run_in_executor(
-                            None, raw_sock.sendall, frame.encode("utf-8")
+                            _RELAY_IO, raw_sock.sendall, frame.encode("utf-8")
                         )
                 except Exception:
                     pass
@@ -7056,11 +7209,28 @@ def _build_routes(
                 {"ok": False, "error": "Internal server error."}, status_code=500
             )
 
+    async def _production_body(request: Request) -> dict[str, Any]:
+        data = await request.json()
+        if not isinstance(data, dict):
+            raise ValueError("Body must be a JSON object.")
+        for field in (
+            "auto_update",
+            "enabled",
+            "restart",
+            "replace",
+            "recreate",
+            "overwrite",
+            "drop_database",
+        ):
+            if field in data and not isinstance(data[field], bool):
+                raise ValueError(f"{field} must be a boolean.")
+        return data
+
     async def api_production_create(request: Request) -> JSONResponse:
         settings = get_settings()
         team = _get_ui_team(request)
         try:
-            data = await request.json()
+            data = await _production_body(request)
             name = str(data.get("name", "")).strip()
             repo_url = str(data.get("repo_url", "")).strip()
             from_environment = str(data.get("from_environment", "")).strip()
@@ -7182,7 +7352,7 @@ def _build_routes(
         team = _get_ui_team(request)
         name = request.path_params["name"]
         try:
-            data = await request.json()
+            data = await _production_body(request)
         except ValueError:
             return JSONResponse(
                 {"ok": False, "error": "Invalid JSON body"}, status_code=400
@@ -7336,7 +7506,9 @@ def _build_routes(
         try:
             team = _get_ui_team(request)
             name = request.path_params["name"]
-            data = await request.json()
+            data = await _production_body(request)
+            if "enabled" not in data:
+                raise ValueError("enabled is required")
             production_registry.get_production(team, name)
             production_registry.update_production(
                 team, name, {"auto_update": bool(data.get("enabled"))}
@@ -7344,6 +7516,8 @@ def _build_routes(
             return JSONResponse({"ok": True})
         except FlowError as e:
             return _error_response(e)
+        except ValueError as exc:
+            return _error_text_response(exc)
         except Exception:
             logger.exception("api_production_auto_update failed")
             return JSONResponse(
@@ -7360,7 +7534,7 @@ def _build_routes(
             team = _get_ui_team(request)
             name = request.path_params["name"]
             try:
-                data = await request.json()
+                data = await _production_body(request)
             except ValueError:
                 data = None
             enabled = data.get("enabled") if isinstance(data, dict) else None
@@ -7454,7 +7628,7 @@ def _build_routes(
         name = request.path_params["name"]
         team = _get_ui_team(request)
         try:
-            body = await request.json()
+            body = await _production_body(request)
         except ValueError:
             return JSONResponse(
                 {"ok": False, "error": "Invalid JSON body"}, status_code=400
@@ -7536,10 +7710,8 @@ def _build_routes(
             settings = get_settings()
             team = _get_ui_team(request)
             name = request.path_params["name"]
-            n_lines = int(request.query_params.get("lines", "200"))
-            logs = production_ops.production_logs(
-                settings, team, name, n_lines=min(n_lines, 2000)
-            )
+            n_lines = _log_lines(request, "lines")
+            logs = production_ops.production_logs(settings, team, name, n_lines=n_lines)
             return JSONResponse({"ok": True, "logs": logs})
         except FlowError as e:
             return _error_response(e)
@@ -7580,9 +7752,9 @@ def _build_routes(
         team = _get_ui_team(request)
         name = request.path_params["name"]
         try:
-            data = await request.json()
-        except Exception:
-            data = {}
+            data = await _production_body(request)
+        except ValueError as exc:
+            return _error_text_response(exc)
         if str(data.get("confirm", "")) != name:
             return JSONResponse(
                 {
@@ -7649,9 +7821,9 @@ def _build_routes(
         team = _get_ui_team(request)
         name = request.path_params["name"]
         try:
-            data = await request.json()
-        except Exception:
-            data = {}
+            data = await _production_body(request)
+        except ValueError as exc:
+            return _error_text_response(exc)
         snapshot_id = str(data.get("snapshot_id", "")).strip()
         if str(data.get("confirm", "")) != name:
             return JSONResponse(
@@ -7696,7 +7868,7 @@ def _build_routes(
         try:
             team = _get_ui_team(request)
             name = request.path_params["name"]
-            data = await request.json()
+            data = await _production_body(request)
             schedule = str(data.get("schedule", "")).strip().lower()
             if schedule != "off" and not re.match(
                 r"^([01]\d|2[0-3]):[0-5]\d$", schedule
@@ -7710,6 +7882,8 @@ def _build_routes(
             return JSONResponse({"ok": True})
         except FlowError as e:
             return _error_response(e)
+        except ValueError as exc:
+            return _error_text_response(exc)
         except Exception:
             logger.exception("api_production_backup_schedule failed")
             return JSONResponse(
@@ -7760,13 +7934,23 @@ def _build_routes(
     async def webhook_github(request: Request) -> JSONResponse:
         from oduflow import webhooks
 
-        body = await request.body()
-        status, payload = webhooks.handle_github_event(
+        signature = request.headers.get("x-hub-signature-256", "")
+        if not re.fullmatch(r"sha256=[a-f0-9]{64}", signature, re.IGNORECASE):
+            return JSONResponse(
+                {"ok": False, "error": "invalid signature"}, status_code=401
+            )
+        body = await _bounded_body(request, 25 * 1024 * 1024)
+        if body is None:
+            return JSONResponse(
+                {"ok": False, "error": "Payload too large"}, status_code=413
+            )
+        status, payload = await _offload(
+            webhooks.handle_github_event,
             get_settings(),
             locks,
             event=request.headers.get("x-github-event", ""),
             body=body,
-            signature_header=request.headers.get("x-hub-signature-256", ""),
+            signature_header=signature,
         )
         return JSONResponse(payload, status_code=status)
 
@@ -7879,7 +8063,7 @@ def _build_routes(
             Route("/api/webhooks/github", webhook_github, methods=["POST"]),
         ]
 
-    return [
+    routes: list[BaseRoute] = [
         Route("/", dashboard, methods=["GET"]),
         # Shared single-environment dashboard; authenticates itself with the
         # share link's ?key= or the scoped cookie (see oduflow.ui_scope).
@@ -8171,6 +8355,79 @@ def _build_routes(
         WebSocketRoute("/api/environments/{branch:path}/agent-acp", ws_agent_acp),
     ]
 
+    # Wrap the matched routes so path parameters are decoded exactly once and
+    # every dev handler (including new routes) checks the same namespace.
+    relay_users: dict[tuple[str, ...], int] = {}
+    relay_lock = threading.Lock()
+
+    def guard_route(app: ASGIApp) -> ASGIApp:
+        async def guarded(scope: Scope, receive: Receive, send: Send) -> None:
+            branch = scope.get("path_params", {}).get("branch")
+            if branch is not None:
+                try:
+                    _validate_dev_env_name(branch)
+                except ValueError as exc:
+                    if scope["type"] == "websocket":
+                        ws = WebSocket(scope, receive, send)
+                        await ws.accept()
+                        await ws.send_text(_term_error(exc))
+                        await ws.close(code=1008)
+                    else:
+                        await _error_text_response(exc)(scope, receive, send)
+                    return
+            if scope["type"] != "websocket":
+                await app(scope, receive, send)
+                return
+            ws = WebSocket(scope, receive, send)
+            team_id = _get_ui_team(ws).team_id
+            kind = "chat" if scope["path"].endswith("/agent-acp") else "terminal"
+            # Limit scoped visitors by environment too. Exchanging a share
+            # link repeatedly must not grant an unbounded pool of readers.
+            limits = {(kind,): 64 if kind == "chat" else 128, (kind, team_id): 16}
+            shared = getattr(ws.state, "scoped_env", None)
+            if shared:
+                limits[(kind, team_id, shared)] = 4
+            with relay_lock:
+                full = any(relay_users.get(k, 0) >= n for k, n in limits.items())
+                if not full:
+                    for k in limits:
+                        relay_users[k] = relay_users.get(k, 0) + 1
+            if full:
+                await ws.close(code=1013)
+                return
+            try:
+                await app(scope, receive, send)
+            finally:
+                with relay_lock:
+                    for k in limits:
+                        relay_users[k] -= 1
+                        if not relay_users[k]:
+                            del relay_users[k]
+
+        return guarded
+
+    for route in routes:
+        if isinstance(route, WebSocketRoute) or (
+            isinstance(route, Route) and "{branch:" in route.path
+        ):
+            route.app = guard_route(route.app)
+    return routes
+
+
+class _FrameGuard:
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        async def guarded_send(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                headers["Content-Security-Policy"] = "frame-ancestors 'none'"
+                headers["X-Frame-Options"] = "DENY"
+            await send(message)
+
+        await self.app(scope, receive, guarded_send)
+
 
 def mount_web_ui(
     app: Starlette,
@@ -8197,4 +8454,4 @@ def mount_web_ui(
 
     from starlette.routing import Mount
 
-    app.routes.append(Mount("/", app=sub_app))
+    app.routes.append(Mount("/", app=_FrameGuard(sub_app)))

@@ -53,9 +53,10 @@ production").
 Production hosting is a **strict global opt-in**: `[production].enabled =
 true` is required. When disabled, Oduflow removes the dashboard and HTTP
 entry points, rejects production MCP tools, suspends webhooks and backups,
-and stops managed production Odoo containers before the dedicated PostgreSQL
-container without deleting data. Re-enabling starts PostgreSQL first and then
-all managed production Odoo containers.
+and records running production Odoo containers before stopping them and
+then the dedicated PostgreSQL container. Re-enabling starts PostgreSQL first
+and resumes only recorded applications. Failed starts remain pending for
+the next startup. Without a record, stopped applications stay off.
 
 **Deploys reuse the pull→classify→apply engine with code-only auto-rollback.**
 `update_production` records the pre-pull commits (full clone — history is the

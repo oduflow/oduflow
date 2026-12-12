@@ -230,6 +230,28 @@ def test_recreate_rolls_back_port_on_failure(lifecycle, previous, failure_step):
     assert port_registry.get_port(path, "main") == previous
 
 
+def test_failed_remount_after_rename_creates_stopped_container(lifecycle, monkeypatch):
+    _, team, _, client = lifecycle
+    monkeypatch.setattr(env_ops, "check_rename_target", Mock())
+    monkeypatch.setattr(env_ops, "_db_exists", Mock(return_value=True))
+    monkeypatch.setattr(env_ops, "_exec_sql", Mock())
+    monkeypatch.setattr(
+        env_ops,
+        "ensure_overlay_mounted",
+        Mock(side_effect=[False, FlowError("mount failed")]),
+    )
+    probe, stopped = Mock(), Mock()
+    client.containers.create.side_effect = [probe, stopped]
+    with pytest.raises(FlowError, match="remains stopped"):
+        run_lifecycle(lifecycle, "update", rename_to="next", sync_agent_checkout=False)
+    stopped.start.assert_not_called()
+    client.containers.run.assert_not_called()
+    assert (
+        client.containers.create.call_args.kwargs["labels"]["oduflow.branch"] == "next"
+    )
+    assert port_registry.get_port(team.port_registry_path, "next") == FIRST
+
+
 def test_startup_bind_race_restores_public_route_and_rolls_back_reservation(lifecycle):
     _, team, old, client = lifecycle
     probe = Mock()

@@ -33,6 +33,7 @@ from __future__ import annotations
 import datetime
 import json
 import logging
+import uuid
 from dataclasses import dataclass, field
 
 from oduflow.chunkstore.backup import list_revisions, load_revision
@@ -137,6 +138,8 @@ def _collect(
     now: datetime.datetime,
     result: PruneResult,
     keep_revisions: dict[str, set[int]] | None = None,
+    *,
+    preserve_latest: bool = True,
 ) -> None:
     """Step 1: retention → fossilize newly-unreferenced chunks."""
     kept_refs: set[str] = set()
@@ -174,7 +177,8 @@ def _collect(
                 # manifests reference, plus the newest as an in-progress
                 # backup baseline.
                 keep_set = set(keep_revisions[snapshot_id])
-                keep_set.add(revisions[-1])
+                if preserve_latest:
+                    keep_set.add(revisions[-1])
             else:
                 # Present in storage but not tracked by the caller — e.g. a
                 # deleted production whose backups were intentionally kept. Its
@@ -216,11 +220,9 @@ def _collect(
     for chunk_hash in sorted(pruned_refs - kept_refs):
         key = chunk_key(config.chunk_id(chunk_hash))
         if storage.exists(key):
-            storage.rename(key, key + _FOSSIL_SUFFIX)
             fossils.append(key)
-            result.fossilized_chunks += 1
 
-    collection_id = now.strftime("%Y%m%dT%H%M%SZ")
+    collection_id = now.strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex
     storage.put(
         f"{_COLLECTION_PREFIX}{collection_id}.json",
         json.dumps(
@@ -234,10 +236,35 @@ def _collect(
         ).encode("utf-8"),
     )
     result.collections_written += 1
+    # The recovery record must precede the first move.
+    for key in fossils:
+        storage.rename(key, key + _FOSSIL_SUFFIX)
+        result.fossilized_chunks += 1
 
     for snapshot_id, revision in prune_targets:
         storage.delete(revision_key(snapshot_id, revision))
         result.deleted_revisions.append(f"{snapshot_id}/{revision}")
+
+
+def purge_revisions(storage: Storage, snapshot_id: str) -> None:
+    """Retire all revisions for one producer while holding the exclusive writer lock.
+
+    Call only after all of its manifests have been removed. Keep every other
+    producer's revisions and leave permanent deletion for a later sweep.
+    """
+    if not list_revisions(storage, snapshot_id):
+        return
+    _collect(
+        storage,
+        ensure_config(storage),
+        [],
+        datetime.datetime.now(datetime.timezone.utc),
+        PruneResult(),
+        {snapshot_id: set()},
+        preserve_latest=False,
+    )
+    if list_revisions(storage, snapshot_id):
+        raise RuntimeError("Could not verify removal of filestore revisions")
 
 
 def _sweep(

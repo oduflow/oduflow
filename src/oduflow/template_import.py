@@ -43,7 +43,7 @@ import logging
 import os
 import re
 import shutil
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from typing import Any
@@ -59,6 +59,8 @@ from oduflow.fsutil import atomic_write_private_json
 from oduflow.naming import get_template_db_name, validate_template_name
 from oduflow.settings import Settings, TeamSettings
 from oduflow.template_generations import TEMPLATE_SNAPSHOT_KEY
+
+PublishLock = Callable[[], contextlib.AbstractContextManager[Any]]
 
 logger = logging.getLogger("oduflow")
 
@@ -188,7 +190,15 @@ def resolve_source_credentials(
         ):
             ref = stored_ref
         else:
-            ref = secret_store.SECRET_REF_PREFIX + managed_secret_name(template_name)
+            name = managed_secret_name(template_name)
+            if any(item["name"] == name for item in secret_store.list_secrets(team)):
+                # A renamed template, orphaned write or user secret may
+                # already own this slot. Never adopt it. The exclusive
+                # create at publication also guards concurrent writers.
+                import uuid
+
+                name = f"{name[:51]}-{uuid.uuid4().hex[:12]}"
+            ref = secret_store.SECRET_REF_PREFIX + name
         return SourceCredentials(
             access_key=access_key,
             secret_key=secret_key,
@@ -223,14 +233,23 @@ def credential_metadata(creds: SourceCredentials) -> dict[str, Any]:
     }
 
 
-def store_source_secret(team: TeamSettings, creds: SourceCredentials) -> None:
-    """Persist a newly entered secret key under its managed name."""
-    if creds.store_value:
-        secret_store.set_secret(
-            team,
-            secret_store.secret_ref_name(creds.secret_ref),
-            creds.store_value,
+@contextlib.contextmanager
+def _publishing_credentials(
+    team: TeamSettings, creds: SourceCredentials, previous: dict[str, Any]
+) -> Iterator[None]:
+    if not creds.store_value:
+        yield
+    else:
+        name = secret_store.secret_ref_name(creds.secret_ref)
+        owned = (
+            previous.get("source_secret_managed")
+            and previous.get("source_secret_key") == creds.secret_ref
         )
+        with secret_store.staged_secret(
+            team, name, creds.store_value, "text", require_new=not owned
+        ):
+            yield
+    release_replaced_secret(team, creds, previous)
 
 
 def delete_managed_secret(team: TeamSettings, metadata: object) -> None:
@@ -293,7 +312,7 @@ def _make_source_client(
     """S3 client for the import source.
 
     Credential resolution, most explicit first: keys passed as parameters;
-    the configured ``[backup]`` credentials when the bucket (and endpoint, if
+    on a single-team installation the configured ``[backup]`` credentials when the bucket (and endpoint, if
     given) match; otherwise anonymous access for a publicly readable bucket.
     """
     import boto3
@@ -315,6 +334,7 @@ def _make_source_client(
     if (
         not access_key
         and backup is not None
+        and len(settings.teams) == 1
         and bucket == backup.bucket
         and endpoint in ("", backup.endpoint)
     ):
@@ -857,6 +877,7 @@ def _promote_and_reload(
     dump_name: str,
     metadata: dict[str, Any],
     overwrite: bool,
+    credentials: contextlib.AbstractContextManager[None] | None = None,
 ) -> dict[str, Any]:
     """Swap the staged tree into the live template under the remount guard,
     reload the template DB when the dump changed, and finalize metadata.
@@ -902,7 +923,7 @@ def _promote_and_reload(
             _chown_filestore(client, str(metadata["odoo_image"]), live_fs)
         metadata["includes_filestore"] = system_ops._filestore_present(live_fs)
         metadata = system_ops._update_template_sizes(
-            team, settings, template_name, metadata
+            team, settings, template_name, metadata, publishing=credentials
         )
     shutil.rmtree(staging, ignore_errors=True)
 
@@ -1108,6 +1129,7 @@ def import_from_s3_prefix(
     access_key: str = "",
     secret_key: str = "",
     region: str = "",
+    lock: PublishLock = contextlib.nullcontext,
 ) -> dict[str, object]:
     """Import (or, with ``overwrite``, incrementally re-sync) a template
     from an S3 prefix holding a raw dump + filestore copy."""
@@ -1202,8 +1224,7 @@ def import_from_s3_prefix(
     metadata["source_endpoint"] = endpoint
     metadata["source_region"] = region
     metadata.update(credential_metadata(creds))
-    store_source_secret(team, creds)
-    try:
+    with lock():
         final = _promote_and_reload(
             settings,
             team,
@@ -1216,14 +1237,8 @@ def import_from_s3_prefix(
             dump_name=_canonical_dump_name(dump.name),
             metadata=metadata,
             overwrite=overwrite,
+            credentials=_publishing_credentials(team, creds, carried),
         )
-    except BaseException:
-        # A failed fresh import leaves no template behind to own the secret it
-        # just stored. A re-sync keeps its own: the template still needs it.
-        if creds.store_value and not overwrite:
-            delete_managed_secret(team, credential_metadata(creds))
-        raise
-    release_replaced_secret(team, creds, carried)
     return _import_result(
         final,
         template_name=template_name,
@@ -1248,6 +1263,7 @@ def import_from_s3_archive(
     access_key: str = "",
     secret_key: str = "",
     region: str = "",
+    lock: PublishLock = contextlib.nullcontext,
 ) -> dict[str, object]:
     """Import (or re-sync) a template from a single Odoo backup ``.zip``.
 
@@ -1299,7 +1315,14 @@ def import_from_s3_archive(
     if overwrite and _dump_unchanged(
         settings, team, template_name, dump, carried, client, source_url, endpoint
     ):
-        logger.info("%s unchanged since the last sync; nothing to do", source_url)
+        changes = {**credential_metadata(creds), "source_region": region}
+        if creds.store_value or any(carried.get(k) != v for k, v in changes.items()):
+            path = team.get_template_metadata_path(template_name)
+            with lock(), open(path, encoding="utf-8") as handle:
+                current = json.load(handle)
+                with _publishing_credentials(team, creds, carried):
+                    atomic_write_private_json(path, {**current, **changes})
+        logger.info("%s unchanged since the last sync; skipped reload", source_url)
         return {
             "status": "unchanged",
             "template_name": template_name,
@@ -1363,27 +1386,25 @@ def import_from_s3_archive(
         metadata["source_endpoint"] = endpoint
         metadata["source_region"] = region
         metadata.update(credential_metadata(creds))
-        store_source_secret(team, creds)
-        final = _promote_and_reload(
-            settings,
-            team,
-            template_name,
-            client=client,
-            staging=staging,
-            staging_fs=staging_fs,
-            syncing_filestore=not without_filestore,
-            reload_db=True,
-            dump_name=_ZIP_DUMP_NAME,
-            metadata=metadata,
-            overwrite=overwrite,
-        )
+        with lock():
+            final = _promote_and_reload(
+                settings,
+                team,
+                template_name,
+                client=client,
+                staging=staging,
+                staging_fs=staging_fs,
+                syncing_filestore=not without_filestore,
+                reload_db=True,
+                dump_name=_ZIP_DUMP_NAME,
+                metadata=metadata,
+                overwrite=overwrite,
+                credentials=_publishing_credentials(team, creds, carried),
+            )
     except BaseException:
-        if creds.store_value and not overwrite:
-            delete_managed_secret(team, credential_metadata(creds))
         if not prepared:
             shutil.rmtree(staging, ignore_errors=True)
         raise
-    release_replaced_secret(team, creds, carried)
 
     result_metadata = final["metadata"]
     return {
@@ -1415,6 +1436,7 @@ def import_from_local_path(
     template_name: str,
     overwrite: bool = False,
     without_filestore: bool = False,
+    lock: PublishLock = contextlib.nullcontext,
 ) -> dict[str, object]:
     """Import a template from a local directory (raw dump + filestore
     layout) or from a single dump file (database-only)."""
@@ -1486,19 +1508,20 @@ def import_from_local_path(
 
     metadata = _source_metadata(carried, source_url=source, dump=dump)
     metadata.pop("source_endpoint", None)
-    final = _promote_and_reload(
-        settings,
-        team,
-        template_name,
-        client=client,
-        staging=staging,
-        staging_fs=staging_fs,
-        syncing_filestore=not without_filestore and os.path.isdir(source),
-        reload_db=reload_db,
-        dump_name=_canonical_dump_name(dump.name),
-        metadata=metadata,
-        overwrite=overwrite,
-    )
+    with lock():
+        final = _promote_and_reload(
+            settings,
+            team,
+            template_name,
+            client=client,
+            staging=staging,
+            staging_fs=staging_fs,
+            syncing_filestore=not without_filestore and os.path.isdir(source),
+            reload_db=reload_db,
+            dump_name=_canonical_dump_name(dump.name),
+            metadata=metadata,
+            overwrite=overwrite,
+        )
     return _import_result(
         final,
         template_name=template_name,

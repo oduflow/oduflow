@@ -690,7 +690,10 @@ def test_environment_owner_digest_is_stable_and_secret_free(tmp_path):
 
     settings = Settings(teams={"1": _team(tmp_path)})
     team = settings.get_team("1")
-    container = SimpleNamespace(labels={"oduflow.mcp_token": "bearer-secret"})
+    from oduflow import env_tokens
+
+    env_tokens.adopt(team, "renamed-env", "bearer-secret")
+    container = SimpleNamespace(labels={})
     with patch.object(build_ops, "_environment_container", return_value=container):
         owner_id = build_ops.environment_owner_id(settings, team, "renamed-env")
 

@@ -22,6 +22,7 @@ new bytes with preserved references.
 from __future__ import annotations
 
 import datetime
+import errno
 import json
 import logging
 import os
@@ -31,7 +32,7 @@ import time
 from bisect import bisect_right
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import Any, Callable
+from typing import Any, BinaryIO, Callable
 
 from oduflow.chunkstore.chunker import Chunker
 from oduflow.chunkstore.format import (
@@ -250,20 +251,19 @@ class _Stream:
         self.sink.emit_new(plaintext)
         self.seg_lens.append(len(plaintext))
 
-    def add_file(self, entry: dict[str, Any], path: str) -> int:
+    def add_file(self, entry: dict[str, Any], source: BinaryIO) -> int:
         if self.pos == 0 and not self.seg_lens and not self.pending:
             # Fresh segment: preserved chunks of unchanged files may have
             # been spliced into the sink since the last flush — rebase.
             self.base_chunk = len(self.sink.hashes)
         start = self.pos
-        with open(path, "rb") as f:
-            while True:
-                block = f.read(_READ_BLOCK)
-                if not block:
-                    break
-                self.pos += len(block)
-                for chunk in self.chunker.update(block):
-                    self._emit(chunk)
+        while True:
+            block = source.read(_READ_BLOCK)
+            if not block:
+                break
+            self.pos += len(block)
+            for chunk in self.chunker.update(block):
+                self._emit(chunk)
         # A live filestore can grow or shrink a file between the scan's lstat
         # and this read. Record what was actually chunked: restore compares the
         # written bytes against entry["size"], so a scan-time size would make
@@ -296,6 +296,47 @@ class _Stream:
                     }
                 )
         self._segment_reset()
+
+
+def _open_regular(path: str, root: str | None = None) -> BinaryIO | None:
+    """Open ``path`` for reading only if it is still a regular file.
+
+    Returns ``None`` when the path vanished or now names a symlink, FIFO,
+    directory or other non-regular file. Other errors propagate.
+    """
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
+    try:
+        # A component above the file could also have become a link since
+        # the scan. Anchor each lookup to a directory descriptor.
+        if root is None:
+            fd = os.open(path, flags)
+        else:
+            parts = os.path.relpath(path, root).split(os.sep)
+            if ".." in parts:
+                raise ValueError("Invalid filestore path")
+            parent = os.open(root, flags | os.O_DIRECTORY)
+            try:
+                for part in parts[:-1]:
+                    child = os.open(part, flags | os.O_DIRECTORY, dir_fd=parent)
+                    os.close(parent)
+                    parent = child
+                fd = os.open(parts[-1], flags, dir_fd=parent)
+            finally:
+                os.close(parent)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError as e:
+        if e.errno == errno.ELOOP:
+            return None
+        raise
+    try:
+        if not stat_module.S_ISREG(os.fstat(fd).st_mode):
+            os.close(fd)
+            return None
+        return os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
 
 
 def _scan_tree(source_dir: str) -> list[tuple[str, os.stat_result, str]]:
@@ -564,17 +605,18 @@ def backup(
                     unchanged_count += 1
                 continue
 
-            try:
-                actual = stream.add_file(entry, full)
-            except FileNotFoundError:
-                # Deleted between the scan's lstat and the read — routine on a
-                # live filestore. Skipping one vanished file beats aborting the
-                # whole snapshot (open() raises before anything was chunked, so
-                # the stream state is untouched).
+            source_file = _open_regular(full, source_dir)
+            if source_file is None:
+                # The scanned regular file is gone or was swapped for a link,
+                # FIFO or directory; never follow it as root.
                 file_count -= 1
                 total_bytes -= st.st_size
-                logger.warning("File vanished during backup, skipping: %s", rel)
+                logger.warning(
+                    "File vanished or is no longer regular, skipping: %s", rel
+                )
                 continue
+            with source_file:
+                actual = stream.add_file(entry, source_file)
             total_bytes += actual - st.st_size
             entries.append(entry)
 

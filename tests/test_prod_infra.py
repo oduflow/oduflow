@@ -1,3 +1,5 @@
+import json
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -23,6 +25,7 @@ def settings(tmp_path):
 @pytest.fixture(autouse=True)
 def _skip_collation_io(monkeypatch):
     monkeypatch.setattr(system_ops, "_admit_pg_container", MagicMock())
+    monkeypatch.setattr(system_ops, "_exec_sql", MagicMock())
 
 
 def _client_without_prod():
@@ -44,7 +47,13 @@ class TestProductionWorkloadReconciliation:
         app = _container("oduflow-1-prod-erp-odoo")
         postgres = _container(settings.prod_db_container)
         stopped = []
-        app.stop.side_effect = lambda: stopped.append(app.name)
+
+        def stop_app():
+            path = Path(settings.base_data_dir) / ".prod-resume.json"
+            assert json.loads(path.read_text()) == {"containers": [app.name]}
+            stopped.append(app.name)
+
+        app.stop.side_effect = stop_app
         postgres.stop.side_effect = lambda: stopped.append(postgres.name)
         client = MagicMock()
         client.containers.list.return_value = [postgres, app]
@@ -87,8 +96,10 @@ class TestProductionWorkloadReconciliation:
         app_a.start.side_effect = lambda: events.append(app_a.name)
         app_b.start.side_effect = lambda: events.append(app_b.name)
         client = MagicMock()
-        # PG stopped before ensure_prod_infra is the disable fingerprint that
-        # marks this as a genuine re-enable transition.
+        system_ops.atomic_write_private_json(
+            str(system_ops.pathlib.Path(settings.base_data_dir) / ".prod-resume.json"),
+            {"containers": [app_a.name, app_b.name]},
+        )
         client.containers.get.return_value = _container(
             settings.prod_db_container, status="exited"
         )
@@ -104,25 +115,80 @@ class TestProductionWorkloadReconciliation:
         assert events == ["postgres", app_a.name, app_b.name]
         postgres.start.assert_not_called()
 
-    def test_steady_restart_preserves_manual_stops(self, settings):
-        settings = Settings(
-            base_data_dir=settings.base_data_dir,
-            etc_dir=settings.etc_dir,
-            prod_enabled=True,
-            teams=settings.teams,
-        )
+    def test_failed_enable_preserves_only_the_containers_stopped_by_disable(
+        self, settings
+    ):
+        app = _container("oduflow-1-prod-a-odoo")
+        stopped = _container("oduflow-1-prod-b-odoo", status="exited")
+        postgres = _container(settings.prod_db_container, status="exited")
         client = MagicMock()
-        # PG already running => ordinary restart, not a re-enable: a production
-        # stopped via stop_production must stay stopped.
-        client.containers.get.return_value = _container(
-            settings.prod_db_container, status="running"
-        )
+        client.containers.get.return_value = postgres
+        client.containers.list.return_value = [app, stopped]
+        system_ops.reconcile_prod_workloads(client, settings)
+        app.status = "exited"
+        # Restarting while hosting is disabled must preserve pending starts.
+        system_ops.reconcile_prod_workloads(client, settings)
+        settings = replace(settings, prod_enabled=True)
+        path = Path(settings.base_data_dir) / ".prod-resume.json"
 
+        def start_pg_then_fail(*args):
+            assert json.loads(path.read_text()) == {"containers": [app.name]}
+            postgres.status = "running"
+            raise RuntimeError("archive unavailable")
+
+        with patch.object(
+            system_ops, "ensure_prod_infra", side_effect=start_pg_then_fail
+        ):
+            with pytest.raises(RuntimeError, match="archive unavailable"):
+                system_ops.reconcile_prod_workloads(client, settings)
+        app.start.assert_not_called()
+        with patch.object(system_ops, "ensure_prod_infra"):
+            system_ops.reconcile_prod_workloads(client, settings)
+            system_ops.reconcile_prod_workloads(client, settings)
+        app.start.assert_called_once()
+        stopped.start.assert_not_called()
+        assert json.loads(path.read_text()) == {"containers": []}
+
+    @pytest.mark.parametrize("postgres_status", ["exited", "running", "missing"])
+    @pytest.mark.parametrize("upgrade_while_disabled", [False, True])
+    def test_missing_resume_record_preserves_manual_stops(
+        self, settings, postgres_status, upgrade_while_disabled
+    ):
+        app = _container("oduflow-1-prod-a-odoo", status="exited")
+        client = MagicMock()
+        client.containers.list.return_value = [app]
+        if postgres_status == "missing":
+            client.containers.get.side_effect = docker.errors.NotFound("missing")
+        else:
+            client.containers.get.return_value = _container(
+                settings.prod_db_container, status=postgres_status
+            )
+        if upgrade_while_disabled:
+            system_ops.reconcile_prod_workloads(client, settings)
+        settings = replace(settings, prod_enabled=True)
         with patch.object(system_ops, "ensure_prod_infra") as ensure:
             system_ops.reconcile_prod_workloads(client, settings)
-
         ensure.assert_called_once()
-        client.containers.list.assert_not_called()
+        app.start.assert_not_called()
+
+    def test_only_failed_starts_are_retried(self, settings):
+        first = _container("oduflow-1-prod-a-odoo")
+        second = _container("oduflow-1-prod-b-odoo")
+        second.start.side_effect = [RuntimeError("unavailable"), None]
+        client = MagicMock()
+        client.containers.list.return_value = [first, second]
+        system_ops.reconcile_prod_workloads(client, settings)
+        first.status = second.status = "exited"
+        path = Path(settings.base_data_dir) / ".prod-resume.json"
+
+        settings = replace(settings, prod_enabled=True)
+        with patch.object(system_ops, "ensure_prod_infra"):
+            system_ops.reconcile_prod_workloads(client, settings)
+            assert json.loads(path.read_text()) == {"containers": [second.name]}
+            system_ops.reconcile_prod_workloads(client, settings)
+        first.start.assert_called_once()
+        assert second.start.call_count == 2
+        assert json.loads(path.read_text()) == {"containers": []}
 
 
 class TestLazyProvisioning:
@@ -145,6 +211,11 @@ class TestLazyProvisioning:
             assert system_ops.ensure_prod_infra(client, settings) is True
         client.volumes.create.assert_called_once()
         client.containers.run.assert_called_once()
+        assert any(
+            "REVOKE ALL ON DATABASE template1, postgres FROM PUBLIC;" in call.args[2]
+            and call.kwargs.get("container_name") == settings.prod_db_container
+            for call in system_ops._exec_sql.call_args_list
+        )
         # No [backup] configured -> archive command stays disabled.
         assert apply_cmd.call_args[1]["enabled"] is False
         reconcile_hba.assert_called_once_with(

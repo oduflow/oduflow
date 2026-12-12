@@ -30,6 +30,15 @@ HTTP-only session cookie; HTTP Basic credentials are rejected. See
 requests and all WebSocket handshakes are protected by Origin/Referer checks.
 This authentication is separate from MCP Bearer authentication.
 
+In port routing mode, save the `X-Oduflow-Session` response header from a
+successful `POST /login`, `POST /admin/login` or share-link exchange together
+with its cookie. Capture it before following a redirect. Send it back as
+`X-Oduflow-Session` on API calls to that same origin. Browser WebSockets offer
+`oduflow` and `proof.<value>` in `Sec-WebSocket-Protocol` and negotiate
+`oduflow`. Keep both headers private. In this mode, `connect-open` sets the
+Odoo cookie and returns `{"ok": true, "url": ...}` for the client to navigate to.
+Traefik uses separate hostnames and keeps the existing cookie and redirect flow.
+
 Most REST handlers return JSON containing `ok`. Three public surfaces use their
 own security model:
 

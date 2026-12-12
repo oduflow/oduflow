@@ -4,6 +4,27 @@
 
 Oduflow can manage sidecar containers for auxiliary services your Odoo instance depends on — Redis, Meilisearch, Elasticsearch, RabbitMQ, or any other Docker-based service.
 
+## Operator permissions
+
+Service creation, restore and update use the team settings from `oduflow.toml`.
+These permissions default to `false`. Enable only those a trusted team needs,
+then restart Oduflow. For existing services review the settings before updating.
+
+| Team setting | Allows |
+| --- | --- |
+| `allow_host_mode` | Host networking, including the FreeSWITCH example below |
+| `allow_privileged_services` | Privileged containers and extra Linux capabilities such as `NET_ADMIN` |
+| `allow_external_volumes` | Mounts of named Docker volumes outside Oduflow's managed namespace |
+
+In multi-team port mode, published service ports must fall within the team's
+configured range. Oduflow applies the environment memory and process limits
+to services, including a best-effort migration for existing containers.
+On migration failure, recreate the affected service to apply the limits.
+
+Oduflow reserves image labels starting with `traefik.` or `oduflow.`
+(case-insensitive) for routing and resource ownership. Remove those labels from
+the image before deploying. Oduflow starts containers by the inspected image ID.
+
 ## Creating a Service
 
 ```bash
@@ -234,7 +255,8 @@ the background (`worker &`, `nohup ...`) are not stopped, the same as after
 leaving a `docker exec` session; stop them yourself before closing. The
 button is disabled while the service is not running, and an image that ships no
 `sh` (scratch/distroless) reports the exec error instead of a prompt; use
-`run_service_command` with `shell=false` there. Protection does not block the
+`run_service_command` with `shell=false` if the image has `timeout` with
+the `-k` option. Both modes of that tool limit execution to one hour. Protection does not block the
 shell. A shared single-environment link cannot reach it, like every other
 team-wide surface.
 
@@ -265,7 +287,7 @@ The `update_service` operation:
 4. Pulls the target image (the override, or the current one)
 5. Decides whether to recreate:
     - If neither the image digest nor any setting changed → reports "already up-to-date"
-    - If the image digest changed, any setting was overridden, or a legacy Traefik TLS service lacks the implicit ACME mount → stops the old container, removes it, and creates a new one with the merged settings
+    - If the image digest changed, any setting was overridden, or a legacy Traefik TLS service lacks the implicit ACME mount → stops and renames the old container, then starts its replacement. If startup fails, Oduflow restores the previous name and running state. It removes the previous container after the replacement starts
 6. Updates the saved preset so subsequent `restore_service` calls use the new configuration
 
 Overrides are optional: calling `update_service` with only `name` pulls the current image and recreates only when its digest changed or the implicit ACME mount is missing.

@@ -8,8 +8,8 @@ import tempfile
 import pytest
 from starlette.applications import Starlette
 from starlette.routing import Router, WebSocketRoute
-from starlette.testclient import TestClient
 from starlette.websockets import WebSocket, WebSocketDisconnect
+from ui_client import SessionClient as TestClient
 
 from oduflow import web_ui
 from oduflow.licensing import (
@@ -351,7 +351,11 @@ def test_ws_accepts_valid_cookie():
     token = _make_ui_token(_team(settings), settings)
     client = TestClient(_ws_app(settings))
     with client.websocket_connect(
-        _WS_URL, headers={"cookie": f"{_AUTH_COOKIE}={token}"}
+        _WS_URL,
+        headers={
+            "cookie": f"{_AUTH_COOKIE}={token}",
+            "X-Oduflow-Session": web_ui._session_proof(settings, token),
+        },
     ) as ws:
         assert ws.receive_text() == "ok"
 
@@ -465,7 +469,11 @@ def test_mfa_session_authenticates_http_and_websocket_and_rejects_replay(mfa_con
     # Dashboard loads do not extend the authenticated session indefinitely.
     assert "set-cookie" not in client.get("/").headers
     with TestClient(_ws_app(settings)).websocket_connect(
-        _WS_URL, headers={"cookie": f"{_AUTH_COOKIE}={cookie}"}
+        _WS_URL,
+        headers={
+            "cookie": f"{_AUTH_COOKIE}={cookie}",
+            "X-Oduflow-Session": response.headers["X-Oduflow-Session"],
+        },
     ) as ws:
         assert ws.receive_text() == "ok"
     other = TestClient(_full_app(settings))
@@ -736,3 +744,83 @@ def test_api_license_checkout_requires_session_and_same_origin(tmp_path, monkeyp
     assert response.status_code == 200
     assert response.json()["checkout_url"].startswith("https://license.oduist.com/")
     assert seen == [settings.etc_dir]
+
+
+def test_port_cookie_alone_cannot_authorize_api_or_terminal():
+    settings = _settings()
+    client = TestClient(_full_app(settings))
+    login = client.post(
+        "/login?browser=1", data={"password": _PW}, follow_redirects=False
+    )
+    assert login.status_code == 200
+    assert login.headers["cache-control"] == "no-store"
+    proof = login.headers["x-oduflow-session"]
+    assert proof in login.text
+    token = client.cookies.get(_AUTH_COOKIE)
+    replay = TestClient(_full_app(settings))
+    replay.cookies.set(_AUTH_COOKIE, token)
+    assert replay.get("/api/license").status_code == 401
+    assert (
+        replay.get("/api/license", headers={"x-oduflow-session": "wrong"}).status_code
+        == 401
+    )
+    assert client.get("/api/license").status_code == 200
+    ws_client = TestClient(_ws_app(settings))
+    ws_client.cookies.set(_AUTH_COOKIE, token)
+    with pytest.raises(WebSocketDisconnect):
+        with ws_client.websocket_connect(_WS_URL):
+            pass
+    with ws_client.websocket_connect(
+        _WS_URL, subprotocols=["oduflow", "proof." + proof]
+    ) as ws:
+        assert ws.accepted_subprotocol == "oduflow"
+        assert ws.receive_text() == "ok"
+
+
+def test_public_bodies_are_limited_and_pages_cannot_be_framed(monkeypatch):
+    settings = _settings(prod_enabled=True)
+    client = TestClient(_full_app(settings))
+    for path in ("/login", "/admin", "/admin/login"):
+        page = client.get(path)
+        assert page.headers["x-frame-options"] == "DENY"
+        assert page.headers["content-security-policy"] == "frame-ancestors 'none'"
+    response = client.post("/login", data={"password": _PW, "padding": "x" * 8192})
+    assert response.status_code == 401
+    response = client.post(
+        "/api/webhooks/github",
+        content=b"",
+        headers={
+            "Content-Length": str(26 * 1024 * 1024),
+            "x-hub-signature-256": "sha256=" + "f" * 64,
+        },
+    )
+    assert response.status_code == 413
+
+
+def test_boolean_strings_and_non_objects_refused_before_production_action():
+    client = TestClient(_full_app(_settings(prod_enabled=True)))
+    client.post("/login", data={"password": _PW})
+    for path, data in [
+        ("delete", {"confirm": "erp", "drop_database": "false"}),
+        ("delete", []),
+        ("restore", []),
+        ("odoo-conf", {"restart": 1}),
+        ("reconfigure", {"recreate": "false"}),
+        ("auto-update", {"enabled": "true"}),
+    ]:
+        result = client.post("/api/productions/erp/" + path, json=data)
+        assert result.status_code == 400, (path, result.text)
+
+
+def test_all_dev_routes_guard_production_namespace():
+    client = TestClient(_full_app(_settings()))
+    client.post("/login", data={"password": _PW})
+    for method, route in [
+        ("GET", "logs"),
+        ("POST", "stop"),
+        ("POST", "delete"),
+        ("POST", "share"),
+    ]:
+        result = client.request(method, "/api/environments/prod/erp/" + route)
+        assert result.status_code == 400
+        assert "production" in result.json()["error"]

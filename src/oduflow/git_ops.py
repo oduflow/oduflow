@@ -5,8 +5,9 @@ import os
 import re
 import shlex
 import subprocess
+from collections.abc import Callable
 from typing import Any
-from urllib.parse import ParseResult, urlparse
+from urllib.parse import ParseResult, quote, unquote, urlparse
 
 from oduflow.errors import ExternalCommandError, FlowError, NotFoundError
 from oduflow.naming import redact_url_credentials, sanitize_repo_url
@@ -351,19 +352,26 @@ def _parse_authenticated_url(repo_url: str) -> tuple[str, str, str, str]:
             "URL must contain credentials: https://user:PAT@github.com/owner/repo.git"
         )
     clean_url = sanitize_repo_url(repo_url)
-    return clean_url, _credential_host(parsed), parsed.username, parsed.password
+    return (
+        clean_url,
+        _credential_host(parsed),
+        unquote(parsed.username),
+        unquote(parsed.password),
+    )
 
 
 def _store_git_credentials(
-    host: str, username: str, password: str, cred_file: str
+    host: str, username: str, password: str, cred_file: str, *, protocol: str = "https"
 ) -> None:
+    if protocol not in {"https", "http"} or any(
+        c in value for value in (host, username, password) for c in "\n\r\x00"
+    ):
+        raise InvalidRepoURLError("Invalid git credential fields.")
     # Don't trust the process umask for the dir holding the plaintext PAT store.
     os.makedirs(os.path.dirname(cred_file), mode=0o700, exist_ok=True)
     env = git_env_for_team(cred_file)
 
-    credential_input = (
-        f"protocol=https\nhost={host}\nusername={username}\npassword={password}\n\n"
-    )
+    credential_input = f"protocol={protocol}\nhost={host}\nusername={username}\npassword={password}\n\n"
     subprocess.run(
         ["git", "credential", "approve"],
         input=credential_input.encode(),
@@ -412,13 +420,17 @@ def extract_and_store_inline_credentials(
     if not host:
         return repo_url, ""
     _store_git_credentials(
-        host, parsed.username or "", parsed.password or "", cred_file
+        host,
+        unquote(parsed.username or ""),
+        unquote(parsed.password or ""),
+        cred_file,
+        protocol=parsed.scheme,
     )
     # Surface the username as the (non-secret) account name only when a separate
     # password is present. For token-as-username forms (password empty, token in
     # the username slot) keep it out of the label and rely on host-based matching.
     label_user = parsed.username if (parsed.username and parsed.password) else ""
-    return sanitize_repo_url(repo_url), label_user or ""
+    return sanitize_repo_url(repo_url), unquote(label_user or "")
 
 
 # Username stored alongside a bare token when the caller does not supply one.
@@ -583,7 +595,9 @@ def setup_repo_auth(repo_url: str, cred_file: str) -> dict[str, str]:
 
     assert_allowed_host(host, allow_private=True)
 
-    _store_git_credentials(host, username, password, cred_file)
+    _store_git_credentials(
+        host, username, password, cred_file, protocol=urlparse(repo_url).scheme
+    )
     _verify_repo_access(clean_url, cred_file)
 
     logger.info("Repo auth verified for %s", clean_url)
@@ -599,9 +613,10 @@ def inject_credential_user(repo_url: str, git_user: str) -> str:
         return repo_url
     if parsed.username:
         return repo_url
-    netloc = f"{git_user}@{parsed.hostname}"
-    if parsed.port:
-        netloc += f":{parsed.port}"
+    if any(c in git_user for c in "\r\n\x00"):
+        raise InvalidRepoURLError("Invalid git username.")
+    # Keep IPv6 brackets and the original port; userinfo cannot alter the authority.
+    netloc = f"{quote(git_user, safe='')}@{parsed.netloc}"
     return parsed._replace(netloc=netloc).geturl()
 
 
@@ -735,7 +750,11 @@ def delete_credential(host: str, username: str, cred_file: str) -> bool:
 
 
 def pull_repo(
-    repo_path: str, branch: str, cred_file: str = ""
+    repo_path: str,
+    branch: str,
+    cred_file: str = "",
+    *,
+    before_reset: Callable[[str], None] | None = None,
 ) -> tuple[str, list[str]]:
     """Pull latest changes and return ``(old_head, changed_files)``.
 
@@ -770,6 +789,8 @@ def pull_repo(
             timeout=60,
             env=env,
         )
+        if before_reset is not None:
+            before_reset(old_head)
         subprocess.run(
             ["git", "-C", repo_path, "reset", "--hard", f"origin/{branch}"],
             check=True,
@@ -801,14 +822,16 @@ def pull_repo(
             repo_path,
             "diff",
             "--name-only",
+            "-z",
             f"{old_head}..{new_head}",
         ],
         check=True,
         capture_output=True,
         text=True,
+        errors="surrogateescape",
         env=env,
     )
-    return old_head, [f for f in result.stdout.strip().splitlines() if f]
+    return old_head, [f for f in result.stdout.split("\0") if f]
 
 
 def fetch_branch(repo_path: str, branch: str, cred_file: str = "") -> str:
@@ -1094,15 +1117,34 @@ def diff_names(repo_path: str, base: str, head: str = "HEAD") -> list[str]:
     """Files changed between *base* and *head* (``git diff --name-only base..head``)."""
     try:
         out = subprocess.run(
-            ["git", "-C", repo_path, "diff", "--name-only", f"{base}..{head}"],
+            ["git", "-C", repo_path, "diff", "--name-only", "-z", f"{base}..{head}"],
             check=True,
             capture_output=True,
             text=True,
+            errors="surrogateescape",
             env=_GIT_BASE_ENV,
         ).stdout
     except subprocess.CalledProcessError as e:
         raise ExternalCommandError("git diff", e.returncode, e.stderr or "")
-    return [f for f in out.strip().splitlines() if f]
+    return [f for f in out.split("\0") if f]
+
+
+def restore_checkout(repo_path: str, branch: str, head: str) -> None:
+    """Restore both HEAD and the checked-out branch without consulting origin."""
+    target = ["-B", branch, head] if branch else ["--detach", head]
+    try:
+        subprocess.run(
+            ["git", "-C", repo_path, "checkout", "--force", *target],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env=_GIT_BASE_ENV,
+        )
+    except subprocess.CalledProcessError as e:
+        raise ExternalCommandError(
+            "git checkout", e.returncode, redact_url_credentials(e.stderr or str(e))
+        ) from e
 
 
 def reset_hard(repo_path: str, ref: str) -> None:
@@ -1153,10 +1195,13 @@ def log_commits(repo_path: str, n: int = 20) -> list[dict[str, str]]:
     return commits
 
 
-def parse_manifest(manifest_path: str) -> dict[str, Any]:
+def parse_manifest(manifest_path: str, *, root: str | None = None) -> dict[str, Any]:
     """Parse an Odoo __manifest__.py file and return its dict."""
     import ast
 
-    with open(manifest_path, "r") as f:
-        manifest: dict[str, Any] = ast.literal_eval(f.read())
-        return manifest
+    from oduflow.fsutil import read_tenant_file
+
+    manifest: dict[str, Any] = ast.literal_eval(
+        read_tenant_file(manifest_path, root or os.path.dirname(manifest_path) or ".")
+    )
+    return manifest

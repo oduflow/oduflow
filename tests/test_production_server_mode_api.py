@@ -82,8 +82,12 @@ def test_reconfigure_passes_server_mode_and_absent_means_unchanged(tmp_path):
         client.post("/api/productions/erp/reconfigure", json={"recreate": True})
         assert reconfigure.call_args.kwargs["force_recreate"] is True
         # Only a JSON true forces it; a truthy string does not.
-        client.post("/api/productions/erp/reconfigure", json={"recreate": "yes"})
-        assert reconfigure.call_args.kwargs["force_recreate"] is False
+        reconfigure.reset_mock()
+        response = client.post(
+            "/api/productions/erp/reconfigure", json={"recreate": "yes"}
+        )
+        assert response.status_code == 400
+        reconfigure.assert_not_called()
 
 
 @pytest.fixture

@@ -403,7 +403,7 @@ Environments managed by a [Stack](stacks.md) are refused as well — there the
 name comes from the stack definition.
 
 After the switch, Oduflow diffs the two branch tips and applies the same logic
-as [Smart Pull](#smart-pull--intelligent-change-detection). Pass
+as [Smart Pull](#smart-pull-intelligent-change-detection). Pass
 `install` / `upgrade` / `restart` when you know what changed, or leave them empty
 to let Oduflow classify the difference:
 
@@ -506,8 +506,8 @@ background sweep inside the Oduflow server keeps the fleet tidy:
   (container, database, filestore, workspace). Manual stops count too: a
   stopped environment is on the deletion clock.
 
-**Keeping an environment alive.** Protected environments (`protect_environment`
-or the Protect action in the dashboard) are exempt from both auto-stop and
+**Keeping an environment alive.** Environments protected through
+the dashboard’s Protect action are exempt from both auto-stop and
 auto-delete — protect anything you hand to customers for testing. Keeping an
 environment running (any activity resets the idle clock) also keeps it safe
 from deletion, since only stopped environments are ever deleted.

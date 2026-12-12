@@ -227,6 +227,50 @@ def _installed_version() -> str:
     return result.stdout.strip() if result.returncode == 0 else ""
 
 
+def _wait_for_restart() -> bool:
+    """systemd Type=simple can report success before the server has bound."""
+    import http.client
+    import time
+
+    from oduflow.settings import Settings, find_toml
+
+    try:
+        settings = Settings.from_toml(find_toml())
+    except (OSError, ValueError):
+        return False
+    host = {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(
+        settings.bind_host, settings.bind_host
+    )
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        connection = http.client.HTTPConnection(host, settings.port, timeout=2)
+        try:
+            if (
+                subprocess.run(
+                    ["systemctl", "is-active", "--quiet", SERVICE_NAME], timeout=3
+                ).returncode
+                == 0
+            ):
+                connection.request("GET", "/healthz")
+                response = connection.getresponse()
+                if (
+                    response.status == 200
+                    and json.loads(response.read(65536)).get("ok") is True
+                ):
+                    return True
+        except (
+            OSError,
+            http.client.HTTPException,
+            ValueError,
+            subprocess.TimeoutExpired,
+        ):
+            pass
+        finally:
+            connection.close()
+        time.sleep(1)
+    return False
+
+
 def run(*, force: bool = False, restart: bool = True) -> int:
     """Upgrade the package, reconcile bundled files, restart the service."""
     if in_container():
@@ -299,6 +343,9 @@ def run(*, force: bool = False, restart: bool = True) -> int:
                 file=sys.stderr,
             )
             return 1
+        if not force and new_version == check.current:
+            print(f"Installer left Oduflow at v{new_version}. No restart needed.")
+            return 0
     version_note = f"v{new_version}" if new_version else "the new version"
     done = (
         f"Bundled files reconciled for {version_note}."
@@ -346,5 +393,11 @@ def run(*, force: bool = False, restart: bool = True) -> int:
             file=sys.stderr,
         )
         return 1
-    print(f"Service {SERVICE_NAME} restarted; now running {version_note}.")
+    if not _wait_for_restart():
+        print(
+            f"Error: {SERVICE_NAME} did not become healthy after restart.",
+            file=sys.stderr,
+        )
+        return 1
+    print(f"Service {SERVICE_NAME} restarted and healthy. Installed {version_note}.")
     return 0

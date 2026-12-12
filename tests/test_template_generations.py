@@ -32,6 +32,9 @@ def prepared(tmp_path, monkeypatch):
     Path(paths["merged"], "old").write_text("old attachment")
     generation = gen.snapshot(team, "prod")
     container = Mock(status="running", labels={settings.image_label: "odoo:19.0"})
+    container.image = SimpleNamespace(
+        id="sha256:example", attrs={"Config": {"Labels": {}}}
+    )
     container.attrs = {
         "Config": {"Image": "odoo:19.0", "Env": []},
         "HostConfig": {
@@ -299,7 +302,7 @@ def test_version_mismatch_leaves_data_intact(prepared):
     p.sql.assert_not_called()
 
 
-def test_cleanup_failure_retains_journal_and_new_generation(prepared, monkeypatch):
+def test_obsolete_database_cleanup_does_not_fail_committed_refresh(prepared, caplog):
     p = prepared
 
     def sql(*args, **kwargs):
@@ -308,16 +311,54 @@ def test_cleanup_failure_retains_journal_and_new_generation(prepared, monkeypatc
         return ""
 
     p.sql.side_effect = sql
-    with pytest.raises(RuntimeError, match="cleanup failed"):
-        refresh(p)
+    refresh(p)
+    assert "Could not remove refresh database oduflow_previous_" in caplog.text
+    (cleanup,) = gen._cleanup_dir(p.team).glob("*.json")
+    assert json.loads(cleanup.read_text()) == {"runner": False, "obsolete": "previous"}
+    p.sql.side_effect = None
+    assert gen.retry_refresh_cleanup(p.client, p.settings, p.team) == []
+    assert not cleanup.exists()
+    assert "oduflow_previous_" + cleanup.stem in p.sql.call_args.args[2]
     assert Path(p.paths["merged"], "new").exists()
-    assert (
-        Path(get_workspace_path("dev", p.team.workspaces_dir)) / gen.JOURNAL
-    ).exists()
+    gen.require_no_recovery(p.team, "dev")
     gen.collect(p.team)
     assert gen._generation_dir(p.team, p.generation).exists()
-    with pytest.raises(PrerequisiteNotMetError, match="recovery"):
-        env_ops.delete_environment(p.settings, p.team, "dev")
+
+
+def test_interrupted_refresh_cleanup_checks_runner_identity(prepared):
+    p = prepared
+    root = gen._cleanup_dir(p.team)
+    root.mkdir()
+    token = "1" * 32
+    path = root / (token + ".json")
+    path.write_text('{"runner":true}')
+    runner = p.client.containers.get.return_value
+    runner.labels = {
+        p.settings.managed_label: "true",
+        p.settings.team_label: "another",
+        "oduflow.refresh": token,
+    }
+    assert gen.retry_refresh_cleanup(p.client, p.settings, p.team)
+    runner.remove.assert_not_called()
+    assert path.exists()
+    runner.labels[p.settings.team_label] = p.team.team_id
+    assert gen.retry_refresh_cleanup(p.client, p.settings, p.team) == []
+    runner.remove.assert_called_once_with(force=True, v=True)
+    p.sql.assert_not_called()
+    assert not path.exists()
+
+
+def test_staging_cleanup_does_not_hide_original_error(prepared, monkeypatch, caplog):
+    p = prepared
+    p.sanitize.side_effect = RuntimeError("sanitize failed")
+    monkeypatch.setattr(
+        env_ops, "_wait_unmounted", Mock(side_effect=RuntimeError("busy"))
+    )
+    with pytest.raises(RuntimeError, match="sanitize failed"):
+        refresh(p)
+    assert "Could not unmount refresh staging tree" in caplog.text
+    with pytest.raises(PrerequisiteNotMetError):
+        gen.require_no_recovery(p.team, "dev")
 
 
 @pytest.mark.parametrize("fail_remount", [False, True])
@@ -389,8 +430,10 @@ def test_deleting_a_pinned_environment_frees_its_generation(tmp_path, monkeypatc
     monkeypatch.setattr(env_ops, "get_client", lambda: client)
     monkeypatch.setattr(env_ops, "_agent_remove_env", lambda *a, **k: None)
     monkeypatch.setattr(env_ops, "release_port", lambda *a, **k: None)
-    monkeypatch.setattr(env_ops, "_exec_sql", lambda *a, **k: None)
-    monkeypatch.setattr(env_ops, "load_credentials", lambda *a, **k: {"pg_user": "x"})
+    monkeypatch.setattr(env_ops, "_exec_sql", lambda *a, **k: "")
+    monkeypatch.setattr(
+        env_ops, "load_credentials", lambda *a, **k: {"pg_user": "u_1_old"}
+    )
     monkeypatch.setattr(env_ops, "_drop_pg_role", lambda *a, **k: None)
     monkeypatch.setattr(env_ops, "_unmount_filestore", lambda *a, **k: None)
 

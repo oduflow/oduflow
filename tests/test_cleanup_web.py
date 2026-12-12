@@ -33,7 +33,11 @@ def setup(tmp_path):
     app = Starlette()
     mount_web_ui(app, lambda: settings, locks)
     client = TestClient(app)
-    client.cookies.set(_AUTH_COOKIE, _make_ui_token(settings.teams["2"], settings))
+    from oduflow.web_ui import _session_proof
+
+    token = _make_ui_token(settings.teams["2"], settings)
+    client.cookies.set(_AUTH_COOKIE, token)
+    client.headers["X-Oduflow-Session"] = _session_proof(settings, token)
     with (
         patch("oduflow.docker_ops.system_ops.cleanup_orphans") as cleanup,
         patch("oduflow.docker_ops.image_cleanup.list_unused_images") as scan,

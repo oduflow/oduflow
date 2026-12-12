@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 import pytest
 from starlette.applications import Starlette
-from starlette.testclient import TestClient
+from ui_client import SessionClient as TestClient
 
 from oduflow import admin_ui
 from oduflow import config_store as cs
@@ -101,6 +101,12 @@ class TestAuthBoundary:
         r = srv.client.get("/admin", follow_redirects=False)
         assert r.status_code == 302
         assert r.headers["location"] == "/admin/login"
+        assert srv.client.get("/admin/api/state").status_code == 401
+
+    def test_admin_port_cookie_requires_browser_proof(self, srv):
+        srv.login()
+        assert srv.client.get("/admin/api/state").status_code == 200
+        del srv.client.headers["x-oduflow-session"]
         assert srv.client.get("/admin/api/state").status_code == 401
 
     def test_login_sets_a_strict_http_only_cookie(self, srv):

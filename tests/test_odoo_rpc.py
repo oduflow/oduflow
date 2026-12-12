@@ -272,6 +272,19 @@ class TestHelperFraming:
 
 
 class TestExecRpc:
+    def test_rpc_has_a_deadline_and_separate_stderr(self):
+        container = _container(_ok(True))
+        with patch.object(odoo_rpc, "execute", wraps=odoo_rpc.execute) as execute:
+            odoo_rpc._exec_rpc(
+                container, "sid", "res.partner", "read", [[1]], {}, timeout=15
+            )
+        request, cleanup = execute.call_args_list
+        assert request.kwargs["demux"] is True
+        assert request.kwargs["seconds"] == 25
+        assert request.kwargs["limit"] > odoo_rpc.MAX_RESPONSE_BYTES
+        assert cleanup.args[1] == ["rm", "-f", request.args[1][1]]
+        assert cleanup.kwargs["seconds"] == 30
+
     def _capture(self, container):
         members = []
 

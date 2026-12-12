@@ -99,7 +99,16 @@ def _load(path: str) -> dict[str, dict[str, Any]]:
             # operation it rides on.
             logger.warning("Ignoring malformed activity file %s", path)
             return {}
-        return {k: dict(v) for k, v in data.items() if isinstance(v, dict)}
+        records: dict[str, dict[str, Any]] = {}
+        for name, value in data.items():
+            if isinstance(value, dict):
+                key = _key(name)
+                prior = records.get(key, {})
+                if str(value.get("last_activity", "")) >= str(
+                    prior.get("last_activity", "")
+                ):
+                    records[key] = dict(value)
+        return records
     except (json.JSONDecodeError, ValueError, OSError) as e:
         logger.warning("Could not load activity file %s: %s", path, e)
         return {}
@@ -145,11 +154,15 @@ def get_all(team: TeamSettings) -> dict[str, dict[str, Any]]:
     return _load(activity_path(team))
 
 
+def _key(name: str) -> str:
+    return name.replace("/", "-")
+
+
 def touch(team: TeamSettings, env_name: str) -> None:
     """Record that the environment was worked with just now."""
 
     def fn(records: dict[str, dict[str, Any]]) -> bool:
-        rec = records.setdefault(env_name, {})
+        rec = records.setdefault(_key(env_name), {})
         rec["last_activity"] = _now_iso()
         return True
 
@@ -162,7 +175,7 @@ def mark_stopped(team: TeamSettings, env_name: str, by: str = "manual") -> None:
     but upgrades the attribution (e.g. observed -> auto)."""
 
     def fn(records: dict[str, dict[str, Any]]) -> bool:
-        rec = records.setdefault(env_name, {})
+        rec = records.setdefault(_key(env_name), {})
         rec.setdefault("stopped_at", _now_iso())
         rec["stopped_by"] = by
         return True
@@ -175,7 +188,7 @@ def mark_started(team: TeamSettings, env_name: str) -> None:
     the start itself as activity."""
 
     def fn(records: dict[str, dict[str, Any]]) -> bool:
-        rec = records.setdefault(env_name, {})
+        rec = records.setdefault(_key(env_name), {})
         rec.pop("stopped_at", None)
         rec.pop("stopped_by", None)
         rec["last_activity"] = _now_iso()
@@ -188,7 +201,7 @@ def remove(team: TeamSettings, env_name: str) -> None:
     """Drop the record of a deleted environment."""
 
     def fn(records: dict[str, dict[str, Any]]) -> bool:
-        return records.pop(env_name, None) is not None
+        return records.pop(_key(env_name), None) is not None
 
     _mutate(team, fn)
 
@@ -198,10 +211,10 @@ def rename(team: TeamSettings, old_name: str, new_name: str) -> None:
     idle reaper does not read it as brand new."""
 
     def fn(records: dict[str, dict[str, Any]]) -> bool:
-        rec = records.pop(old_name, None)
+        rec = records.pop(_key(old_name), None)
         if rec is None:
             return False
-        records[new_name] = rec
+        records[_key(new_name)] = rec
         return True
 
     _mutate(team, fn)
@@ -211,7 +224,8 @@ def prune(team: TeamSettings, existing: set[str]) -> None:
     """Drop records of environments that no longer exist."""
 
     def fn(records: dict[str, dict[str, Any]]) -> bool:
-        stale = [name for name in records if name not in existing]
+        existing_keys = {_key(n) for n in existing}
+        stale = [name for name in records if name not in existing_keys]
         for name in stale:
             del records[name]
         return bool(stale)

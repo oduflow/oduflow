@@ -20,11 +20,9 @@ COPY --from=docker/buildx-bin:0.38.2 /buildx /usr/local/lib/docker/cli-plugins/d
 
 WORKDIR /app
 
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
-
-COPY . .
-RUN pip install --no-cache-dir .
+COPY requirements.txt pyproject.toml README.md LICENSE NOTICE COMMERCIAL-LICENSE.md EVALUATION-LICENSE.md ./
+COPY src/oduflow/ src/oduflow/
+RUN pip install --no-cache-dir -c requirements.txt .
 
 EXPOSE 8000
 

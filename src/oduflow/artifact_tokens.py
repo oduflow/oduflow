@@ -38,7 +38,7 @@ _MAX_ENTRIES = 20
 
 _lock = threading.Lock()
 # token -> (filename, content, expiry_monotonic)
-_store: dict[str, tuple[str, bytes, float]] = {}
+_store: dict[str, tuple[str, bytes, float, str]] = {}
 # Files materialized for stdio callers live only as long as this process (or
 # until bounded-store eviction).  Keeping the TemporaryDirectory object alive
 # is what owns and eventually removes the directory.
@@ -52,11 +52,13 @@ def _now(now: float | None) -> float:
 
 
 def _prune(now: float) -> None:
-    for token in [t for t, (_, _, exp) in _store.items() if exp <= now]:
+    for token in [t for t, (_, _, exp, _) in _store.items() if exp <= now]:
         _store.pop(token, None)
 
 
-def issue(filename: str, content: bytes, *, now: float | None = None) -> str:
+def issue(
+    filename: str, content: bytes, *, team_id: str = "", now: float | None = None
+) -> str:
     """Stash ``content`` for one download and return the token addressing it.
 
     Raises ``ValueError`` if the artifact exceeds the size cap.
@@ -72,10 +74,11 @@ def issue(filename: str, content: bytes, *, now: float | None = None) -> str:
         _prune(ts)
         # Drop the oldest pending artifacts rather than grow without bound; an
         # evicted link simply 404s, which is the same outcome as expiry.
-        while len(_store) >= _MAX_ENTRIES:
-            oldest = min(_store, key=lambda t: _store[t][2])
-            _store.pop(oldest, None)
-        _store[token] = (filename, content, ts + _TTL_SECONDS)
+        own = [t for t, entry in _store.items() if entry[3] == team_id]
+        total = len(content) + sum(len(_store[t][1]) for t in own)
+        while own and (len(own) >= _MAX_ENTRIES or total > 64 * 1024 * 1024):
+            total -= len(_store.pop(own.pop(0))[1])
+        _store[token] = (filename, content, ts + _TTL_SECONDS, team_id)
     return token
 
 
@@ -90,7 +93,7 @@ def consume(token: str, *, now: float | None = None) -> tuple[str, bytes] | None
         entry = _store.pop(token, None)
     if entry is None:
         return None
-    filename, content, expiry = entry
+    filename, content, expiry, _ = entry
     if expiry <= ts:
         return None
     return filename, content
