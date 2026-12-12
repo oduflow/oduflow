@@ -26,7 +26,7 @@ from oduflow import backup_ops
 from oduflow.docker_ops import production_ops, system_ops
 from oduflow.env_credentials import create_credentials
 from oduflow.errors import ExternalCommandError, PrerequisiteNotMetError
-from oduflow.naming import prod_env_name
+from oduflow.naming import get_restore_db_names, prod_env_name
 from oduflow.settings import BackupSettings, Settings, TeamSettings
 
 SUPERUSER = "odoo"
@@ -590,7 +590,7 @@ def test_a_snapshot_is_restored_by_the_productions_role(tmp_path):
     role = creds["pg_user"]
     docker = _FakeDocker()
     db = production_ops.prod_db_name(team, "erp")
-    staged = f"{db}__restore"
+    staged, previous = get_restore_db_names(team.team_id, "erp")
 
     with ExitStack() as stack:
         _snapshot_patches(stack, docker)
@@ -646,7 +646,7 @@ def test_a_snapshot_is_restored_by_the_productions_role(tmp_path):
         docker.index("client-removed"),
         docker.index("sql", "SET LOCAL search_path = pg_catalog;"),
         docker.index("sql", "base_registry_signaling"),
-        docker.index("sql", f'ALTER DATABASE "{db}" RENAME TO "{db}__old";'),
+        docker.index("sql", f'ALTER DATABASE "{db}" RENAME TO "{previous}";'),
         docker.index("sql", f'ALTER DATABASE "{staged}" RENAME TO "{db}";'),
     ]
     assert order == sorted(order)
@@ -671,7 +671,7 @@ def test_a_snapshot_that_needs_a_superuser_fails_before_anything_live_moves(
     _production_role(team)
     denied = b'ERROR:  permission denied to create extension "postgis"'
     docker = _FakeDocker(clients=[(1, denied)])
-    db = production_ops.prod_db_name(team, "erp")
+    staged, _ = get_restore_db_names(team.team_id, "erp")
     container = MagicMock(status="running")
 
     with ExitStack() as stack:
@@ -687,7 +687,7 @@ def test_a_snapshot_that_needs_a_superuser_fails_before_anything_live_moves(
     assert not any("RENAME" in sql for sql in statements)
     container.stop.assert_not_called()
     # ...the staged one is dropped, and nobody retried as the superuser.
-    assert statements[-1] == f'DROP DATABASE IF EXISTS "{db}__restore" WITH (FORCE);'
+    assert statements[-1] == f'DROP DATABASE IF EXISTS "{staged}" WITH (FORCE);'
     assert len(docker.clients()) == 1
     _assert_no_superuser_restore(docker)
     assert os.listdir(os.path.join(team.data_dir, "tmp")) == []
@@ -756,7 +756,7 @@ def test_an_environment_is_promoted_as_the_productions_role(tmp_path):
     role = creds["pg_user"]
     docker = _FakeDocker()
     db = production_ops.prod_db_name(team, "erp")
-    staged = f"{db}__restore"
+    staged, _ = get_restore_db_names(team.team_id, "erp")
     source_env = {
         "container": MagicMock(status="exited"),
         "template": "",

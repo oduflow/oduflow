@@ -34,6 +34,7 @@ from typing import Any, Callable
 
 from oduflow import production_registry
 from oduflow.errors import BusyError
+from oduflow.fsutil import atomic_write_private_json
 from oduflow.locking import LockManager, prod_backups_lock_key
 from oduflow.settings import Settings, TeamSettings
 
@@ -134,7 +135,10 @@ def _cluster_state_path(settings: Settings) -> str:
 
 
 def _load_cluster_state(settings: Settings) -> dict[str, Any]:
-    path = _cluster_state_path(settings)
+    return _load_job_state(_cluster_state_path(settings))
+
+
+def _load_job_state(path: str) -> dict[str, Any]:
     if not os.path.isfile(path):
         return {}
     try:
@@ -146,12 +150,13 @@ def _load_cluster_state(settings: Settings) -> dict[str, Any]:
 
 
 def _save_cluster_state(settings: Settings, state: dict[str, Any]) -> None:
-    path = _cluster_state_path(settings)
+    _save_job_state(_cluster_state_path(settings), state)
+
+
+def _save_job_state(path: str, state: dict[str, Any]) -> None:
     try:
-        tmp = path + ".tmp"
-        with open(tmp, "w") as f:
-            json.dump(state, f, indent=2)
-        os.replace(tmp, path)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        atomic_write_private_json(path, state)
     except OSError:
         logger.debug("Could not persist scheduler state", exc_info=True)
 
@@ -328,63 +333,83 @@ def _run_prune_job(
     now: datetime.datetime,
     fire: datetime.datetime,
 ) -> None:
-    from oduflow import backup_ops
-
-    state = _load_cluster_state(settings)
-    prune_state = state.setdefault("prune", {})
-    prev_attempt = _parse_ts(str(prune_state.get("last_attempt_at", "")))
-    attempts = (
-        0
-        if prev_attempt is None or prev_attempt < fire
-        else int(prune_state.get("slot_attempts", 0) or 0)
-    )
-    ok = True
-    attempted = False
+    # Honor a successful legacy cluster-wide prune, never its retries.
+    legacy = _load_cluster_state(settings).get("prune", {})
+    if not is_due(
+        now, fire, _parse_ts(str(legacy.get("last_success_at", ""))), None, 0
+    ):
+        return
     for team in settings.teams.values():
+        # A team lock cannot serialize writes to the cluster state or another
+        # team's state. Store each slot alongside its team's backup log.
+        path = os.path.join(team.data_dir, "production", "prune.json")
+        if not _prune_due(_load_job_state(path), now, fire):
+            continue
         backups_key = prod_backups_lock_key(team.team_id)
         try:
             locks.acquire_env(backups_key, operation="scheduled backup prune")
         except BusyError:
-            ok = False
             continue
-        attempted = True
         try:
-            result = backup_ops.prune_backups(settings, team)
-            _append_log(
-                team,
-                {
-                    "job": "prune",
-                    "ok": True,
-                    "deleted_snapshots": result["deleted_snapshots"],
-                    "at": now.isoformat(),
-                },
+            # Re-read under the lock in case another scheduler just finished.
+            slot = _load_job_state(path)
+            if not _prune_due(slot, now, fire):
+                continue
+            prev_attempt = _parse_ts(str(slot.get("last_attempt_at", "")))
+            attempts = (
+                int(slot.get("slot_attempts", 0) or 0)
+                if prev_attempt and prev_attempt >= fire
+                else 0
             )
-        except Exception as exc:
-            ok = False
-            logger.warning("Backup prune failed for team %s: %s", team.team_id, exc)
-            _append_log(
-                team,
-                {
-                    "job": "prune",
-                    "ok": False,
-                    "error": str(exc)[:500],
-                    "at": now.isoformat(),
-                },
-            )
+            slot["last_attempt_at"] = now.isoformat()
+            slot["slot_attempts"] = attempts + 1
+            _prune_team(settings, team, now, slot)
+            _save_job_state(path, slot)
         finally:
             locks.release_env(backups_key)
-    if not attempted:
-        # Every team's backups lock was busy: pure contention, not a failed
-        # try. Leave the slot state untouched so the prune is still due on the
-        # next tick instead of burning the retry budget (which silently lost
-        # the whole week's retention after three contended ticks).
-        return
-    prune_state["last_attempt_at"] = now.isoformat()
-    prune_state["slot_attempts"] = attempts + 1
-    if ok:
-        prune_state["last_success_at"] = now.isoformat()
-        prune_state["slot_attempts"] = 0
-    _save_cluster_state(settings, state)
+
+
+def _prune_due(
+    slot: dict[str, Any], now: datetime.datetime, fire: datetime.datetime
+) -> bool:
+    return is_due(
+        now,
+        fire,
+        _parse_ts(str(slot.get("last_success_at", ""))),
+        _parse_ts(str(slot.get("last_attempt_at", ""))),
+        int(slot.get("slot_attempts", 0) or 0),
+    )
+
+
+def _prune_team(
+    settings: Settings, team: TeamSettings, now: datetime.datetime, slot: dict[str, Any]
+) -> None:
+    from oduflow import backup_ops
+
+    try:
+        result = backup_ops.prune_backups(settings, team)
+        slot["last_success_at"] = now.isoformat()
+        slot["slot_attempts"] = 0
+        _append_log(
+            team,
+            {
+                "job": "prune",
+                "ok": True,
+                "deleted_snapshots": result["deleted_snapshots"],
+                "at": now.isoformat(),
+            },
+        )
+    except Exception as exc:
+        logger.warning("Backup prune failed for team %s: %s", team.team_id, exc)
+        _append_log(
+            team,
+            {
+                "job": "prune",
+                "ok": False,
+                "error": str(exc)[:500],
+                "at": now.isoformat(),
+            },
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -501,16 +526,8 @@ def tick(settings: Settings, locks: LockManager) -> None:
     ):
         _run_basebackup_job(settings, locks, now, fire)
 
-    prune_state = state.get("prune", {})
     fire = last_fire_time(now, _PRUNE_TIME, weekday=_PRUNE_WEEKDAY)
-    if is_due(
-        now,
-        fire,
-        _parse_ts(str(prune_state.get("last_success_at", ""))),
-        _parse_ts(str(prune_state.get("last_attempt_at", ""))),
-        int(prune_state.get("slot_attempts", 0) or 0),
-    ):
-        _run_prune_job(settings, locks, now, fire)
+    _run_prune_job(settings, locks, now, fire)
 
 
 def start_backup_scheduler(

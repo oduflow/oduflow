@@ -2222,16 +2222,13 @@ def rename_template(
     # The decorator holds the source name's key; the destination needs one too,
     # or an import into `new_name` could create that template between
     # rename_template's "does the target exist?" check and its os.rename.
-    # Skipped when the names are equal: that key is the one the decorator
-    # already holds, and taking it again would report a phantom concurrent
-    # operation instead of the ConflictError this rename really deserves.
+    # Equal names and DB aliases share one key. Let the ownership check
+    # report the conflict rather than trying to take that key twice.
     with contextlib.ExitStack() as stack:
-        if new_name != template_name:
+        destination = template_lock_key(team.team_id, new_name)
+        if destination != template_lock_key(team.team_id, template_name):
             stack.enter_context(
-                _locks.env_lock(
-                    template_lock_key(team.team_id, new_name),
-                    operation="rename_template",
-                )
+                _locks.env_lock(destination, operation="rename_template")
             )
         result = system_ops.rename_template(settings, team, template_name, new_name)
     return (
@@ -7045,7 +7042,7 @@ def _ensure_initialized(settings: Settings) -> None:
     # Snapshot-before-deploy hook (no-op while [backup] is unconfigured).
     from oduflow import backup_ops
 
-    backup_ops.register_pre_update_hook()
+    backup_ops.register_pre_update_hook(_locks)
 
     bundled_dir = pathlib.Path(__file__).resolve().parent / "templates"
 

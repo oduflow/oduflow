@@ -385,6 +385,28 @@ def _assert_free_service_slot(
         )
 
 
+def _validated_service_hostname(
+    settings: Settings,
+    team: TeamSettings,
+    name: str,
+    hostname: str | None,
+    path_routed: bool,
+) -> str:
+    # The resolved name lands verbatim in a Traefik Host() rule. Validate
+    # both the syntax and the global namespace before removing a service.
+    resolved = validate_domain(service_hostname(team, name, hostname))
+    assert_public_hostname_free(
+        settings,
+        resolved,
+        own_team=team.team_id,
+        # PathPrefix routers can share the team's dashboard host.
+        allow_own_team_host=path_routed,
+        exclude_service=name,
+        purpose=f"the hostname of service '{name}'",
+    )
+    return resolved
+
+
 def create_service(
     settings: Settings,
     team: TeamSettings,
@@ -402,6 +424,7 @@ def create_service(
     runtime: dict[str, Any] | None = None,
     stack_labels: dict[str, str] | None = None,
     _resolved_env: dict[str, str] | None = None,
+    _replacement_image_id: str | None = None,
 ) -> dict[str, Any]:
     runtime = normalize_runtime(runtime)
     container_name = get_service_container_name(name, settings.prefix, team.team_id)
@@ -422,7 +445,6 @@ def create_service(
     client = get_client()
 
     # Check for existing container
-    is_new_service = False
     try:
         existing = client.containers.get(container_name)
         if not _is_team_service_container(settings, team, existing):
@@ -446,7 +468,9 @@ def create_service(
             "first."
         )
     except docker.errors.NotFound:
-        is_new_service = True
+        # update_service verified ownership and holds the registry mutex
+        # across removal and creation. Its existing slot is still reserved.
+        is_new_service = _replacement_image_id is None
 
     if is_new_service:
         # Fail before pulling a possibly huge image. Repeated under the registry
@@ -479,8 +503,16 @@ def create_service(
     if stack_labels:
         labels.update(stack_labels)
 
+    is_staging = image.startswith(STAGING_REPOSITORY_PREFIX)
+    # Staging tags are local, immutable build references. Retention uses
+    # Config.Image and is excluded by the registry mutex during replacement.
+    # Registry tags can move, so pin the pull and remember its original name.
+    run_image = image
+    if _replacement_image_id and not is_staging:
+        run_image = _replacement_image_id
+        labels["oduflow.service_image"] = image
     run_kwargs: dict[str, Any] = {
-        "image": image,
+        "image": run_image,
         "name": container_name,
         "detach": True,
         "labels": labels,
@@ -498,30 +530,13 @@ def create_service(
         run_kwargs["network"] = team_network
 
     if settings.routing_mode == "traefik":
-        # Short names attach to the team zone (base_domain) when configured,
-        # else legacy-nest under the team hostname; a dotted value is a full
-        # FQDN used as-is. Either way the final name must be free in the
-        # global Host() namespace.
-        hostname = service_hostname(team, name, hostname)
-        # The hostname lands verbatim in a Traefik `Host(...)` router rule.
-        # Without this a tenant value like `foo`) || Host(`victim.example.com`
-        # would inject a second rule and hijack another team's hostname. Reject
-        # anything that is not a plain FQDN (same policy as production domains).
-        # update_service recreates via create_service, so this also guards
-        # hostname_override.
-        hostname = validate_domain(hostname)
-        assert_public_hostname_free(
-            settings,
-            hostname,
-            own_team=team.team_id,
-            # With `routes` no catch-all router is created, only
-            # Host() && PathPrefix() ones, so a path-routed service may share
-            # the team dashboard host — that is the documented way to publish
-            # a URL prefix next to the dashboard.
-            allow_own_team_host=bool(routes),
-            exclude_service=name,
-            purpose=f"the hostname of service '{name}'",
-        )
+        if is_new_service:
+            hostname = _validated_service_hostname(
+                settings, team, name, hostname, bool(routes)
+            )
+        else:
+            # Resolved under the registry lock by update_service.
+            assert hostname is not None
         labels["traefik.enable"] = "true"
         if routes:
             labels[_HTTP_ROUTES_LABEL] = json.dumps(
@@ -599,16 +614,16 @@ def create_service(
 
     # Reject a missing or reserved volume before the image pull; the binds that
     # are actually used are resolved again under the registry lock below.
-    _resolve_service_volume_binds(settings, team, volumes, client=client)
+    if is_new_service:
+        _resolve_service_volume_binds(settings, team, volumes, client=client)
 
     if privileged:
         run_kwargs["privileged"] = True
     elif cap_add:
         run_kwargs["cap_add"] = list(cap_add)
 
-    logger.info("Pulling image %s for service %s", image, name)
-    is_staging = image.startswith(STAGING_REPOSITORY_PREFIX)
-    if not is_staging:
+    if is_new_service and not is_staging:
+        logger.info("Pulling image %s for service %s", image, name)
         _pull_service_image(client, image, team)
 
     # Registry section: slot admission and the volume binds are both read here
@@ -620,9 +635,9 @@ def create_service(
     # build retention takes the same key before inspecting/removing tags.
     # Registry pulls and the preset write stay outside.
     with keyed_mutex(service_registry_key(team.team_id)):
-        if is_staging:
-            _pull_service_image(client, image, team)
         if is_new_service:
+            if is_staging:
+                _pull_service_image(client, image, team)
             _assert_free_service_slot(settings, team, client)
         vol_binds = _resolve_service_volume_binds(
             settings, team, volumes, client=client
@@ -1024,6 +1039,9 @@ def _container_env_vars(container: Any) -> dict[str, str]:
 
 def _container_image_reference(container: Any) -> str | None:
     """Keep the image reference used at creation, including immutable digests."""
+    reference = container.labels.get("oduflow.service_image")
+    if isinstance(reference, str) and reference:
+        return reference
     reference = container.attrs.get("Config", {}).get("Image")
     if isinstance(reference, str) and reference:
         return reference
@@ -1113,7 +1131,7 @@ def _describe_service_container(
                                 break
                     break  # only process first port entry
 
-    svc_volumes: list[dict[str, str]] = []
+    svc_volumes: list[dict[str, Any]] = []
     mounts = container.attrs.get("Mounts", [])
     for mount in mounts:
         if mount.get("Type") == "volume":
@@ -1127,6 +1145,7 @@ def _describe_service_container(
             svc_volumes.append(
                 {
                     "volume": short_name,
+                    "managed": vol_docker_name.startswith(prefix),
                     "mount_path": mount.get("Destination", ""),
                     "mode": "ro" if not mount.get("RW", True) else "rw",
                 }
@@ -1503,11 +1522,10 @@ def update_service(
     _validate_service_exposure(settings, port, routes)
 
     # Validate the candidate hostname before any destructive action.
-    # create_service re-validates, but it only runs after the old container is
-    # stopped and removed below — a rejected hostname there would leave the
-    # service deleted instead of unchanged. Same resolution as create_service.
+    # Resolve it again under the registry lock after the image pull, then
+    # hand the checked name to create_service with the reserved slot.
     if settings.routing_mode == "traefik":
-        validate_domain(service_hostname(team, name, hostname))
+        _validated_service_hostname(settings, team, name, hostname, bool(routes))
 
     # Determine the image to pull (override or current)
     target_image = image_override if image_override else old_image
@@ -1592,6 +1610,14 @@ def update_service(
             # removing the old container if the target is already gone, then
             # hold off pruning until create_service has installed its user.
             _pull_service_image(client, target_image, team)
+        # A long pull may have let a new route or volume deletion race us.
+        if settings.routing_mode == "traefik":
+            hostname = _validated_service_hostname(
+                settings, team, name, hostname, bool(routes)
+            )
+        _resolve_service_volume_binds(
+            settings, team, old_volumes or None, client=client
+        )
         # Stop and remove the old container
         container.stop(**stop_kwargs(container))
         container.remove(v=True)
@@ -1615,6 +1641,7 @@ def update_service(
             runtime=runtime,
             stack_labels=effective_stack_labels,
             _resolved_env=resolved_env,
+            _replacement_image_id=new_digest,
         )
 
     result["image_updated"] = image_updated

@@ -19,9 +19,9 @@ been fossilized, because fossilized chunks fail the existence check) and
 a safety slack has passed. Fossils that a kept revision still references
 are resurrected instead.
 
-Oduflow serializes backup and prune per storage (scheduler thread + team
-lock), which makes the scheme conservative rather than load-bearing — but
-it keeps the store correct even if that serialization is ever lost.
+Oduflow holds the team's cross-process backup lock during prune. Under
+that lock there can be no in-flight writer, so only the age and a complete
+reference scan are required. Idle and retired producers may never advance.
 
 Collections are stored IN the storage (``fossils/<id>.json``), not on the
 local machine: the server owning the store may be reinstalled; prune state
@@ -149,6 +149,7 @@ def _collect(
             continue
         latest[snapshot_id] = revisions[-1]
         dated = []
+        unreadable: set[int] = set()
         for revision in revisions:
             try:
                 meta = json.loads(
@@ -156,25 +157,15 @@ def _collect(
                 )
                 dated.append((revision, _parse_iso(meta["created_at"])))
             except Exception:
-                # Unreadable revision metadata: keep it (never delete blindly).
-                # The revision stays out of `dated`, so it can never land in
-                # prune_targets. Protecting its chunk refs requires reading the
-                # same object again — tolerate that failing too: re-raising
-                # from this fallback meant ONE corrupt revision file wedged
-                # every future prune and retention never ran again. The
-                # two-step fossil scheme still gives shared chunks a grace
-                # window if the read failure was transient.
+                # Never delete the unreadable revision. A second read may
+                # recover its references after a transient storage failure.
                 try:
                     kept_refs.update(
                         _revision_chunk_hashes(storage, config, snapshot_id, revision)
                     )
                 except Exception:
-                    logger.warning(
-                        "Unreadable revision %s/%s: keeping it and continuing "
-                        "the prune without its chunk references",
-                        snapshot_id,
-                        revision,
-                    )
+                    unreadable.add(revision)
+                    logger.warning("Unreadable revision %s/%s", snapshot_id, revision)
         if keep_revisions is not None:
             # Caller-driven retention (Oduflow keeps filestore revisions in
             # lockstep with snapshot manifests).
@@ -193,6 +184,11 @@ def _collect(
                 keep_set = set(revisions)
         else:
             keep_set = select_revisions_to_keep(dated, keep, now)
+        # A corrupt revision explicitly retired by the manifest policy
+        # cannot wedge retention. If a surviving manifest or an untracked
+        # producer may depend on it, defer all fossilization.
+        if unreadable and (keep_revisions is None or unreadable & keep_set):
+            return
         for revision, _created in dated:
             if revision in keep_set:
                 kept_refs.update(
@@ -214,6 +210,7 @@ def _collect(
             logger.warning(
                 "Could not read revision %s/%s during prune", snapshot_id, revision
             )
+            return
 
     fossils: list[str] = []
     for chunk_hash in sorted(pruned_refs - kept_refs):
@@ -248,11 +245,12 @@ def _sweep(
     config: StoreConfig,
     now: datetime.datetime,
     result: PruneResult,
-) -> None:
-    """Step 2: delete (or resurrect) fossils of mature collections."""
+    exclusive: bool,
+) -> bool:
+    """Sweep mature collections. False means the reference scan was incomplete."""
     collections = storage.list(_COLLECTION_PREFIX)
     if not collections:
-        return
+        return True
 
     # Current state: per snapshot_id latest revision + all referenced hashes
     # (computed lazily only when some collection is deletable).
@@ -270,9 +268,9 @@ def _sweep(
             continue
         if now - created < _COLLECTION_MIN_AGE:
             continue
-        # Deletable only when every snapshot_id recorded at collect time has
-        # moved past its then-latest revision (or disappeared entirely).
-        deletable = all(
+        # Without an exclusive writer lock, every producer must have
+        # advanced past its revision at collect time or disappeared.
+        deletable = exclusive or all(
             sid not in latest_now or latest_now[sid] > last_rev
             for sid, last_rev in coll.get("last_revisions", {}).items()
         )
@@ -291,6 +289,9 @@ def _sweep(
                         logger.warning(
                             "Unreadable revision %s/%s during sweep", sid, revision
                         )
+                        # Its chunks may still be referenced. Keep all mature
+                        # collections for the next run with a complete scan.
+                        return False
             referenced_keys = {chunk_key(config.chunk_id(h)) for h in referenced}
 
         for key in coll.get("fossils", []):
@@ -305,6 +306,7 @@ def _sweep(
                 result.deleted_chunks += 1
         storage.delete(coll_key)
         result.collections_deleted += 1
+    return True
 
 
 def prune(
@@ -313,21 +315,23 @@ def prune(
     keep: list[tuple[int, int]] | None = None,
     keep_revisions: dict[str, set[int]] | None = None,
     now: datetime.datetime | None = None,
+    exclusive: bool = False,
 ) -> PruneResult:
     """Run both prune steps (sweep mature collections, then collect anew).
 
     Retention comes either from ``keep`` (interval:age pairs applied to
     revision timestamps) or from ``keep_revisions`` (an explicit
     {snapshot_id: revisions} map — used by Oduflow to keep filestore
-    revisions in lockstep with snapshot manifests).
+    revisions in lockstep with snapshot manifests). Set ``exclusive`` only
+    while holding a lock that excludes every writer to this storage.
     """
     if keep is None and keep_revisions is None:
         raise ValueError("prune requires keep or keep_revisions")
     config = ensure_config(storage)
     now = now or datetime.datetime.now(datetime.timezone.utc)
     result = PruneResult()
-    _sweep(storage, config, now, result)
-    _collect(storage, config, keep or [], now, result, keep_revisions)
+    if _sweep(storage, config, now, result, exclusive):
+        _collect(storage, config, keep or [], now, result, keep_revisions)
     return result
 
 

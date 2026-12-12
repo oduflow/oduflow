@@ -287,7 +287,7 @@ class TestConcurrencyAndFailures:
         settings.teams["2"] = other
         seen = []
 
-        def _list(_settings, team):
+        def _list(_settings, team, **kwargs):
             seen.append(team.team_id)
             if team.team_id == "1":
                 raise RuntimeError("docker down")
@@ -602,3 +602,37 @@ class TestPerTeamAutoStop:
         assert result is None
         thread.assert_not_called()
         assert "Per-team auto-stop overrides (hours, 0 = off): 1=0" in caplog.messages
+
+
+@pytest.mark.parametrize("running", [True, False])
+@pytest.mark.parametrize(
+    "change", ["activity", "container", "status", "protection", "missing"]
+)
+def test_locked_recheck_skips_stale_candidates(settings, team, ops, running, change):
+    previous = _env(running=running)
+    previous["containers"][0]["id"] = "first"
+    current = _env(running=running)
+    current["containers"][0]["id"] = "first"
+    field = "last_activity" if running else "stopped_at"
+    activity._save(activity.activity_path(team), {"main": {field: _iso(1000 * 3600)}})
+    ops.list.side_effect = [[previous], [] if change == "missing" else [current]]
+    locks = LockManager()
+    acquire = locks.acquire_env
+
+    def acquire_after_change(*args, **kwargs):
+        if change == "activity":
+            activity.mark_started(team, "main")
+        elif change == "container":
+            current["containers"][0]["id"] = "replacement"
+        elif change == "status":
+            current["containers"][0]["status"] = "exited" if running else "running"
+        elif change == "protection":
+            current["protected"] = True
+        acquire(*args, **kwargs)
+
+    with patch.object(locks, "acquire_env", side_effect=acquire_after_change):
+        reaper.sweep(settings, locks)
+    ops.delete.assert_not_called()
+    ops.stop.assert_not_called()
+    with locks.env_lock("main", team.team_id):
+        pass

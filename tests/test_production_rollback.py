@@ -853,3 +853,57 @@ class TestDeployHistoryWebAPI:
         assert record["failed_step"] == "upgrade"
         assert "output_tail" not in record
         assert "failure_excerpt" not in record
+
+
+def test_refresh_restart_failure_rolls_back(settings, team, prod_repo):
+    container = _container()
+    container.restart.side_effect = [RuntimeError("restart failed"), None]
+    with patch.object(production_ops, "_reset_code") as reset:
+        result, _ = _run_update(
+            settings, team, {"action": "refresh", "exit_code": 0}, [True], container
+        )
+    reset.assert_called_once_with(prod_repo[0], prod_repo[2], {})
+    assert result["action"] == "rolled_back"
+    assert "restart failed" in result["deploy"]["error"]
+
+
+def test_partial_checkout_reset_cannot_report_rolled_back(settings, team, prod_repo):
+    with (
+        patch.object(
+            production_ops,
+            "_worktree_heads",
+            return_value={"extra/one": "a", "extra/two": "b"},
+        ),
+        patch(
+            "oduflow.git_ops.reset_hard",
+            side_effect=[None, RuntimeError("denied"), None],
+        ) as reset,
+    ):
+        result, _ = _run_update(
+            settings, team, {"action": "upgrade", "exit_code": 1}, [True], _container()
+        )
+    assert reset.call_count == 3
+    assert result["action"] == result["deploy"]["status"] == "rollback_failed"
+    assert "extra/one" in result["deploy"]["error"]
+    assert production_registry.get_production(team, "erp")["unhealthy"]
+
+
+def test_manual_rollback_records_incomplete_checkout(settings, team, prod_repo):
+    from oduflow.errors import FlowError
+
+    container = _container()
+    with (
+        patch.object(production_ops, "get_client"),
+        patch.object(production_ops, "_require_container", return_value=container),
+        patch.object(
+            production_ops, "_worktrees_for_commit", return_value={"extra/one": "a"}
+        ),
+        patch("oduflow.git_ops.reset_hard", side_effect=[None, RuntimeError("denied")]),
+        patch.object(production_ops, "reapply_prod_odoo_conf"),
+        patch.object(production_ops, "wait_production_healthy", return_value=True),
+        pytest.raises(FlowError, match="extra/one"),
+    ):
+        production_ops.rollback_production(settings, team, "erp", prod_repo[1])
+    container.restart.assert_not_called()
+    assert production_registry.get_production(team, "erp")["unhealthy"]
+    assert production_ops.read_deploys(team, "erp")[-1]["status"] == "rollback_failed"

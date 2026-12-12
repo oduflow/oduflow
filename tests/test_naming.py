@@ -554,3 +554,31 @@ def test_template_scratch_names_are_bounded_and_reserved():
         assert len(get_template_scratch_db_name("shop", "é" * 24, stage).encode()) <= 63
     with pytest.raises(ValueError):
         get_template_scratch_db_name("shop", "1", "other")
+
+
+@pytest.mark.parametrize("length", [16, 17, 18, 19])
+def test_production_restore_names_never_alias_live_database(length):
+    from oduflow.naming import get_restore_db_names, prod_env_name
+
+    team = "t" * length
+    name = "a" * 31
+    live = get_db_name(prod_env_name(name), team)
+    staged, old = get_restore_db_names(team, name)
+    assert len({db.encode()[:63] for db in (live, staged, old)}) == 3
+    assert all(len(db.encode()) <= 63 for db in (live, staged, old))
+    assert get_restore_db_names(team + "x", name) != (staged, old)
+
+
+def test_postgres_truncation_is_used_for_ownership_and_locking():
+    from oduflow.locking import template_lock_key
+    from oduflow.naming import pg_identifier
+
+    assert pg_identifier("a" * 62 + "é") == "a" * 62
+    assert get_db_name("a" * 53 + "b") == get_db_name("a" * 53)
+    assert get_template_db_name("a" * 44 + "x") == get_template_db_name("a" * 44)
+    assert template_lock_key("1", "customer/base") == template_lock_key(
+        "1", "customer-base"
+    )
+    assert template_lock_key("1", "a" * 44 + "x") == template_lock_key(
+        "1", "a" * 44 + "y"
+    )

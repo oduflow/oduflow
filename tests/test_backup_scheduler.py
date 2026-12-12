@@ -447,3 +447,33 @@ class TestRequestBaseBackup:
             sched.tick(settings, LockManager())
         job.assert_not_called()
         assert sched._load_cluster_state(settings)["basebackup"] == {}
+
+
+def test_prune_retries_only_the_busy_team(settings, tmp_path):
+    from dataclasses import replace
+
+    from oduflow.locking import prod_backups_lock_key
+
+    busy = TeamSettings(team_id="2", data_dir=str(tmp_path / "busy"))
+    settings = replace(settings, teams={**settings.teams, "2": busy})
+    locks = LockManager()
+    with patch(
+        "oduflow.backup_ops.prune_backups", return_value={"deleted_snapshots": []}
+    ) as prune:
+        with locks.env_lock(prod_backups_lock_key("2")):
+            for i in range(3):
+                sched._run_prune_job(settings, locks, _dt(10, 8, i), _dt(10, 4, 30))
+        sched._run_prune_job(settings, locks, _dt(10, 9), _dt(10, 4, 30))
+        assert [c.args[1].team_id for c in prune.call_args_list] == ["1", "2"]
+
+
+def test_prune_does_not_overwrite_concurrent_base_backup_state(settings):
+    saved = {"basebackup": {"last_success_at": _dt(10, 8).isoformat()}}
+
+    def finish_backup(*args):
+        sched._save_cluster_state(settings, saved)
+        return {"deleted_snapshots": []}
+
+    with patch("oduflow.backup_ops.prune_backups", side_effect=finish_backup):
+        sched._run_prune_job(settings, LockManager(), _dt(10, 8), _dt(10, 4, 30))
+    assert sched._load_cluster_state(settings)["basebackup"] == saved["basebackup"]

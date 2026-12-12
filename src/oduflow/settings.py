@@ -314,14 +314,68 @@ class TeamSettings:
         return os.path.join(self.data_dir, "import_staging", template_name)
 
     def list_templates(self) -> list[str]:
+        """Find nested templates without walking attachment trees or symlinks."""
+        from oduflow.naming import validate_template_name
+
         templates_dir = os.path.join(self.data_dir, "templates")
-        if not os.path.isdir(templates_dir):
+        names: list[str] = []
+
+        def visit(path: str, name: str) -> None:
+            with os.scandir(path) as entries:
+                children = [
+                    entry
+                    for entry in entries
+                    if not entry.name.startswith(".")
+                    and not (name and entry.name == "filestore")
+                    and entry.is_dir(follow_symlinks=False)
+                ]
+            # Keep empty leaves (e.g. a template whose DB alone was loaded).
+            # A directory can also hold a template and nested templates.
+            if name and (
+                not children
+                or os.path.isfile(self.get_template_metadata_path(name))
+                or os.path.isfile(self.get_template_sql_path(name))
+                or os.path.isdir(self.get_template_filestore_path(name))
+            ):
+                names.append(name)
+            for entry in children:
+                child = f"{name}/{entry.name}" if name else entry.name
+                try:
+                    validate_template_name(child)
+                except ValueError:
+                    continue
+                visit(entry.path, child)
+
+        try:
+            visit(templates_dir, "")
+        except FileNotFoundError as exc:
+            if exc.filename != templates_dir:
+                raise
             return []
-        return sorted(
-            entry
-            for entry in os.listdir(templates_dir)
-            if os.path.isdir(os.path.join(templates_dir, entry))
-        )
+        return sorted(names)
+
+    def check_template_identity(self, name: str, *, moving: bool = False) -> None:
+        """Refuse ambiguous DB ownership and moving a parent with descendants."""
+        from oduflow.errors import ConflictError
+        from oduflow.naming import get_template_db_name
+
+        target = get_template_db_name(name, self.team_id)
+        if "filestore" in name.split("/")[1:]:
+            raise ConflictError(
+                f"Template '{name}' would address a template filestore."
+            )
+        templates = self.list_templates()
+        for existing in templates:
+            if existing == name:
+                continue
+            if existing.startswith(name + "/") and (moving or name not in templates):
+                raise ConflictError(
+                    f"Template '{name}' contains nested template '{existing}'."
+                )
+            if get_template_db_name(existing, self.team_id) == target:
+                raise ConflictError(
+                    f"Template '{name}' maps to database '{target}' already used by '{existing}'."
+                )
 
     def git_credentials_file(self) -> str:
         return os.path.join(self.data_dir, ".git-credentials")

@@ -891,6 +891,10 @@
     updateComposerState(inst);
   }
 
+  function canSend(inst) {
+    return !inst.busy && inst.sessionId && inst.status === 'ready' && !inst.client.closed;
+  }
+
   function updateComposerState(inst) {
     if (!inst.el) return;
     var ta = q(inst, '.chat-input');
@@ -901,7 +905,7 @@
     for (var i = 0; i < inst.attachments.length; i++) {
       if (inst.attachments[i].state !== 'ready') blocked = true;
     }
-    if (send) send.disabled = inst.busy || !inst.sessionId || !hasText || blocked;
+    if (send) send.disabled = !canSend(inst) || !hasText || blocked;
     if (attach) attach.disabled = !inst.cwd || !inst.sessionId ||
       inst.status === 'connecting' || inst.status === 'closed' ||
       inst.attachments.length >= inst.maxFiles;
@@ -1187,7 +1191,7 @@
     var stop = el('button', 'btn chat-stop', 'Stop');
     stop.type = 'button';
     stop.hidden = true;
-    stop.onclick = function () { if (inst.sessionId) inst.client.cancel(inst.sessionId); setBusy(inst, false); setStatus(inst, 'ready'); };
+    stop.onclick = function () { stopPrompt(inst); };
     actions.appendChild(stop);
     actions.appendChild(send);
     composerMain.appendChild(actions);
@@ -1277,10 +1281,19 @@
     q(inst, '.chat-messages').innerHTML = '';
   }
 
+  function stopPrompt(inst) {
+    var pending = inst.activePrompt;
+    inst.activePrompt = null;
+    if (pending && pending.sent) inst.client.cancel(pending.sessionId);
+    finalizeTurn(inst);
+    setBusy(inst, false);
+    if (inst.status !== 'closed') setStatus(inst, 'ready');
+  }
+
   function sendPrompt(inst) {
     var ta = q(inst, '.chat-input');
     var text = (ta.value || '').trim();
-    if (inst.busy || !inst.sessionId) return;
+    if (!canSend(inst)) return;
     if (!text) {
       setComposerError(inst, inst.attachments.length
         ? 'Describe what the agent should do with the attached files.'
@@ -1299,6 +1312,10 @@
       }
     }
 
+    // Keep ownership through asynchronous file reads and the ACP response.
+    // A stopped turn can finish after the next turn has already started.
+    var pending = { sessionId: inst.sessionId, sent: false };
+    inst.activePrompt = pending;
     var attachments = inst.attachments.slice();
     addUser(inst, text, attachments);
     ta.value = '';
@@ -1307,17 +1324,22 @@
     setComposerError(inst, '');
     setBusy(inst, true);
     setStatus(inst, 'thinking');
-    var prompt = buildPromptBlocks(inst, text, attachments).then(function (blocks) {
-      return inst.client.prompt(inst.sessionId, blocks);
-    });
-    if (!inst.titled && inst.sessionId) {
-      inst.titled = true;
-      postSession(inst.branch, inst.type, inst.sessionId, titleFrom(text))
-        .then(function (res) { refreshHistory(inst, res); });
-    }
-    prompt
-      .catch(function (e) { addErrorLine(inst, e.message || String(e)); })
+    buildPromptBlocks(inst, text, attachments).then(function (blocks) {
+      if (inst.activePrompt !== pending || inst.sessionId !== pending.sessionId || inst.client.closed) return;
+      pending.sent = true;
+      if (!inst.titled) {
+        inst.titled = true;
+        postSession(inst.branch, inst.type, pending.sessionId, titleFrom(text))
+          .then(function (res) { refreshHistory(inst, res); });
+      }
+      return inst.client.prompt(pending.sessionId, blocks);
+    })
+      .catch(function (e) {
+        if (inst.activePrompt === pending) addErrorLine(inst, e.message || String(e));
+      })
       .then(function () {
+        if (inst.activePrompt !== pending) return;
+        inst.activePrompt = null;
         finalizeTurn(inst);
         setBusy(inst, false);
         if (inst.status !== 'closed') setStatus(inst, 'ready');
@@ -1326,6 +1348,7 @@
   }
 
   function startNewConversation(inst) {
+    if (inst.status === 'connecting') return;
     if (!inst.client || inst.client.closed) {
       addErrorLine(inst, 'The chat connection is closed. Reopen the chat to start a conversation.');
       return;
@@ -1348,7 +1371,7 @@
   }
 
   function switchToSession(inst, sid) {
-    if (sid === inst.sessionId) return;
+    if (inst.status === 'connecting' || sid === inst.sessionId) return;
     if (!inst.client || inst.client.closed) {
       addErrorLine(inst, 'The chat connection is closed. Reopen the chat to switch conversations.');
       return;
@@ -1423,7 +1446,11 @@
       inst.client.on('permission', function (p) { renderPermission(inst, p.requestId, p.params); });
       inst.client.on('error', function (msg) { addErrorLine(inst, msg); });
       inst.client.on('notice', function (msg) { if (msg) addSystemLine(inst, msg); });
-      inst.client.on('close', function () { setStatus(inst, 'closed'); setBusy(inst, false); });
+      inst.client.on('close', function () {
+        inst.activePrompt = null;
+        setStatus(inst, 'closed');
+        setBusy(inst, false);
+      });
       return inst.client.connect().then(function () {
         return inst.client.initialize();
       }).then(function (initializeResult) {
@@ -1517,6 +1544,7 @@
   function closeChat(key) {
     var inst = instances[key];
     if (!inst) return;
+    inst.activePrompt = null;
     clearPendingAttachments(inst, true);
     try { inst.client.close(); } catch (e) { /* ignore */ }
     removePill(inst);

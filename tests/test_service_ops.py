@@ -1510,8 +1510,8 @@ class TestUpdateService:
             ) as mock_resolve,
         ):
             service_ops.update_service(TEST_SETTINGS, TEST_TEAM, "redis")
-            # update pre-validates, then create both pre-validates (before the
-            # image pull) and re-resolves under the service-registry lock.
+            # Update verifies before the pull and again before removal.
+            # Creation resolves the actual binds under the same lock.
             assert mock_resolve.call_count == 3
             mock_resolve.assert_any_call(TEST_TEAM, volumes)
 
@@ -2629,7 +2629,7 @@ class TestGetServiceInfo:
         assert info["env_vars"] == {"REDIS_PASSWORD": "secret"}
         assert info["host_mode"] is False
         assert info["volumes"] == [
-            {"volume": "data", "mount_path": "/data", "mode": "rw"}
+            {"volume": "data", "mount_path": "/data", "mode": "rw", "managed": True}
         ]
         assert info["cap_add"] == ["NET_ADMIN"]
         assert info["privileged"] is False
@@ -3797,3 +3797,60 @@ class TestConfiguredSystemEnv:
         assert _service_env_matches(actual, {"HOSTNAME": "0.0.0.0"})
         # Dropping the declaration is drift: the container still carries it.
         assert not _service_env_matches(actual, {})
+
+
+@pytest.fixture
+def running_redis(mock_docker_client, monkeypatch):
+    container = _service_container()
+    container.image.id = "sha256:old"
+    container.attrs = {"Config": {"Image": "redis:7", "Env": []}}
+    mock_docker_client.containers.get.side_effect = [
+        container,
+        docker.errors.NotFound("nf"),
+    ]
+    mock_docker_client.images.pull.side_effect = [
+        SimpleNamespace(id="sha256:new"),
+        docker.errors.APIError("offline"),
+    ]
+    monkeypatch.setattr(
+        service_ops.service_presets,
+        "get_preset",
+        lambda *args: {
+            "name": "redis",
+            "image": "redis:7",
+            "port": 6379,
+            "hostname": "",
+            "env_vars": {},
+        },
+    )
+    monkeypatch.setattr(
+        service_ops.service_presets, "save_preset", lambda *args, **kwargs: None
+    )
+    return container
+
+
+def test_update_rejects_reserved_host_before_removal(running_redis):
+    with pytest.raises(ConflictError):
+        service_ops.update_service(
+            TRAEFIK_SETTINGS,
+            TRAEFIK_TEAM,
+            "redis",
+            hostname_override=TRAEFIK_TEAM.hostname,
+        )
+    running_redis.stop.assert_not_called()
+    running_redis.remove.assert_not_called()
+
+
+@pytest.mark.parametrize("slots", [0, 1])
+def test_update_reuses_slot_and_pulled_image(running_redis, mock_docker_client, slots):
+    team = dataclasses.replace(TEST_TEAM, service_slots=slots)
+    mock_docker_client.containers.list.return_value = [_service_container("db")]
+    result = service_ops.update_service(TEST_SETTINGS, team, "redis")
+    assert result["image"] == "redis:7"
+    mock_docker_client.images.pull.assert_called_once()
+    run = mock_docker_client.containers.run.call_args.kwargs
+    assert run["image"] == "sha256:new"
+    replacement = SimpleNamespace(
+        labels=run["labels"], attrs={"Config": {"Image": run["image"]}}
+    )
+    assert service_ops._container_image_reference(replacement) == "redis:7"

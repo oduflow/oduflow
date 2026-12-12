@@ -306,8 +306,26 @@ def slugify_branch(env_name: str) -> str:
     return slug[:63]
 
 
+def pg_identifier(name: str) -> str:
+    """Match PostgreSQL's existing UTF-8 identifier truncation, including the prefix."""
+    return name.encode("utf-8")[:_PG_IDENTIFIER_MAX_BYTES].decode(
+        "utf-8", errors="ignore"
+    )
+
+
 def get_db_name(env_name: str, team_id: str = "1") -> str:
-    return f"oduflow_{team_id}_{slugify_branch(env_name)}"
+    return pg_identifier(f"oduflow_{team_id}_{slugify_branch(env_name)}")
+
+
+def get_restore_db_names(team_id: str, name: str) -> tuple[str, str]:
+    """Bounded production scratch names outside the published DB namespace."""
+    live = get_db_name(prod_env_name(name), team_id)
+    key = hashlib.sha256(f"{len(team_id)}:{team_id}{name}".encode()).hexdigest()[:40]
+    staged = f"oduflow$restore_{key}"
+    previous = f"oduflow$old_{key}"
+    if len({pg_identifier(db) for db in (live, staged, previous)}) != 3:
+        raise ValueError("Restore database names must be distinct.")
+    return staged, previous
 
 
 def get_resource_name(
@@ -505,7 +523,7 @@ def get_template_db_name(template_name: str, team_id: str = "1") -> str:
     # the double-quoted SQL identifier this is interpolated into.
     validate_template_name(template_name)
     slug = template_name.replace("/", "-")
-    return f"oduflow_template_{team_id}_{slug}"
+    return pg_identifier(f"oduflow_template_{team_id}_{slug}")
 
 
 # Every published database starts with "oduflow_". Keep import databases in

@@ -5011,6 +5011,7 @@ def reload_template(
     ACLs, which may name roles missing from a new cluster. Plain SQL continues
     past known compatibility errors, but any other SQL error fails the load.
     """
+    team.check_template_identity(template_name)
     client = get_client()
     tpl_db = get_template_db_name(template_name, team.team_id)
     return _load_template_database(
@@ -5127,6 +5128,7 @@ def template_snapshot_lock(
     directory.parent.mkdir(parents=True, exist_ok=True)
     with (directory.parent / (directory.name + ".lock")).open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX if publishing else fcntl.LOCK_SH)
+        team.check_template_identity(name)
         if not publishing and (directory / "journal.json").exists():
             raise ConflictError(
                 f"Template {name!r} has an unfinished import. Retry the import to recover it."
@@ -5681,6 +5683,7 @@ def init_template(
 ) -> dict[str, str]:
     from oduflow.odoo_version import major_from_image_reference
 
+    team.check_template_identity(template_name)
     template_sql_path = team.get_template_sql_path(template_name)
     template_filestore_path = team.get_template_filestore_path(template_name)
 
@@ -6138,6 +6141,7 @@ def _check_template_publish_allowed(
     Republishing replaces the template (no net growth), so only a brand-new
     template database is charged against the team's quota.
     """
+    team.check_template_identity(template_name)
     tpl_db_exists = _db_exists(client, settings, tpl_db)
     if not overwrite and (
         os.path.exists(team.get_template_dir(template_name)) or tpl_db_exists
@@ -6744,6 +6748,7 @@ def attach_filestore(
     from oduflow.docker_ops import env_ops
 
     validate_template_name(template_name)
+    team.check_template_identity(template_name)
     client = get_client()
     tpl_dir = team.get_template_dir(template_name)
     tpl_db = get_template_db_name(template_name, team.team_id)
@@ -7137,7 +7142,7 @@ def import_template(
         )
 
     base = source.rstrip("/")
-    validate_template_name(template_name)
+    team.check_template_identity(template_name)
     template_dir = team.get_template_dir(template_name)
     tpl_db = get_template_db_name(template_name, team.team_id)
 
@@ -7571,6 +7576,7 @@ def finalize_imported_template(
     *,
     addon_error_policy: str = "strict",
     without_filestore: bool = False,
+    expected_chunks: set[str] | None = None,
     token: str = "",
 ) -> dict[str, object]:
     """Publish a staged Odoo.sh import, keeping the upload available on rollback."""
@@ -7613,6 +7619,38 @@ def finalize_imported_template(
         and not without_filestore
         and os.path.isfile(os.path.join(staging_dir, ".filestore-promoted"))
     )
+
+    if not without_filestore and expected_chunks is not None:
+        source = live_filestore if legacy_filestore and not incoming_fs else staged_fs
+        try:
+            with os.scandir(source) as entries:
+                actual = {
+                    entry.name
+                    for entry in entries
+                    if entry.is_dir(follow_symlinks=False)
+                }
+        except FileNotFoundError:
+            actual = set()
+        # A crash after the chunk rename can leave its extraction directory
+        # beside it. Only discard these leftovers once every chunk is complete.
+        leftovers = actual.intersection(
+            f".incoming_{chunk}" for chunk in expected_chunks
+        )
+        actual -= leftovers
+        if actual != expected_chunks:
+            raise PrerequisiteNotMetError(
+                f"Filestore chunks do not match the backup. Missing: {sorted(expected_chunks - actual)}. "
+                f"Unexpected: {sorted(actual - expected_chunks)}. Check the staged import before retrying."
+            )
+        if incoming_fs:
+            for name in leftovers:
+                with contextlib.suppress(FileNotFoundError):
+                    shutil.rmtree(os.path.join(incoming_fs, name))
+        elif not expected_chunks:
+            # No uploads created a directory. Publish an empty one through
+            # the normal swap so a failed import can restore old attachments.
+            os.makedirs(staged_fs, exist_ok=True)
+            incoming_fs = staged_fs
 
     client = get_client()
     prepare_template_import(client, settings, team, template_name)
@@ -7659,6 +7697,7 @@ def finalize_imported_template(
             status="imported",
             template_name=template_name,
             template_db=restored["template_db"],
+            backup_datetime_utc=metadata.get("backup_datetime_utc", ""),
             restore_seconds=restored.get("restore_seconds", 0),
             includes_filestore=includes_filestore,
             filestore=(
@@ -7951,12 +7990,24 @@ def cleanup_orphans(
     }
 
 
+def _remove_empty_template_groups(team: TeamSettings, name: str) -> None:
+    """A vacated group must not reappear in listings as an empty template."""
+    while "/" in name:
+        name = name.rsplit("/", 1)[0]
+        try:
+            os.rmdir(team.get_template_dir(name))
+        except OSError:
+            # Siblings or the parent's own template files still live here.
+            break
+
+
 def delete_template(
     settings: Settings, team: TeamSettings, template_name: str
 ) -> dict[str, str]:
     from oduflow import template_generations
     from oduflow.template_sync import remove_job, require_unconfigured
 
+    team.check_template_identity(template_name, moving=True)
     require_unconfigured(team, template_name)
 
     client = get_client()
@@ -8019,6 +8070,7 @@ def delete_template(
 
         carried = template_import._load_carried_metadata(team, template_name)
         shutil.rmtree(template_dir_path)
+        _remove_empty_template_groups(team, template_name)
         logger.info("Removed template directory %s", template_dir_path)
         template_import.delete_managed_secret(team, carried)
 
@@ -8049,7 +8101,11 @@ def rename_template(
     validate_template_name(new_name)
     if new_name == template_name:
         raise ConflictError("New template name is the same as the current one.")
+    if new_name.startswith(template_name + "/"):
+        raise ConflictError("Cannot move a template inside its own directory.")
 
+    team.check_template_identity(template_name, moving=True)
+    team.check_template_identity(new_name, moving=True)
     old_dir = team.get_template_dir(template_name)
     new_dir = team.get_template_dir(new_name)
     if not os.path.isdir(old_dir):
@@ -8146,6 +8202,7 @@ def rename_template(
                 )
         raise ExternalCommandError("rename template directory", 1, str(exc))
 
+    _remove_empty_template_groups(team, template_name)
     logger.info("Renamed template '%s' -> '%s'", template_name, new_name)
     return {
         "status": "renamed",
@@ -8187,6 +8244,7 @@ def update_template_metadata(
 ) -> dict[str, str]:
     """Validate and atomically replace a template's ``metadata.json`` file."""
     validate_template_name(template_name)
+    team.check_template_identity(template_name)
     template_dir = team.get_template_dir(template_name)
     if not os.path.isdir(template_dir):
         raise NotFoundError(f"Template '{template_name}' not found.")

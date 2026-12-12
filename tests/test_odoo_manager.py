@@ -865,18 +865,25 @@ class TestCreateEnvironment:
 
         mock_docker_client.containers.run.assert_not_called()
 
+    @pytest.mark.parametrize(
+        "existing,requested",
+        [
+            ("feature-foo", "Feature/Foo"),
+            ("a" * 53 + "one", "a" * 53 + "two"),
+        ],
+    )
     @patch("oduflow.docker_ops.env_ops._cleanup_old_environment")
     @patch("oduflow.docker_ops.env_ops._ensure_system_ready")
     def test_create_refuses_db_name_collision(
-        self, mock_ready, mock_cleanup, mock_docker_client
+        self, mock_ready, mock_cleanup, mock_docker_client, existing, requested
     ):
         # "Feature/Foo" normalises to the same DB as a running "feature-foo";
         # creation must be refused instead of dropping the live env's DB (#41).
         from oduflow.errors import ConflictError
 
         other = MagicMock()
-        other.name = "oduflow-1-feature-foo-odoo"
-        other.labels = {"oduflow.branch": "feature-foo"}
+        other.name = f"oduflow-1-{existing}-odoo"
+        other.labels = {"oduflow.branch": existing}
         mock_docker_client.containers.get.side_effect = docker.errors.NotFound("nf")
         mock_docker_client.containers.list.return_value = [other]
 
@@ -884,7 +891,7 @@ class TestCreateEnvironment:
             env_ops.create_environment(
                 TEST_SETTINGS,
                 TEST_TEAM,
-                "Feature/Foo",
+                requested,
                 "https://github.com/org/repo.git",
                 "odoo:15.0",
             )

@@ -1938,3 +1938,31 @@ def test_plan_reports_disabled_builds_as_a_conflict(build_stack):
     assert plan.has_conflicts
     assert "builds are disabled" in plan.actions[0].detail
     resolve.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "image, mount", [("redis:7", "/data"), ("postgres:16", "/var/lib/postgresql/data")]
+)
+def test_image_declared_volume_is_not_stack_drift(references, image, mount):
+    from unittest.mock import MagicMock
+
+    from oduflow.docker_ops import service_ops
+
+    settings, team, manifest, path = references
+    manifest.spec.services["redis"].image = image
+    live = _live_services(settings, team, manifest)
+    container = MagicMock()
+    container.labels = {"oduflow.service": "redis"}
+    container.attrs = {
+        "Config": {"Image": image, "Env": []},
+        "Mounts": [{"Type": "volume", "Name": "a" * 64, "Destination": mount}],
+    }
+    info = service_ops._describe_service_container(settings, team, container)
+    assert info["volumes"][0]["mount_path"] == mount
+    next(s for s in live if s["name"] == "redis")["volumes"] = info["volumes"]
+    plan = _plan_against(settings, team, manifest, path, live)
+    assert not [
+        a
+        for a in plan.actions
+        if a.resource == "services.redis" and a.operation != "noop"
+    ]

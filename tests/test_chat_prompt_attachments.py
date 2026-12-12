@@ -96,3 +96,63 @@ def test_non_inline_and_failed_image_reads_emit_one_resource_link():
         "text",
         "resource_link",
     ]
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is not installed")
+@pytest.mark.parametrize("scenario", ["switch", "new", "stop"])
+def test_prompt_cannot_cross_session_or_stop(scenario):
+    body, separator, _ = _CHAT_JS.read_text(encoding="utf-8").rpartition("})();")
+    harness = (
+        """
+global.window = {}; global.document = {};
+"""
+        + body
+        + """
+var input = {value: 'draft', focus() {}}, send = {}, dispatched = [], builds = [], cancelled = [];
+var inst = {
+  status:'ready', sessionId: 'original', titled: true, busy: false, attachments: [],
+  client: {
+    loadSession: () => new Promise(() => {}),
+    newSession: () => new Promise(() => {}),
+    cancel: id => cancelled.push(id),
+    prompt: (id, blocks) => { dispatched.push([id,blocks]); return new Promise(() => {}); }
+  },
+  el: {querySelector: s => s === '.chat-input' ? input : s === '.chat-send' ? send : null}
+};
+resetTranscript = addUser = renderPendingAttachments = setComposerError = function() {};
+buildPromptBlocks = () => new Promise(resolve => builds.push(resolve));
+var scenario = process.argv[2];
+if (scenario === 'switch') switchToSession(inst, 'second');
+if (scenario === 'new') startNewConversation(inst);
+sendPrompt(inst);
+if (scenario === 'stop') {
+  stopPrompt(inst);
+  inst.sessionId = 'second';
+  input.value = 'new prompt';
+  sendPrompt(inst);
+  builds[0]('stale');
+  builds[1]('current');
+}
+setImmediate(() => console.log(JSON.stringify({
+  disabled: send.disabled, draft: input.value, busy: inst.busy, builds: builds.length,
+  dispatched, cancelled
+})));
+"""
+        + separator
+    )
+    result = subprocess.run(
+        ["node", "-", scenario],
+        input=harness,
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    state = json.loads(result.stdout)
+    assert state["disabled"]
+    if scenario == "stop":
+        assert state["dispatched"] == [["second", "current"]]
+        assert state["cancelled"] == []
+        assert state["busy"]
+    else:
+        assert state["builds"] == 0
+        assert state["draft"] == "draft"

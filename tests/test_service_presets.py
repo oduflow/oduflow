@@ -178,3 +178,81 @@ class TestLoadPresetsCorruptFile:
             fh.write("NOT VALID JSON {{{")
         result = service_presets._load_presets(tmp_team)
         assert result == {}
+
+
+def test_save_preserves_nested_fqdn(tmp_team):
+    service_presets.save_preset(
+        tmp_team,
+        "app",
+        "app:1",
+        80,
+        hostname="app.eu.example.org",
+        base_hostname="example.org",
+    )
+    assert (
+        service_presets.get_preset(tmp_team, "app")["hostname"] == "app.eu.example.org"
+    )
+
+
+def test_private_writers_use_distinct_temporary_files(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from oduflow.fsutil import atomic_write_private_text
+
+    path = tmp_path / "secret"
+    barrier = Barrier(2)
+    replace = os.replace
+
+    def together(source, dest):
+        barrier.wait(timeout=5)
+        replace(source, dest)
+
+    monkeypatch.setattr(os, "replace", together)
+    with ThreadPoolExecutor(2) as pool:
+        list(
+            pool.map(
+                lambda value: atomic_write_private_text(str(path), value), ["a", "b"]
+            )
+        )
+    assert path.read_text() in {"a", "b"}
+    assert path.stat().st_mode & 0o777 == 0o600
+    assert list(tmp_path.iterdir()) == [path]
+
+
+@pytest.mark.parametrize("delete", [False, True])
+def test_presets_serialize_mutations(tmp_team, monkeypatch, delete):
+    from concurrent.futures import ThreadPoolExecutor, TimeoutError
+    from threading import Event
+
+    service_presets.save_preset(tmp_team, "db", "postgres", 5432)
+    entered, release = Event(), Event()
+    save = service_presets._save_presets
+
+    def paused_save(team, data):
+        if "app" in data and not entered.is_set():
+            entered.set()
+            assert release.wait(5)
+        save(team, data)
+
+    monkeypatch.setattr(service_presets, "_save_presets", paused_save)
+    with ThreadPoolExecutor(2) as pool:
+        first = pool.submit(service_presets.save_preset, tmp_team, "app", "app", 80)
+        assert entered.wait(5)
+        if delete:
+            second = pool.submit(service_presets.delete_preset, tmp_team, "db")
+        else:
+            second = pool.submit(
+                service_presets.save_preset, tmp_team, "redis", "redis", 6379
+            )
+        try:
+            second.result(timeout=0.15)
+        except TimeoutError:
+            pass
+        finally:
+            release.set()
+        first.result()
+        second.result()
+    assert {p["name"] for p in service_presets.list_presets(tmp_team)} == (
+        {"app"} if delete else {"app", "db", "redis"}
+    )

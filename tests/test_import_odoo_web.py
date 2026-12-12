@@ -652,7 +652,21 @@ def test_addon_chunked_upload(tmp_path):
         "branch": "18.0",
         "origin_url": "",
         "category": "",
+        "archive_bytes": total,
     }
+    # A retry cannot use the client's proposed total as proof of receipt.
+    retry = client.post(
+        f"/api/templates/import/addon?name=enterprise&branch=18.0&offset={half}&total={total + 1}",
+        headers=hdr,
+        content=tar[half:],
+    )
+    assert retry.status_code == 409
+    retry = client.post(
+        f"/api/templates/import/addon?name=enterprise&branch=18.0&offset={half}&total={total}",
+        headers=hdr,
+        content=tar[half:],
+    )
+    assert retry.json()["received"] == total
     st = client.get("/api/templates/import/status", headers=hdr).json()
     assert st["progress"]["addons"] == ["enterprise"]
 
@@ -1318,6 +1332,75 @@ def test_finalize_full_import_records_filestore(tmp_path):
     chown.assert_called_once()
 
 
+@pytest.mark.parametrize("chunk", ["ab", "checklist"])
+def test_finalize_resumes_after_chunk_rename(tmp_path, chunk):
+    client, settings, team = _client(tmp_path)
+    token, _ = _mint(client)
+    staging = _stage_database(team)
+    staged = Path(staging) / "filestore"
+    (staged / chunk).mkdir(parents=True)
+    (staged / chunk / "f").write_bytes(b"blob")
+    # The server stopped between renaming the chunk and cleaning up its parent.
+    (staged / f".incoming_{chunk}").mkdir()
+    status = client.get(
+        "/api/templates/import/status", headers={"Authorization": f"Bearer {token}"}
+    ).json()
+    assert status["progress"]["filestore_chunks"] == [chunk]
+
+    result, _, _ = _finalize_with_mocks(
+        settings, team, staging, expected_chunks={chunk}
+    )
+
+    live = Path(team.get_template_filestore_path("zipfit"))
+    assert list(live.iterdir()) == [live / chunk]
+    assert (live / chunk / "f").read_bytes() == b"blob"
+    assert result["filestore"] == "imported"
+
+
+def test_finalize_empty_inventory_replaces_old_filestore_atomically(tmp_path):
+    _, settings, team = _client(tmp_path)
+    staging = _stage_database(team)
+    live = Path(team.get_template_filestore_path("zipfit"))
+    (live / "ff").mkdir(parents=True)
+    old = live / "ff" / "old"
+    old.write_bytes(b"old")
+
+    def fail_swap(*args):
+        assert list(live.iterdir()) == []
+        raise RuntimeError("swap failed")
+
+    with (
+        patch.object(system_ops, "_publication_swap", fail_swap),
+        pytest.raises(RuntimeError, match="swap failed"),
+    ):
+        _finalize_with_mocks(settings, team, staging, expected_chunks=set())
+    assert old.read_bytes() == b"old"
+
+    result, metadata, _ = _finalize_with_mocks(
+        settings, team, staging, expected_chunks=set()
+    )
+    assert list(live.iterdir()) == []
+    assert result["filestore"] == "imported"
+    assert result["includes_filestore"] is False
+    assert metadata["includes_filestore"] is False
+
+
+@pytest.mark.parametrize(
+    "options", [{}, {"without_filestore": True, "expected_chunks": set()}]
+)
+def test_finalize_without_filestore_upload_preserves_existing_files(tmp_path, options):
+    _, settings, team = _client(tmp_path)
+    staging = _stage_database(team)
+    old = Path(team.get_template_filestore_path("zipfit")) / "ff" / "old"
+    old.parent.mkdir(parents=True)
+    old.write_bytes(b"old")
+
+    result, _, _ = _finalize_with_mocks(settings, team, staging, **options)
+
+    assert old.read_bytes() == b"old"
+    assert result["filestore"] == "kept"
+
+
 def test_finalize_database_only_keeps_live_filestore(tmp_path):
     """Staged chunks are not promoted as a partial filestore; the template's
     existing filestore stays, like the other database-only imports."""
@@ -1446,3 +1529,71 @@ def test_finalize_can_retry_after_reload_failure_without_reupload(tmp_path):
     assert result["template_db"] == "tdb"
     assert reload.call_count == 2
     assert not os.path.exists(staging)
+
+
+def test_retry_after_partially_received_range(tmp_path):
+    client, _, team = _client(tmp_path)
+    token, _ = _mint(client)
+    hdr = {"Authorization": f"Bearer {token}"}
+    for offset, body, expected in [
+        (0, b"aaaa", 4),
+        (4, b"bb", 6),
+        (4, b"bbbb", 8),
+        (4, b"bb", 8),
+        (8, b"cccc", 12),
+    ]:
+        response = client.post(
+            f"/api/templates/import/dump?offset={offset}&total=12",
+            headers=hdr,
+            content=body,
+        )
+        assert response.json()["received"] == expected
+    assert (
+        Path(team.get_import_staging_dir("zipfit")) / "dump.sql.gz"
+    ).read_bytes() == b"aaaabbbbcccc"
+
+
+@pytest.mark.parametrize("expected", ["ab,cd", "", "cd"])
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_incomplete_chunk_set_does_not_restore(tmp_path, expected, interrupted):
+    client, _, team = _client(tmp_path)
+    token, _ = _mint(client)
+    staging = _stage_database(team, leftover_chunk=True)
+    # An extraction in progress doesn't count as a completed chunk.
+    partial = Path(staging) / "filestore" / ".incoming_cd" / "cd"
+    if interrupted:
+        partial.mkdir(parents=True)
+    with patch.object(system_ops, "get_client") as docker:
+        response = client.post(
+            f"/api/templates/import/finalize?expected_chunks={expected}",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+    docker.assert_not_called()
+    assert 400 <= response.status_code < 500
+    assert "chunks" in response.json()["error"]
+    assert os.path.exists(staging)
+    if interrupted:
+        assert partial.is_dir()
+
+
+def test_published_generation_distinct_from_staged_backup(tmp_path):
+    client, settings, team = _client(tmp_path)
+    token, _ = _mint(client)
+    hdr = {"Authorization": f"Bearer {token}"}
+    staging = _stage_database(team, leftover_chunk=True)
+    live = Path(team.get_template_metadata_path("zipfit"))
+    live.parent.mkdir(parents=True, exist_ok=True)
+    live.write_text(json.dumps({"backup_datetime_utc": "old"}))
+    assert (
+        client.post(
+            "/api/templates/import/manifest",
+            headers=hdr,
+            json={"backup_datetime_utc": "new"},
+        ).status_code
+        == 200
+    )
+    status = client.get("/api/templates/import/status", headers=hdr).json()
+    assert status["published_backup_datetime_utc"] == "old"
+    assert status["progress"]["backup_datetime_utc"] == "new"
+    result, _, _ = _finalize_with_mocks(settings, team, staging, expected_chunks={"ab"})
+    assert result["backup_datetime_utc"] == "new"

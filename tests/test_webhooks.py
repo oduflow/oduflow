@@ -248,6 +248,20 @@ class TestDeployInBackground:
         webhooks._pending.add(f"{team.team_id}/{name}")
         webhooks._deploy_in_background(settings, team, locks, name)
 
+    def test_completion_cannot_drop_next_workers_pending_slot(self, settings, team):
+        key = f"{team.team_id}/erp"
+
+        def enqueue(*args, **kwargs):
+            assert key not in webhooks._pending
+            webhooks._pending.add(key)
+            return {"action": "none"}
+
+        with patch(
+            "oduflow.docker_ops.production_ops.update_production", side_effect=enqueue
+        ):
+            self._run(settings, team, LockManager())
+        assert webhooks._pending == {key}
+
     def test_deploys_under_the_production_lock_and_releases_it(self, settings, team):
         locks = LockManager()
         from oduflow.server import prod_lock_key

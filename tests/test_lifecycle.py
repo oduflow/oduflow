@@ -110,7 +110,7 @@ def test_sweep_stops_idle_running_env(tmp_path, monkeypatch):
     stopped: list[str] = []
 
     monkeypatch.setattr(
-        reaper.env_ops, "list_environments", lambda s, t: [_env("idle")]
+        reaper.env_ops, "list_environments", lambda s, t, **kwargs: [_env("idle")]
     )
     monkeypatch.setattr(
         reaper.env_ops,
@@ -141,7 +141,7 @@ def test_sweep_spares_fresh_protected_and_busy(tmp_path, monkeypatch):
     monkeypatch.setattr(
         reaper.env_ops,
         "list_environments",
-        lambda s, t: [
+        lambda s, t, **kwargs: [
             _env("fresh"),
             _env("shielded", protected=True),
             _env("busy"),
@@ -165,7 +165,7 @@ def test_sweep_seeds_clock_for_unknown_running_env(tmp_path, monkeypatch):
     team = settings.teams["1"]
     stopped: list[str] = []
     monkeypatch.setattr(
-        reaper.env_ops, "list_environments", lambda s, t: [_env("newcomer")]
+        reaper.env_ops, "list_environments", lambda s, t, **kwargs: [_env("newcomer")]
     )
     monkeypatch.setattr(
         reaper.env_ops, "stop_environment", lambda s, t, name: stopped.append(name)
@@ -190,7 +190,10 @@ def test_sweep_deletes_long_stopped_env(tmp_path, monkeypatch):
     monkeypatch.setattr(
         reaper.env_ops,
         "list_environments",
-        lambda s, t: [_env("old", running=False), _env("recent", running=False)],
+        lambda s, t, **kwargs: [
+            _env("old", running=False),
+            _env("recent", running=False),
+        ],
     )
     monkeypatch.setattr(
         reaper.env_ops,
@@ -211,7 +214,7 @@ def test_sweep_marks_observed_stop_before_deleting(tmp_path, monkeypatch):
     monkeypatch.setattr(
         reaper.env_ops,
         "list_environments",
-        lambda s, t: [_env("manual", running=False)],
+        lambda s, t, **kwargs: [_env("manual", running=False)],
     )
     monkeypatch.setattr(
         reaper.env_ops,
@@ -239,7 +242,7 @@ def test_sweep_delete_respects_protected_error(tmp_path, monkeypatch):
     monkeypatch.setattr(
         reaper.env_ops,
         "list_environments",
-        lambda s, t: [_env("keep", running=False)],
+        lambda s, t, **kwargs: [_env("keep", running=False)],
     )
     monkeypatch.setattr(reaper.env_ops, "delete_environment", boom)
 
@@ -261,7 +264,7 @@ def test_sweep_disabled_by_zero_settings(tmp_path, monkeypatch):
     monkeypatch.setattr(
         reaper.env_ops,
         "list_environments",
-        lambda s, t: [_env("idle"), _env("old", running=False)],
+        lambda s, t, **kwargs: [_env("idle"), _env("old", running=False)],
     )
     monkeypatch.setattr(
         reaper.env_ops, "stop_environment", lambda s, t, n: touched.append(n)
@@ -282,7 +285,7 @@ def test_sweep_clears_stopped_clock_when_started_externally(tmp_path, monkeypatc
         {"woken": {"last_activity": _iso_ago(300), "stopped_at": _iso_ago(80)}},
     )
     monkeypatch.setattr(
-        reaper.env_ops, "list_environments", lambda s, t: [_env("woken")]
+        reaper.env_ops, "list_environments", lambda s, t, **kwargs: [_env("woken")]
     )
     monkeypatch.setattr(
         reaper.env_ops,

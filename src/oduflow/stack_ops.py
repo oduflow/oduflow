@@ -331,7 +331,7 @@ def _actual_mounts(raw: Any) -> list[dict[str, str]]:
                 "mode": str(item.get("mode", "rw")),
             }
             for item in raw or []
-            if item.get("mount_path") != "/etc/traefik"
+            if item.get("managed", True) and item.get("mount_path") != "/etc/traefik"
         ],
         key=lambda item: (item["volume"], item["mount_path"], item["mode"]),
     )

@@ -153,7 +153,7 @@ api() {  # curl args... -> prints "<http status> <curl exit>", body in $RESP_FIL
     printf '%s %s' "${code:-000}" "$rc"
 }
 
-reply_kind() {  # the last reply: "ok", "error" (Oduflow JSON, ok=false) or "foreign"
+reply_kind() {  # optional range end and total for byte acknowledgements
     python3 -c 'import json, sys
 try:
     d = json.loads(open(sys.argv[1], "rb").read().decode("utf-8", "replace"))
@@ -161,8 +161,14 @@ except ValueError:
     d = None
 if not isinstance(d, dict) or not isinstance(d.get("ok"), bool):
     print("foreign")
+elif d["ok"] and len(sys.argv) > 2:
+    received = d.get("received")
+    end, total = map(int, sys.argv[2:])
+    valid = (type(received) is int and end <= received <= total
+             and d.get("complete") is (received == total))
+    print("ok" if valid else "range")
 else:
-    print("ok" if d["ok"] else "error")' "$RESP_FILE" 2>/dev/null || echo foreign
+    print("ok" if d["ok"] else "error")' "$RESP_FILE" "$@" 2>/dev/null || echo foreign
 }
 
 server_error() {  # the "error" of the last reply, else the start of its body
@@ -217,6 +223,19 @@ token_expired() {
     exit 4
 }
 
+backup_hint() {
+    local stamp
+    stamp="$(json_field "$MANIFEST" 'd.get("backup_datetime_utc") or ""')"
+    echo "       The template name alone cannot confirm an overwrite." >&2
+    if [ -n "$stamp" ]; then
+        echo "       Compare Backup (UTC) in template details with $stamp." >&2
+    else
+        echo "       This backup has no timestamp. Check the server import log." >&2
+    fi
+    echo "       If the backup was already present or the result is unclear," >&2
+    echo "       check the server log before retrying." >&2
+}
+
 token_unknown() {
     # The server has no such token. A successful finalize uses its token up,
     # so this is also what re-running a command whose finalize reply was lost
@@ -228,8 +247,8 @@ token_unknown() {
     echo "       be finished (for example, if the reply to an earlier run was lost)." >&2
     echo "         1. First open the Templates tab in the Oduflow dashboard and look" >&2
     echo "            for the $(template_ref)." >&2
-    echo "            If it is there, the import is done: do not import into it again." >&2
-    echo "         2. Only if it is not there, click \"Import from Odoo.sh\" and" >&2
+    backup_hint
+    echo "         2. Only if the import failed, click \"Import from Odoo.sh\" and" >&2
     echo "            generate a new command for the same template" >&2
     same_options "            "
     echo "            Run that new command here." >&2
@@ -259,9 +278,16 @@ reply_ok() {  # "<status> <curl exit>" source_exit what -> 0 only on a confirmed
     # retry: the uploads are idempotent (the server skips parts it already
     # has), so resending after an unconfirmed 2xx is safe.
     local code="${1% *}" rc="${1#* }" src="${2:-0}" what="$3"
+    shift 3
     [ "$code" != 401 ] || auth_rejected
     if [[ "$code" == 2?? ]] && [ "$rc" = 0 ] && [ "$src" = 0 ]; then
-        return 0
+        case "$(reply_kind "$@")" in
+            ok) return 0 ;;
+            range) echo "   $what: unexpected number of bytes acknowledged" >&2 ;;
+            error) echo "   $what: $(server_error)" >&2 ;;
+            *) echo "   $what: HTTP $code without an Oduflow acknowledgement" >&2 ;;
+        esac
+        return 1
     fi
     if [ "$src" != 0 ]; then
         echo "   $what: reading the local data failed (exit $src)" >&2
@@ -303,8 +329,9 @@ upload_ranges() {  # file url extra_query start_offset [label]
     local file="$1" url="$2" extra="$3" off="${4:-0}" label="${5:-upload}"
     local total len q
     total="$(wc -c < "$file")"
+    total="${total//[[:space:]]/}"  # some wc versions pad the count
     [ "$off" -lt 0 ] && off=0
-    [ "$off" -gt "$total" ] && off=0   # stale/invalid resume point -> restart
+    [ "$off" -ge "$total" ] && off=0   # unassembled or invalid resume point
     while [ "$off" -lt "$total" ]; do
         len=$PART_BYTES
         [ $((off + len)) -gt "$total" ] && len=$((total - off))
@@ -319,9 +346,7 @@ upload_ranges() {  # file url extra_query start_offset [label]
                        skip="$off" count="$len" 2>/dev/null \
                    | api -H "Content-Type: application/octet-stream" \
                          -T - -X POST "${url}?${q}")" || src=$?
-            [[ "$res" == "2"??" 0" && "$src" = 0 ]] && break
-            echo >&2  # end the progress line before the failure
-            reply_ok "$res" "$src" "$label part at byte $off" || true
+            reply_ok "$res" "$src" "$label part at byte $off" "$((off + len))" "$total" && break
             tries=$((tries + 1))
             [ "$tries" -ge 3 ] && return 1
             sleep 2
@@ -375,7 +400,7 @@ fi
 # Hard gate: the status body must be Oduflow's JSON with ok=true. Anything
 # else (a proxy page, a redirect body, an HTML error) means the uploads
 # would go nowhere — abort NOW instead of "uploading" gigabytes into a 3xx.
-if [ -z "$(json_field "$STATUS_FILE" 'd.get("ok") and 1 or ""')" ]; then
+if [[ "$code" != 2?? ]] || [ "$(reply_kind)" != ok ]; then
     echo "ERROR: unexpected response from ${API}/status:" >&2
     head -c 300 "$STATUS_FILE" >&2; echo >&2
     echo "       Check that --server points at your Oduflow dashboard URL" >&2
@@ -384,6 +409,13 @@ if [ -z "$(json_field "$STATUS_FILE" 'd.get("ok") and 1 or ""')" ]; then
 fi
 
 TEMPLATE_NAME="$(json_field "$STATUS_FILE" 'd.get("template_name") or ""')"
+staged_backup="$(json_field "$STATUS_FILE" 'd.get("progress",{}).get("backup_datetime_utc") or ""')"
+local_backup="$(json_field "$MANIFEST" 'd.get("backup_datetime_utc") or ""')"
+if [[ -n "$staged_backup" && -n "$local_backup" && "$staged_backup" != "$local_backup" ]]; then
+    echo "ERROR: the staged backup ($staged_backup) differs from this backup ($local_backup)." >&2
+    echo "       Resume with the original backup or use another template." >&2
+    exit 4
+fi
 have_manifest="$(json_field "$STATUS_FILE" 'd.get("progress",{}).get("manifest") and 1 or ""')"
 have_dump="$(json_field "$STATUS_FILE" 'd.get("progress",{}).get("dump") and 1 or ""')"
 have_dump_bytes="$(json_field "$STATUS_FILE" 'str(d.get("progress",{}).get("dump_bytes",0))')"
@@ -472,9 +504,7 @@ upload_chunk() {  # name
         res="$(tar -C "$FS" -cf - "$c" \
                | api -H "Content-Type: application/x-tar" \
                      -T - -X POST "${API}/filestore?chunk=${c}")" || src=$?
-        [[ "$res" == "2"??" 0" && "$src" = 0 ]] && return 0
-        echo >&2  # end the progress line before the failure
-        reply_ok "$res" "$src" "filestore chunk '$c'" || true
+        reply_ok "$res" "$src" "filestore chunk '$c'" && return 0
         tries=$((tries + 1))
         [ "$tries" -ge 3 ] && return 1
         sleep 2
@@ -494,6 +524,7 @@ upload_filestore() {
         fi
     done
 
+    EXPECTED_CHUNKS="$(IFS=,; echo "${chunks[*]}")"
     for c in "${chunks[@]}"; do
         if [[ "$done_chunks" == *" $c "* ]]; then
             done_bytes=$((done_bytes + $(dir_bytes "$FS/$c")))
@@ -795,7 +826,11 @@ fi
 
 echo ">> finalizing (restoring database — this can take a few minutes)…"
 FINALIZE_URL="${API}/finalize"
-[ "$WITHOUT_FILESTORE" = 1 ] && FINALIZE_URL="${FINALIZE_URL}?without_filestore=1"
+if [ "$WITHOUT_FILESTORE" = 1 ]; then
+    FINALIZE_URL="${FINALIZE_URL}?without_filestore=1"
+else
+    FINALIZE_URL="${FINALIZE_URL}?expected_chunks=${EXPECTED_CHUNKS}"
+fi
 finalize_unknown() {  # why the outcome is unknown
     # Finalize is never retried automatically: once it succeeds, the server
     # has used the token up and cleared the staged parts, so a blind retry
@@ -805,8 +840,8 @@ finalize_unknown() {  # why the outcome is unknown
     echo "       The server may have finished, or may still be finishing, the" >&2
     echo "       import. Open the Templates tab in the Oduflow dashboard and look" >&2
     echo "       for the $(template_ref) before running anything else." >&2
-    echo "       If it is there, the import is done. Only if it is not, re-run" >&2
-    echo "       the same command." >&2
+    backup_hint
+    echo "       Only re-run the command if the import failed." >&2
     exit 6
 }
 
@@ -818,6 +853,16 @@ cp "$RESP_FILE" "$RESULT_FILE"
 [ "$code" != 401 ] || auth_rejected
 if [[ "$code" == 2?? ]]; then
     [ "$rc" = 0 ] || finalize_unknown "HTTP $code, but the reply did not arrive intact (curl exit $rc)"
+    case "$(reply_kind)" in
+        foreign) finalize_unknown "unexpected finalize response (not Oduflow JSON): HTTP $code" ;;
+        error) echo "ERROR: finalize failed (HTTP $code): $(server_error)" >&2; exit 6 ;;
+    esac
+    finalized="$(json_field "$RESULT_FILE" 'd["result"].get("template_name") or ""')"
+    published="$(json_field "$RESULT_FILE" 'd["result"].get("backup_datetime_utc") or ""')"
+    if [[ -z "$finalized" || "$finalized" != "$TEMPLATE_NAME" ||
+          ( -n "$published" && -n "$local_backup" && "$published" != "$local_backup" ) ]]; then
+        finalize_unknown "the server did not confirm the expected template and backup"
+    fi
 elif [ "$code" = 000 ]; then
     finalize_unknown "no reply from the server (curl exit $rc)"
 elif [ "$(reply_kind)" = error ]; then
@@ -831,19 +876,10 @@ else
 fi
 
 python3 -c 'import sys,json
-raw = open(sys.argv[1], "rb").read().decode("utf-8", "replace")
-try:
-    d = json.loads(raw)
-except ValueError:
-    print(">> ERROR: unexpected finalize response (not Oduflow JSON):")
-    print("   " + (raw[:300].strip() or "(empty body)"))
-    print("   The import may still be finishing server-side — check the")
-    print("   Templates tab in the dashboard before retrying.")
-    sys.exit(1)
-if not d.get("ok"):
-    print(">> ERROR:", d.get("error","unknown error")); sys.exit(1)
-r=d.get("result",{})
+r=json.load(open(sys.argv[1]))["result"]
 print(">> Done — template ready:", r.get("template_name"))
+if r.get("backup_datetime_utc"):
+    print("   Backup (UTC):", r["backup_datetime_utc"])
 print("   DB:", r.get("template_db"), " restore:", r.get("restore_seconds"), "s")
 filestore = {
     "imported": "imported",

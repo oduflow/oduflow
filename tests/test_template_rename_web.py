@@ -58,3 +58,13 @@ def test_rename_still_locks_the_destination(tmp_path):
     assert response.status_code == 409
     assert "import_template_from_odoo" in response.json()["error"]
     mock_rename.assert_not_called()
+
+
+def test_rename_to_database_alias_is_a_conflict_not_a_busy_lock(tmp_path):
+    client, _ = _client(tmp_path)
+    (tmp_path / "templates" / "customer-base").mkdir(parents=True)
+    response = client.post(
+        "/api/templates/customer-base/rename", json={"new_name": "customer/base"}
+    )
+    assert response.status_code == 400
+    assert "database" in response.json()["error"]

@@ -21,7 +21,7 @@ from contextlib import contextmanager
 from typing import Iterator, cast
 
 from oduflow.errors import BusyError, PrerequisiteNotMetError
-from oduflow.naming import slugify_branch
+from oduflow.naming import get_db_name, get_template_db_name, slugify_branch
 
 # Keys in the production keyspace. The system lock (cluster-wide PITR) and every
 # `prod:` key are mutually exclusive; see acquire_system.
@@ -105,7 +105,7 @@ def template_lock_key(team_id: str, name: str) -> str:
     acquire here is non-blocking — a lock-order inversion surfaces as a
     ``BusyError``, never as a deadlock.
     """
-    return f"tpl:{team_id}:{name}"
+    return f"tpl:{get_template_db_name(name, team_id)}"
 
 
 def volume_lock_key(team_id: str, name: str) -> str:
@@ -369,6 +369,7 @@ class LockManager:
         self._team_locks: dict[str, threading.Lock] = {}
         self._active_team_locks: set[str] = set()
         self._env_lock_teams: dict[str, str] = {}
+        self._active_env_databases: set[str] = set()
         self._active_env_counts_by_team: dict[str, int] = {}
         # A rejected caller cannot tell "still running" from "stuck". Record who
         # holds each lock and since when, so BusyError can say it (issue: agents
@@ -472,6 +473,20 @@ class LockManager:
                     "rather than restarting it."
                 )
             gates = [("key:" + env_name, True)]
+            # The full slug remains the release/progress key. A second gate
+            # covers slugs that collide only after PostgreSQL adds the prefix.
+            database = (
+                get_db_name(env_name, team_id)
+                if team_id is not None and ":" not in env_name
+                else None
+            )
+            if database is not None:
+                if database in self._active_env_databases:
+                    lock.release()
+                    raise BusyError(
+                        f"Another operation on database '{database}' is in progress."
+                    )
+                gates.append(("database:" + database, True))
             if team_id is not None:
                 gates.append(("team:" + team_id, False))
             if _is_prod_key(env_name):
@@ -486,6 +501,8 @@ class LockManager:
                 self._active_prod_keys.add(env_name)
             if team_id is not None:
                 self._env_lock_teams[env_name] = team_id
+                if database is not None:
+                    self._active_env_databases.add(database)
                 self._active_env_counts_by_team[team_id] = (
                     self._active_env_counts_by_team.get(team_id, 0) + 1
                 )
@@ -582,6 +599,8 @@ class LockManager:
             self._active_prod_keys.discard(env_name)
             team_id = self._env_lock_teams.pop(env_name, None)
             if team_id is not None:
+                if ":" not in env_name:
+                    self._active_env_databases.discard(get_db_name(env_name, team_id))
                 count = self._active_env_counts_by_team.get(team_id, 0) - 1
                 if count > 0:
                     self._active_env_counts_by_team[team_id] = count
