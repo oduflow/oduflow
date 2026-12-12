@@ -459,7 +459,7 @@ Private repository credentials are stored in the git credential store at `{team_
 ### Managing credentials via MCP
 
 ```bash
-# Store a personal access token for a git host (verified with git ls-remote against repo_url)
+# Check repository access with git ls-remote and save the token as unverified
 oduflow call setup_repo_auth '{"repo_url": "https://github.com/owner/private-repo.git", "token": "ghp_..."}'
 
 # Host only — verified against the provider API (GitHub, GitLab, Bitbucket)
@@ -474,7 +474,10 @@ single token covers every repository on that host. `username` is optional (it
 defaults to `x-access-token`; GitHub, GitLab and Azure DevOps accept any name
 with a token) and only has to be the real account name for Bitbucket app
 passwords. Use different usernames to keep several tokens for one host; storing
-again with the same username replaces the token.
+again with the same username replaces the token. If the provider rejects the
+token or the repository access check fails, the previous credential stays
+in place. A public repository may allow anonymous access. Only a successful
+provider API check returns `authenticated`.
 
 ### Managing credentials via REST API and Web Dashboard
 
@@ -482,12 +485,15 @@ The Web Dashboard and REST API provide full credential lifecycle management:
 
 | Action | REST API |
 |---|---|
-| **List** all stored credentials | `GET /api/credentials` |
+| **List** named credentials | `GET /api/credentials` |
 | **Add** a credential for a git host | `POST /api/credentials/add` (body: `token`, `host` = `github.com`, optional `username`, optional `repo_url` to verify against; legacy: `repo_url` with inline `user:PAT@`) |
 | **Delete** a stored credential | `POST /api/credentials/delete` (body: `host`, `username`) |
 | **Validate** a credential against the provider | `POST /api/credentials/validate` (body: `host`, `username`) |
 
-Validation checks the credential against the provider's API (GitHub, GitLab, Bitbucket). For other hosts, it reports `"valid"` if the credential exists. Tokens are always masked in API responses (e.g. `ghp_****`).
+Validation uses the provider API for GitHub, GitLab and Bitbucket. It returns
+`unknown` when no API is available or the check is inconclusive. The credential
+list masks tokens (e.g. `ghp_****`) and omits entries with an empty password
+because their username may itself be a token.
 
 ### SSH deploy key
 

@@ -614,16 +614,75 @@ sanitize_addon_name() {  # path -> [a-z0-9_-] name (<=63)
     printf '%s' "${rel:0:63}"
 }
 
+archive_addon_files() {  # checkout path, output tar
+    # Keep the working copy (including local edits) and leave ignored,
+    # untracked files such as credentials out of the upload altogether.
+    python3 - "$1" "$2" <<'PY'
+import io, os, subprocess, sys, tarfile, tempfile
+
+root = os.path.realpath(sys.argv[1])
+base = os.path.basename(root)
+marker = ".oduflow-tracked-ignored"
+if os.path.lexists(os.path.join(root, marker)):
+    sys.exit("Reserved import filename already exists: " + marker)
+
+tracked = bytearray()
+
+def add_checkout(archive, directory, git, prefix=""):
+    def files(*flags):
+        names = subprocess.check_output(git + ["ls-files", "-z", "--exclude-standard", *flags])
+        return {os.fsdecode(name).rstrip("/") for name in names.split(b"\0") if name}
+
+    include = files("--cached", "--others")
+    # A submodule becomes an ordinary directory in the seeded repository.
+    # Parent ignore rules can then match any of its previously tracked files.
+    restore = files("--cached") if prefix else files("--cached", "--ignored")
+    for name in sorted(include):
+        path = os.path.join(directory, name)
+        if ".git" in name.split("/") or os.path.realpath(path) != path:
+            continue
+        relative = prefix + name
+        if os.path.isdir(path):
+            # Git lists an initialized submodule as one directory entry.
+            # Let its own index and excludes select its working copy files.
+            metadata = os.path.join(path, ".git")
+            if os.path.lexists(metadata) and not os.path.islink(metadata):
+                add_checkout(archive, path, ["git", "-C", path], relative + "/")
+        elif os.path.isfile(path):
+            archive.add(path, arcname=base + "/" + relative, recursive=False)
+            if name in restore:
+                tracked.extend(os.fsencode(relative) + b"\0")
+
+git = ["git", "-C", root]
+with tempfile.TemporaryDirectory() as empty, tarfile.open(sys.argv[2], "w") as archive:
+    probe = subprocess.run(git + ["rev-parse", "--show-toplevel"], capture_output=True,
+                           env=dict(os.environ, LC_ALL="C"))
+    if probe.returncode:
+        # A Git error (e.g. unreadable config) must not silently bypass
+        # checkout-specific excludes or lose the original index.
+        if os.path.lexists(os.path.join(root, ".git")) or b"not a git repository" not in probe.stderr:
+            sys.exit("Could not inspect addon checkout: " + root)
+        # A plain directory has no tracked files, but still honor .gitignore.
+        subprocess.run(["git", "init", "-q", "--bare", empty], check=True)
+        git += ["--git-dir=" + empty, "--work-tree=" + root]
+    archive.add(root, arcname=base, recursive=False)
+    add_checkout(archive, root, git)
+    if tracked:
+        info = tarfile.TarInfo(base + "/" + marker)
+        info.size = len(tracked)
+        archive.addfile(info, io.BytesIO(tracked))
+PY
+}
+
 upload_addon_files() {  # path name branch category
     # Addon tars can exceed a proxy body limit (Enterprise is hundreds of MB),
     # so buffer the tar to a file and upload it in parts. The temp lives next to
     # the backups ($HOME), which has room; the filestore is streamed elsewhere.
     local path="$1" name="$2" branch="$3" cat="$4"
-    local base parent tmptar rc
-    base="$(basename "$path")"; parent="$(dirname "$path")"
+    local tmptar rc
     tmptar="$(mktemp "$HOME/.oduflow-addon-XXXXXX.tar")"
     ADDON_TAR="$tmptar"
-    if ! tar --exclude='.git' -C "$parent" -cf "$tmptar" "$base"; then
+    if ! archive_addon_files "$path" "$tmptar"; then
         rm -f "$tmptar"; ADDON_TAR=""; return 1
     fi
     upload_ranges "$tmptar" "${API}/addon" \

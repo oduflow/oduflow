@@ -728,9 +728,12 @@ Point a GitHub webhook at `POST https://<server>/api/webhooks/github`
 the dashboard's Production tab, auto-generated with the first production.
 Requests are authenticated by their `X-Hub-Signature-256` HMAC.
 
-A push deploys only productions that match the repo + branch **and** have
-`auto_update` enabled (`set_production_auto_update`). Dev environments are
-never touched by webhooks. Failed webhook deploys roll back like any other.
+A push deploys only productions that match the repository and branch **and**
+have `auto_update` enabled (`set_production_auto_update`). GitHub.com repository
+paths are case-insensitive. Branch names are case-sensitive. Oduflow ignores
+branch deletions and rechecks the production settings after waiting for the
+deployment lock. Dev environments are never touched by webhooks. Failed
+webhook deploys roll back like any other.
 
 ## Backups
 

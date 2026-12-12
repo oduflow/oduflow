@@ -174,7 +174,7 @@ Scheduled sync uses system cron; these routes save configuration or queue reques
 | `POST` | `/api/templates/import/manifest` | Upload template metadata |
 | `POST` | `/api/templates/import/dump` | Stream the compressed SQL dump. Range uploads for dumps and addons use `offset` and `total` in bytes. Check `ok`, `received` and `complete` before advancing. Retries may overlap an identical partial range. |
 | `POST` | `/api/templates/import/filestore` | Upload one atomic filestore hash-directory archive |
-| `POST` | `/api/templates/import/addon` | Stream/chunk one private addon archive |
+| `POST` | `/api/templates/import/addon` | Upload a private addon archive in chunks. The bundled script excludes ignored untracked files and records tracked files that match ignore rules so Git can restore them. |
 | `POST` | `/api/templates/import/addon-remote` | Register an addon repo that the server can clone |
 | `POST` | `/api/templates/import/finalize` | Validate staged data and atomically publish the template. For full imports send `?expected_chunks=00,ab,checklist` with the complete comma-separated list, including resumed chunks. An empty list requires an empty filestore. Legacy clients that omit the list skip this check. `?without_filestore=1` (or `true`), sent by `--without-filestore`, or a token minted with `without_filestore` makes it database-only. An existing template keeps its filestore. The result includes `backup_datetime_utc`, `includes_filestore` and `filestore` (`imported`, `kept` or `none`). |
 | `GET` | `/import-odoo.sh` | Download the token-authenticated Odoo.sh import client |
@@ -250,10 +250,10 @@ supported because the cluster is not published on a host port.
 | `POST` | `/api/extra-repos/{name}/protect` | Protect from deletion |
 | `POST` | `/api/extra-repos/{name}/unprotect` | Remove protection |
 | `POST` | `/api/extra-repos/{name}/delete` | Delete the repository and unused cached revisions |
-| `GET` | `/api/credentials` | List stored credential identities (not secrets) |
-| `POST` | `/api/credentials/add` | Store an access token for a git host: body `token`, `host` (default `github.com`), optional `username`, optional `repo_url` to verify with `git ls-remote`; legacy body `repo_url` with inline `user:PAT@` |
+| `GET` | `/api/credentials` | List named credentials with masked tokens. Entries with an empty password are omitted. |
+| `POST` | `/api/credentials/add` | Store an access token for a git host: body `token`, `host` (default `github.com`), optional `username`, optional HTTPS `repo_url` to check repository access with `git ls-remote` (token stays `unverified`); legacy body `repo_url` with inline `user:PAT@` |
 | `POST` | `/api/credentials/delete` | Delete by body `host` and `username` |
-| `POST` | `/api/credentials/validate` | Validate by body `host` and `username` |
+| `POST` | `/api/credentials/validate` | Validate by body `host` and `username`. Returns `valid`, `invalid` or `unknown`. |
 | `GET` | `/api/ssh-key` | The team's SSH public key and fingerprint (only the public key is returned) |
 | `POST` | `/api/ssh-key/generate` | Create the team SSH key if absent; body `{"force": true}` regenerates it (the old key stops working) |
 | `GET` | `/api/secrets` | List team secret names, types (`value_type`) and timestamps; stored values are never returned by any endpoint |

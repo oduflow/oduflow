@@ -751,16 +751,16 @@ def setup_repo_auth(
     """
     Cache git credentials for a private git host.
 
-    Stores a personal access token in the team's git credential store and
-    verifies it. Git matches credentials by host (and username), so one entry
-    covers every repository on that host; after this, create_environment and
-    add_extra_repo can clone with a plain https:// URL.
+    Store a personal access token in the team's git credential store.
+    Git matches credentials by host and username. Use a plain https:// URL
+    with create_environment and add_extra_repo after saving the token.
 
     Preferred form: pass the token itself, e.g.
     setup_repo_auth(repo_url="https://github.com/owner/repo.git", token="ghp_...").
-    The host is taken from repo_url (or from `host`), and access is verified with
-    `git ls-remote` against repo_url when one is given, otherwise against the
-    provider's API (GitHub, GitLab, Bitbucket).
+    With repo_url, git ls-remote checks repository access. The token stays
+    unverified because public repositories can allow anonymous access.
+    To verify a token against GitHub, GitLab or Bitbucket, pass host without
+    repo_url. Only a successful provider check returns authenticated.
 
     Legacy form: a repo_url with inline credentials
     (https://user:PAT@github.com/owner/repo.git) and no `token`.
@@ -784,27 +784,32 @@ def setup_repo_auth(
             verify_repo_url=repo_url,
             cred_file=team.git_credentials_file(),
         )
-        env_ops.refresh_agent_credentials(_get_settings(), team)
-        return (
-            f"Repository authentication configured.\n"
-            f"Host: {result['host']}\n"
-            f"Username: {result['username']}\n"
-            f"Status: {result['status']}\n\n"
-            f"You can now use create_environment with a plain https:// URL "
-            f"on this host."
+        identity = f"Username: {result['username']}"
+    elif repo_url:
+        result = git_ops.setup_repo_auth(
+            repo_url, cred_file=team.git_credentials_file()
         )
-    if not repo_url:
+        identity = f"Repo URL (clean): {result['repo_url']}"
+    else:
         raise ValueError(
             "Pass token (and repo_url or host), or a repo_url with inline credentials."
         )
-    result = git_ops.setup_repo_auth(repo_url, cred_file=team.git_credentials_file())
+
     env_ops.refresh_agent_credentials(_get_settings(), team)
+    if repo_url:
+        detail = (
+            "Repository accessible. Public repositories may allow anonymous access."
+        )
+    elif result["status"] == "authenticated":
+        detail = "The provider verified the token."
+    else:
+        detail = "Token verification was unavailable."
     return (
-        f"Repository authentication configured.\n"
+        f"Repository credentials saved.\n"
         f"Host: {result['host']}\n"
-        f"Repo URL (clean): {result['repo_url']}\n"
+        f"{identity}\n"
         f"Status: {result['status']}\n\n"
-        f"You can now use create_environment with the clean URL (without credentials)."
+        f"{detail} Use a plain https:// URL with create_environment."
     )
 
 

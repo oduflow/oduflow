@@ -25,6 +25,7 @@ import json
 import logging
 import threading
 import time
+from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlparse
 
@@ -38,8 +39,17 @@ logger = logging.getLogger("oduflow")
 # before giving up (a snapshot or manual deploy may be running).
 _LOCK_TIMEOUT_SECONDS = 30 * 60
 
-# Productions with a deploy already queued (coalescing). Guarded by _guard.
-_pending: set[str] = set()
+
+@dataclass(frozen=True)
+class _Target:
+    repo: str
+    branch: str
+    created_at: str
+
+
+# Only the latest matching target waits for the lock. Never retain entire
+# webhook bodies (including commit messages) for the duration of a deploy.
+_pending: dict[str, _Target] = {}
 _guard = threading.Lock()
 
 
@@ -61,6 +71,8 @@ def normalize_repo_url(url: str) -> str:
     parsed = urlparse(url if "://" in url else f"https://{url}")
     host = (parsed.hostname or "").lower()
     path = parsed.path.rstrip("/")
+    if host == "github.com":
+        path = path.lower()
     if path.endswith(".git"):
         path = path[: -len(".git")]
     return f"{host}{path}"
@@ -98,9 +110,32 @@ def match_productions(team: TeamSettings, payload: dict[str, Any]) -> list[str]:
     normalized repo URL (any of clone_url / html_url / ssh_url / url), and
     ``auto_update`` enabled.
     """
+    return sorted(_matching_targets(team, payload))
+
+
+def _target(record: dict[str, Any]) -> _Target | None:
+    if not record.get("auto_update"):
+        return None
+    return _Target(
+        normalize_repo_url(str(record.get("repo_url", ""))),
+        str(record.get("branch", "")),
+        str(record.get("created_at", "")),
+    )
+
+
+def _current_target(team: TeamSettings, name: str) -> _Target | None:
+    record = production_registry.list_productions(team).get(name)
+    return _target(record) if record else None
+
+
+def _matching_targets(
+    team: TeamSettings, payload: dict[str, Any]
+) -> dict[str, _Target]:
+    if payload.get("deleted"):
+        return {}
     ref = str(payload.get("ref", ""))
     if not ref.startswith("refs/heads/"):
-        return []
+        return {}
     branch = ref[len("refs/heads/") :]
     repo = payload.get("repository") or {}
     push_urls = {
@@ -109,17 +144,14 @@ def match_productions(team: TeamSettings, payload: dict[str, Any]) -> list[str]:
     }
     push_urls.discard("")
     if not push_urls:
-        return []
+        return {}
 
-    names = []
+    targets = {}
     for name, record in production_registry.list_productions(team).items():
-        if not record.get("auto_update"):
-            continue
-        if record.get("branch") != branch:
-            continue
-        if normalize_repo_url(str(record.get("repo_url", ""))) in push_urls:
-            names.append(name)
-    return sorted(names)
+        target = _target(record)
+        if target and target.branch == branch and target.repo in push_urls:
+            targets[name] = target
+    return targets
 
 
 def _deploy_in_background(
@@ -159,9 +191,12 @@ def _deploy_in_background(
         # Holding the lock: this run is no longer "pending" — a new push
         # arriving from here on may queue the next one.
         with _guard:
-            _pending.discard(pending_key)
+            expected = _pending.pop(pending_key, None)
             owns_slot = False
         try:
+            if expected is None or _current_target(team, name) != expected:
+                logger.info("Skipping stale webhook deploy of production '%s'", name)
+                return
             result = production_ops.update_production(
                 settings, team, name, trigger="webhook"
             )
@@ -179,7 +214,7 @@ def _deploy_in_background(
         # slot pending. A later push may already own the same key.
         if owns_slot:
             with _guard:
-                _pending.discard(pending_key)
+                _pending.pop(pending_key, None)
 
 
 def dispatch_push(
@@ -190,25 +225,29 @@ def dispatch_push(
 ) -> list[str]:
     """Start background deploys for a verified push; returns queued names."""
     queued = []
-    for name in match_productions(team, payload):
+    for name, target in sorted(_matching_targets(team, payload).items()):
         pending_key = f"{team.team_id}/{name}"
         with _guard:
-            if pending_key in _pending:
-                # One deploy is already waiting; it will pull this push too.
+            pending = _pending.get(pending_key)
+            if pending is not None:
+                # Matching preceded the guard. On a conflict, verify which
+                # push still matches before replacing another request's work.
+                if pending != target and _current_target(team, name) == target:
+                    _pending[pending_key] = target
                 continue
-            _pending.add(pending_key)
-        thread = threading.Thread(
-            target=_deploy_in_background,
-            args=(settings, team, locks, name),
-            name=f"oduflow-webhook-{team.team_id}-{name}",
-            daemon=True,
-        )
-        try:
-            thread.start()
-        except Exception:
-            with _guard:
-                _pending.discard(pending_key)
-            raise
+            thread = threading.Thread(
+                target=_deploy_in_background,
+                args=(settings, team, locks, name),
+                name=f"oduflow-webhook-{team.team_id}-{name}",
+                daemon=True,
+            )
+            # Other pushes can only coalesce onto a successfully started worker.
+            _pending[pending_key] = target
+            try:
+                thread.start()
+            except Exception:
+                _pending.pop(pending_key, None)
+                raise
         queued.append(name)
     return queued
 

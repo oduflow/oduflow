@@ -1,6 +1,9 @@
 """Token-first git credential storage (``store_credential``) and its surfaces."""
 
 import os
+import shlex
+import subprocess
+from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import unquote
 
@@ -66,6 +69,41 @@ def allow_any_host():
         yield
 
 
+def test_team_store_resets_inherited_helpers_for_read_and_approve(tmp_path):
+    team = str(tmp_path / "team's store")
+    host = "git.example.com"
+    git_ops._store_git_credentials(host, "deploy", "team", team)
+    inherited = tmp_path / "ambient"
+    old = f"https://deploy:ambient@{host}\n"
+    inherited.write_text(old)
+    config = tmp_path / "global"
+    config.write_text(
+        f"[credential]\n\thelper = store --file {shlex.quote(str(inherited))}\n"
+    )
+    env = git_ops.git_env_for_team(team)
+    env["GIT_CONFIG_GLOBAL"] = str(config)
+    fields = f"protocol=https\nhost={host}\nusername=deploy\n"
+    filled = subprocess.run(
+        ["git", "credential", "fill"],
+        input=fields + "\n",
+        text=True,
+        capture_output=True,
+        check=True,
+        env=env,
+    )
+    assert "password=team" in filled.stdout
+    subprocess.run(
+        ["git", "credential", "approve"],
+        input=fields + "password=new\n\n",
+        text=True,
+        capture_output=True,
+        check=True,
+        env=env,
+    )
+    assert inherited.read_text() == old
+    assert _stored_lines(team) == [f"https://deploy:new@{host}"]
+
+
 @pytest.mark.usefixtures("allow_any_host")
 class TestStoreCredential:
     def test_stores_token_with_default_username_and_checks_provider(self, tmp_path):
@@ -110,6 +148,20 @@ class TestStoreCredential:
             store_credential("github.com", "bad", cred_file)
         assert _stored_lines(cred_file) == []
 
+    def test_rejected_rotation_keeps_working_credentials(self, tmp_path):
+        cred_file = str(tmp_path / "creds")
+        git_ops._store_git_credentials(
+            "github.com", DEFAULT_TOKEN_USERNAME, "old", cred_file
+        )
+        git_ops._store_git_credentials("github.com", "other", "other-token", cred_file)
+        before = Path(cred_file).read_bytes()
+        with (
+            patch.object(git_ops, "_check_token_with_provider", return_value="invalid"),
+            pytest.raises(ExternalCommandError, match="rejected the token"),
+        ):
+            store_credential("github.com", "bad", cred_file)
+        assert Path(cred_file).read_bytes() == before
+
     def test_verifies_with_ls_remote_when_repo_url_given(self, tmp_path):
         cred_file = str(tmp_path / "creds")
         with (
@@ -122,9 +174,98 @@ class TestStoreCredential:
                 cred_file,
                 verify_repo_url="https://github.com/owner/repo.git",
             )
-        verify.assert_called_once_with("https://github.com/owner/repo.git", cred_file)
+        verify.assert_called_once_with(
+            "https://github.com/owner/repo.git",
+            "github.com",
+            DEFAULT_TOKEN_USERNAME,
+            "ghp_secret",
+        )
         check.assert_not_called()
-        assert result["status"] == "authenticated"
+        assert result["status"] == "unverified"
+        assert len(_stored_lines(cred_file)) == 1
+
+    @pytest.mark.parametrize("legacy", [False, True])
+    @pytest.mark.parametrize("succeeds", [False, True])
+    def test_repo_check_uses_only_candidate_and_never_proves_auth(
+        self, tmp_path, legacy, succeeds
+    ):
+        cred_file = str(tmp_path / "team store" / "creds")
+        host = "git.example.com:8443"
+        git_ops._store_git_credentials(host, "deploy", "old", cred_file)
+        git_ops._store_git_credentials(host, "other", "other-token", cred_file)
+        before = Path(cred_file).read_bytes()
+        run = subprocess.run
+        candidates = []
+
+        def fake_remote(argv, **kwargs):
+            if argv[1] != "ls-remote":
+                return run(argv, **kwargs)
+            assert argv[-1] == "https://git.example.com:8443/org/repo"
+            env = kwargs["env"]
+            helpers = [
+                env[f"GIT_CONFIG_VALUE_{i}"]
+                for i in range(int(env["GIT_CONFIG_COUNT"]))
+                if env[f"GIT_CONFIG_KEY_{i}"] == "credential.helper"
+            ]
+            assert helpers[0] == ""
+            candidate = Path(shlex.split(helpers[1])[-1])
+            candidates.append(candidate)
+            assert (
+                unquote(candidate.read_text().strip()) == f"https://deploy:new@{host}"
+            )
+            assert Path(cred_file).read_bytes() == before
+            if not succeeds:
+                # Git erases rejected credentials from the configured store.
+                candidate.unlink()
+                raise subprocess.CalledProcessError(128, argv, stderr=b"denied")
+            return subprocess.CompletedProcess(argv, 0)
+
+        def save():
+            if legacy:
+                return git_ops.setup_repo_auth(
+                    f"https://deploy:new@{host}/org/repo", cred_file
+                )
+            return store_credential(
+                host,
+                "new",
+                cred_file,
+                username="deploy",
+                verify_repo_url=f"https://{host}/org/repo",
+            )
+
+        with (
+            patch("oduflow.url_safety.assert_allowed_host") as allowed,
+            patch("subprocess.run", side_effect=fake_remote),
+            patch.object(git_ops, "_check_token_with_provider") as check,
+        ):
+            if succeeds:
+                result = save()
+                assert result["status"] == "unverified"
+                assert result["host"] == host
+                assert {unquote(line) for line in _stored_lines(cred_file)} == {
+                    f"https://deploy:new@{host}",
+                    f"https://other:other-token@{host}",
+                }
+            else:
+                with pytest.raises(ExternalCommandError, match="denied"):
+                    save()
+                assert Path(cred_file).read_bytes() == before
+            assert allowed.call_args_list
+            assert all(
+                call.args == ("git.example.com",) for call in allowed.call_args_list
+            )
+            check.assert_not_called()
+        assert len(candidates) == 1
+        assert not candidates[0].parent.exists()
+
+    def test_token_first_access_check_requires_https(self, tmp_path):
+        with pytest.raises(InvalidRepoURLError, match="HTTPS"):
+            store_credential(
+                "git.example.com",
+                "tok",
+                str(tmp_path / "creds"),
+                verify_repo_url="http://git.example.com/org/repo",
+            )
 
     def test_repo_url_on_another_host_is_rejected_before_storing(self, tmp_path):
         cred_file = str(tmp_path / "creds")
@@ -178,6 +319,28 @@ def _client(tmp_path):
 
 
 class TestCredentialAddRoute:
+    def test_token_only_username_never_reaches_dashboard(self, tmp_path):
+        client, team = _client(tmp_path)
+        cred_file = team.git_credentials_file()
+        git_ops.extract_and_store_inline_credentials(
+            "https://secret%2Btoken@github.com/org/repo", cred_file
+        )
+        git_ops.extract_and_store_inline_credentials(
+            "https://dev%40org:p%2Bss@git.example.com:8443/org/repo", cred_file
+        )
+        response = client.get("/api/credentials")
+        assert response.status_code == 200
+        assert "secret" not in response.text
+        assert response.json()["credentials"] == [
+            {
+                "host": "git.example.com:8443",
+                "username": "dev@org",
+                "token_masked": "****",
+            }
+        ]
+        assert git_ops.delete_credential("git.example.com:8443", "dev@org", cred_file)
+        assert "secret+token" in unquote(Path(cred_file).read_text())
+
     def test_token_body_uses_store_credential(self, tmp_path):
         client, team = _client(tmp_path)
         with patch(
@@ -209,7 +372,7 @@ class TestCredentialAddRoute:
             return_value={
                 "repo_url": "https://github.com/o/r.git",
                 "host": "github.com",
-                "status": "authenticated",
+                "status": "unverified",
             },
         ) as setup:
             r = client.post(
@@ -220,6 +383,8 @@ class TestCredentialAddRoute:
         setup.assert_called_once_with(
             "https://user:pat@github.com/o/r.git", cred_file=team.git_credentials_file()
         )
+        assert r.json()["result"]["status"] == "unverified"
+        assert "user:pat" not in r.text
 
     def test_missing_token_and_url_is_400(self, tmp_path):
         client, _ = _client(tmp_path)

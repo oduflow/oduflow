@@ -16,9 +16,11 @@ import pytest
 from starlette.applications import Starlette
 from starlette.testclient import TestClient
 from test_import_odoo_script import (
+    _add_submodule,
     _addons_path,
     _calls,
     _git,
+    _git_repo,
     _home,
     _pinned_https_submodule,
     _run,
@@ -85,6 +87,44 @@ def _addon_progress(client, hdr):
     return client.get("/api/templates/import/status", headers=hdr).json()["progress"]
 
 
+def test_local_upload_preserves_nested_submodules_and_their_ignores(tmp_path):
+    client, settings, team = _client(tmp_path)
+    token, _ = _mint(client)
+    hdr = {"Authorization": f"Bearer {token}"}
+    staging = _stage_database(team)
+    home = _home(tmp_path, with_filestore=False)
+    checkout = _git_repo(home / "src/enterprise", {"app/__manifest__.py": "{}"})
+    source = _git_repo(tmp_path / "lib", {"lib.py": "original"})
+    lib = _add_submodule(checkout, source, "app/vendor/lib")
+    dependency = _git_repo(tmp_path / "dependency", {"data.txt": "nested"})
+    child = _add_submodule(lib, dependency, "dep")
+    (checkout / ".gitignore").write_text("app/vendor/\n")
+    (lib / "lib.py").write_text("local edits")
+    (lib / ".gitignore").write_text(".env\n")
+    (lib / ".env").write_text("private")
+    (lib / "link").symlink_to(".env")
+    (child / ".gitignore").write_text("*.txt\n")
+    (child / "private.txt").write_text("private")
+
+    proc, urls = _run(tmp_path, home, "--without-filestore", "--with-enterprise")
+    assert proc.returncode == 0, proc.stderr
+    assert len(_uploaded(urls)) == 1
+    body = next(body for url, _, body in _calls(tmp_path) if "/addon?" in url)
+    with tarfile.open(fileobj=io.BytesIO(body)) as archive:
+        for member in archive:
+            assert ".git" not in Path(member.name).parts
+            assert Path(member.name).name not in {".env", "private.txt", "link"}
+            assert not member.issym()
+
+    _stage_shell_uploads(client, hdr, tmp_path)
+    _finalize_with_mocks(
+        settings, team, staging, addon_error_policy="strict", without_filestore=True
+    )
+    repo = Path(team.shared_repos_dir) / "enterprise"
+    assert _git(repo, "show", "18.0:app/vendor/lib/lib.py") == "local edits"
+    assert _git(repo, "show", "18.0:app/vendor/lib/dep/data.txt") == "nested"
+
+
 @pytest.mark.parametrize("old_remote", [False, True])
 def test_detached_https_submodule_finalizes_strictly_and_resumes(tmp_path, old_remote):
     client, settings, team = _client(tmp_path)
@@ -93,6 +133,9 @@ def test_detached_https_submodule_finalizes_strictly_and_resumes(tmp_path, old_r
     staging = Path(_stage_database(team))
     home = _home(tmp_path, with_filestore=False)
     checkout = _pinned_https_submodule(tmp_path, home)
+    # README is tracked despite the ignore rule. The local credential is not.
+    (checkout / ".gitignore").write_text("README.txt\n.env\n")
+    (checkout / ".env").write_text("private")
     _addons_path(home, [checkout / "addons"])
     if old_remote:
         # A previous client announced the pinned checkout as a floating remote.
@@ -115,6 +158,8 @@ def test_detached_https_submodule_finalizes_strictly_and_resumes(tmp_path, old_r
     assert len(_uploaded(urls)) == 1
     assert not any("/addon-remote" in url for url in urls)
     _stage_shell_uploads(client, hdr, tmp_path / "first")
+    assert not (staging / "addons/vendor-pinned/.env").exists()
+    assert not (staging / "addons/vendor-pinned/.git").exists()
     assert (
         staging / "addons/vendor-pinned/README.txt"
     ).read_bytes() == b"pinned checkout"
@@ -145,6 +190,9 @@ def test_detached_https_submodule_finalizes_strictly_and_resumes(tmp_path, old_r
     assert result["template_db"] == "tdb"
     assert result["extra_addons"] == {"vendor-pinned": "18.0"}
     repo = Path(team.shared_repos_dir) / "vendor-pinned"
+    files = _git(repo, "ls-tree", "-r", "--name-only", "18.0").splitlines()
+    assert ".env" not in files
+    assert ".oduflow-tracked-ignored" not in files
     assert _git(repo, "show", "18.0:README.txt") == "pinned checkout"
     assert _git(repo, "show", "18.0:addons/app_x/__manifest__.py") == "{}"
 
@@ -173,7 +221,7 @@ def test_addon_name_collisions_preserve_both_staged_descriptors_and_files(
         (checkout / "odoo_module").mkdir(parents=True)
         (checkout / "odoo_module/__manifest__.py").write_text("{}")
         (checkout / "marker.txt").write_text(path)
-        (checkout / ".git").mkdir()
+        _git(checkout, "init", "-b", "18.0")
     if configured:
         _addons_path(home, [src / path for path in reversed(checkout_paths)])
     flags = (

@@ -6,6 +6,7 @@ be checked out from it.
 """
 
 import os
+from pathlib import Path
 
 import pytest
 
@@ -36,6 +37,26 @@ def _make_source(tmp_path):
 
 
 class TestCreateLocalRepo:
+    @pytest.mark.parametrize("with_manifest", [False, True])
+    def test_only_explicitly_tracked_ignored_files_are_seeded(
+        self, team, tmp_path, with_manifest
+    ):
+        src = Path(_make_source(tmp_path))
+        (src / ".gitignore").write_text("*.txt\n")
+        (src / "*.txt").write_text("tracked filename with a literal glob")
+        (src / "private.txt").write_text("private")
+        (src / "sale_enterprise" / ".git").write_text("gitdir: /somewhere/else")
+        if with_manifest:
+            (src / ".oduflow-tracked-ignored").write_bytes(b"*.txt\0")
+        create_local_repo(team, "enterprise", str(src), "18.0")
+        wt = tmp_path / "wt"
+        create_worktree(team, "enterprise", "18.0", str(wt))
+        assert (wt / "*.txt").is_file() is with_manifest
+        assert not (wt / "private.txt").exists()
+        assert not (wt / ".oduflow-tracked-ignored").exists()
+        assert (wt / "sale_enterprise" / "__manifest__.py").is_file()
+        assert not (wt / "sale_enterprise" / ".git").exists()
+
     def test_creates_bare_repo_with_branch_and_marker(self, team, tmp_path):
         src = _make_source(tmp_path)
         result = create_local_repo(team, "enterprise", src, "18.0")

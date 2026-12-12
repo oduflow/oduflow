@@ -3043,9 +3043,9 @@
         <div class="hint">GitHub, GitLab and Azure DevOps accept any name with a token. Bitbucket app passwords need the real account name. Use different names to keep several tokens for one host; the same name replaces the stored token.</div>
       </div>
       <div class="form-group">
-        <label for="credential-url">Repository URL to verify <span class="label-hint">(optional)</span></label>
+        <label for="credential-url">Repository URL to check <span class="label-hint">(optional)</span></label>
         <input type="text" id="credential-url" spellcheck="false" placeholder="https://github.com/owner/repo.git">
-        <div class="hint">Runs git ls-remote with the token. Without it, the token is checked against the provider API (GitHub, GitLab, Bitbucket); other hosts are saved unverified.</div>
+        <div class="hint">A URL checks repository access only. Public repositories may allow anonymous access. Leave this blank to verify the token with GitHub, GitLab or Bitbucket. Other hosts are saved unverified.</div>
       </div>
       <div class="form-actions">
         <button class="btn" onclick="closeAddCredentialModal()">Cancel</button>
@@ -10301,9 +10301,9 @@ async function submitAddCredential() {
     if (data.ok) {
       closeAddCredentialModal();
       var status = data.result && data.result.status;
-      showToast(status === 'unverified'
-        ? 'Credential saved (no verification available for this host)'
-        : 'Credential saved and verified');
+      showToast(status === 'authenticated'
+        ? 'Credential saved and verified'
+        : url ? 'Repository accessible. Token saved unverified.' : 'Token saved unverified.');
       await loadCredentials();
     } else {
       errEl.textContent = data.error || 'Failed to save credential';
@@ -10359,16 +10359,19 @@ async function doValidateCredential(host, username) {
     var data = await readResult(r);
     if (badge) {
       if (data.ok && data.status === 'valid') {
-        badge.textContent = '✓ Valid';
+        badge.textContent = 'Valid';
         badge.className = 'tag tag-ok';
-      } else {
-        badge.textContent = '✗ Invalid';
+      } else if (data.ok && data.status === 'invalid') {
+        badge.textContent = 'Invalid';
         badge.className = 'tag tag-missing';
+      } else {
+        badge.textContent = data.ok ? 'Unverified' : 'Check failed';
+        badge.className = 'tag tag-neutral';
       }
     }
   } catch (e) {
     if (badge) {
-      badge.textContent = '? Error';
+      badge.textContent = 'Check failed';
       badge.className = 'tag tag-missing';
     }
   }

@@ -48,7 +48,7 @@ class TestNormalizeRepoUrl:
         ],
     )
     def test_equivalent_forms(self, url):
-        assert webhooks.normalize_repo_url(url) == "github.com/Org/Repo"
+        assert webhooks.normalize_repo_url(url) == "github.com/org/repo"
 
     def test_empty(self):
         assert webhooks.normalize_repo_url("") == ""
@@ -72,41 +72,59 @@ class TestSignature:
         assert not webhooks.verify_signature("", b"x", _sign("", b"x"))
 
 
-class TestMatchProductions:
-    def _prod(self, team, name, **overrides):
-        record = {
-            "domain": f"{name}.x.com",
-            "repo_url": "https://github.com/org/erp.git",
-            "branch": "production",
-            "auto_update": True,
-        }
-        record.update(overrides)
-        production_registry.create_production(team, name, record)
+def _prod(team, name, **overrides):
+    record = {
+        "domain": f"{name}.x.com",
+        "repo_url": "https://github.com/org/erp.git",
+        "branch": "production",
+        "auto_update": True,
+    }
+    record.update(overrides)
+    production_registry.create_production(team, name, record)
 
+
+class TestMatchProductions:
     def test_matches_auto_update_repo_and_branch(self, team):
-        self._prod(team, "erp")
+        _prod(team, "erp")
         payload = json.loads(_push_body("https://github.com/org/erp.git", "production"))
         assert webhooks.match_productions(team, payload) == ["erp"]
 
+    def test_mixed_case_github_repo_matches_but_branch_case_matters(self, team):
+        _prod(team, "erp")
+        payload = json.loads(_push_body("https://github.com/Org/ERP.git", "production"))
+        assert webhooks.match_productions(team, payload) == ["erp"]
+        payload["ref"] = "refs/heads/Production"
+        assert not webhooks.match_productions(team, payload)
+        assert (
+            webhooks.normalize_repo_url("git@other.host:Org/Repo.git")
+            == "other.host/Org/Repo"
+        )
+
+    def test_branch_deletion_is_ignored(self, team):
+        _prod(team, "erp")
+        payload = json.loads(_push_body("https://github.com/org/erp.git", "production"))
+        payload["deleted"] = True
+        assert not webhooks.match_productions(team, payload)
+
     def test_auto_update_disabled_not_matched(self, team):
-        self._prod(team, "erp", auto_update=False)
+        _prod(team, "erp", auto_update=False)
         payload = json.loads(_push_body("https://github.com/org/erp.git", "production"))
         assert webhooks.match_productions(team, payload) == []
 
     def test_other_branch_not_matched(self, team):
-        self._prod(team, "erp")
+        _prod(team, "erp")
         payload = json.loads(_push_body("https://github.com/org/erp.git", "dev"))
         assert webhooks.match_productions(team, payload) == []
 
     def test_other_repo_not_matched(self, team):
-        self._prod(team, "erp")
+        _prod(team, "erp")
         payload = json.loads(
             _push_body("https://github.com/org/other.git", "production")
         )
         assert webhooks.match_productions(team, payload) == []
 
     def test_ssh_url_in_payload_matches(self, team):
-        self._prod(team, "erp")
+        _prod(team, "erp")
         payload = {
             "ref": "refs/heads/production",
             "repository": {"ssh_url": "git@github.com:org/erp.git"},
@@ -114,7 +132,7 @@ class TestMatchProductions:
         assert webhooks.match_productions(team, payload) == ["erp"]
 
     def test_tag_push_ignored(self, team):
-        self._prod(team, "erp")
+        _prod(team, "erp")
         payload = {"ref": "refs/tags/v1.0", "repository": {"clone_url": "x"}}
         assert webhooks.match_productions(team, payload) == []
 
@@ -245,7 +263,10 @@ class TestDeployInBackground:
         webhooks._pending.clear()
 
     def _run(self, settings, team, locks, name="erp"):
-        webhooks._pending.add(f"{team.team_id}/{name}")
+        _prod(team, name)
+        webhooks._pending[f"{team.team_id}/{name}"] = webhooks._Target(
+            "github.com/org/erp", "production", ""
+        )
         webhooks._deploy_in_background(settings, team, locks, name)
 
     def test_completion_cannot_drop_next_workers_pending_slot(self, settings, team):
@@ -253,14 +274,16 @@ class TestDeployInBackground:
 
         def enqueue(*args, **kwargs):
             assert key not in webhooks._pending
-            webhooks._pending.add(key)
+            webhooks._pending[key] = webhooks._Target(
+                "github.com/org/erp", "production", ""
+            )
             return {"action": "none"}
 
         with patch(
             "oduflow.docker_ops.production_ops.update_production", side_effect=enqueue
         ):
             self._run(settings, team, LockManager())
-        assert webhooks._pending == {key}
+        assert set(webhooks._pending) == {key}
 
     def test_deploys_under_the_production_lock_and_releases_it(self, settings, team):
         locks = LockManager()
@@ -293,7 +316,7 @@ class TestDeployInBackground:
             self._run(settings, team, locks)
 
         assert seen["pending"] == set()
-        assert webhooks._pending == set()
+        assert not webhooks._pending
 
     def test_a_failing_deploy_does_not_escape_the_thread(self, settings, team):
         locks = LockManager()
@@ -305,7 +328,7 @@ class TestDeployInBackground:
         ):
             self._run(settings, team, locks)  # must not raise
 
-        assert webhooks._pending == set()
+        assert not webhooks._pending
         key = prod_lock_key(team.team_id, "erp")
         assert locks.acquire_env_blocking(key, 0.1) is True
         locks.release_env(key)
@@ -326,7 +349,7 @@ class TestDeployInBackground:
 
         update.assert_not_called()
         locks.release_env.assert_not_called()
-        assert webhooks._pending == set()
+        assert not webhooks._pending
         assert "gave up waiting" in caplog.text
         # The dropped deploy leaves a trace in the deploy history.
         from oduflow.docker_ops import production_ops
@@ -362,6 +385,72 @@ class TestDispatchPush:
         yield
         webhooks._pending.clear()
 
+    @pytest.mark.parametrize(
+        "change",
+        [
+            {"auto_update": False},
+            {"branch": "dev"},
+            {"repo_url": "https://github.com/org/new.git"},
+            {"created_at": "later"},
+        ],
+    )
+    def test_waiter_rechecks_current_configuration(self, settings, team, change):
+        locks = LockManager()
+        _prod(team, "erp")
+        push = json.loads(_push_body("https://github.com/org/erp.git", "production"))
+        with patch.object(webhooks.threading, "Thread"):
+            assert webhooks.dispatch_push(settings, team, locks, push) == ["erp"]
+        production_registry.update_production(team, "erp", change)
+        with patch("oduflow.docker_ops.production_ops.update_production") as update:
+            webhooks._deploy_in_background(settings, team, locks, "erp")
+        update.assert_not_called()
+        assert not webhooks._pending
+        assert not locks.active_operations()
+
+    def test_coalesced_push_on_new_branch_replaces_pending_target(self, settings, team):
+        locks = LockManager()
+        _prod(team, "erp")
+        push = json.loads(_push_body("https://github.com/org/erp.git", "production"))
+        with patch.object(webhooks.threading, "Thread") as thread:
+            assert webhooks.dispatch_push(settings, team, locks, push) == ["erp"]
+            production_registry.update_production(team, "erp", {"branch": "new"})
+            push["ref"] = "refs/heads/new"
+            assert webhooks.dispatch_push(settings, team, locks, push) == []
+            thread.assert_called_once()
+        with patch("oduflow.docker_ops.production_ops.update_production") as update:
+            webhooks._deploy_in_background(settings, team, locks, "erp")
+        update.assert_called_once_with(settings, team, "erp", trigger="webhook")
+        assert not webhooks._pending
+
+    def test_delayed_match_cannot_overwrite_newer_target(self, settings, team):
+        locks = LockManager()
+        _prod(team, "erp")
+        old = json.loads(_push_body("https://github.com/org/erp.git", "production"))
+        old_targets = webhooks._matching_targets(team, old)
+        production_registry.update_production(team, "erp", {"branch": "new"})
+        new = json.loads(_push_body("https://github.com/org/erp.git", "new"))
+        with patch.object(webhooks.threading, "Thread") as thread:
+            assert webhooks.dispatch_push(settings, team, locks, new) == ["erp"]
+            # The older request resumes after matching but before enqueueing.
+            with patch.object(webhooks, "_matching_targets", return_value=old_targets):
+                assert webhooks.dispatch_push(settings, team, locks, old) == []
+            thread.assert_called_once()
+        with patch("oduflow.docker_ops.production_ops.update_production") as update:
+            webhooks._deploy_in_background(settings, team, locks, "erp")
+        update.assert_called_once_with(settings, team, "erp", trigger="webhook")
+        assert not webhooks._pending
+
+    def test_failed_worker_start_releases_slot_for_retry(self, settings, team):
+        locks = LockManager()
+        _prod(team, "erp")
+        push = json.loads(_push_body("https://github.com/org/erp.git", "production"))
+        with patch.object(webhooks.threading, "Thread") as thread:
+            thread.return_value.start.side_effect = [RuntimeError("busy"), None]
+            with pytest.raises(RuntimeError, match="busy"):
+                webhooks.dispatch_push(settings, team, locks, push)
+            assert not webhooks._pending
+            assert webhooks.dispatch_push(settings, team, locks, push) == ["erp"]
+
     def test_nothing_matching_queues_nothing(self, settings, team):
         with patch.object(webhooks, "_deploy_in_background") as worker:
             queued = webhooks.dispatch_push(
@@ -370,7 +459,7 @@ class TestDispatchPush:
 
         assert queued == []
         worker.assert_not_called()
-        assert webhooks._pending == set()
+        assert not webhooks._pending
 
 
 class TestSignatureScheme:
