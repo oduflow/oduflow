@@ -92,13 +92,18 @@ def read_tenant_file(path: str, root: str) -> str:
                 f"'{shown}' resolves outside the repository; a link out of the "
                 "checkout is not followed."
             )
-        if info.st_size > MAX_TENANT_FILE_BYTES:
-            raise TenantPathError(
-                f"'{shown}' is larger than "
-                f"{MAX_TENANT_FILE_BYTES // (1024 * 1024)} MiB."
-            )
-        with os.fdopen(os.dup(fd), encoding="utf-8", errors="replace") as handle:
-            return handle.read()
+        # Reject large files up front, but the tenant can still append after
+        # fstat. Read one extra byte to distinguish an exact fit from overflow.
+        if info.st_size <= MAX_TENANT_FILE_BYTES:
+            with os.fdopen(fd, "rb", closefd=False) as handle:
+                data = handle.read(MAX_TENANT_FILE_BYTES + 1)
+            if len(data) <= MAX_TENANT_FILE_BYTES:
+                # Preserve text mode's UTF-8 replacement and universal newlines.
+                text = data.decode("utf-8", errors="replace")
+                return text.replace("\r\n", "\n").replace("\r", "\n")
+        raise TenantPathError(
+            f"'{shown}' is larger than {MAX_TENANT_FILE_BYTES // (1024 * 1024)} MiB."
+        )
     finally:
         os.close(fd)
 

@@ -420,16 +420,14 @@ class TestReadTenantFile:
 
         assert read_tenant_file(str(link), str(repo)) == "DELETE FROM res_partner;\n"
 
-    def test_a_plain_file_is_read(self, tmp_path):
+    def test_a_plain_file_is_read_as_text(self, tmp_path):
         from oduflow.fsutil import read_tenant_file
 
         repo, _ = _checkout(tmp_path)
-        (repo / ".oduflow" / "apt_packages.txt").write_text("poppler-utils\n")
+        path = repo / ".oduflow" / "apt_packages.txt"
+        path.write_bytes(b"# \xff\r\npoppler-utils\r")
 
-        assert (
-            read_tenant_file(str(repo / ".oduflow" / "apt_packages.txt"), str(repo))
-            == "poppler-utils\n"
-        )
+        assert read_tenant_file(str(path), str(repo)) == "# \ufffd\npoppler-utils\n"
 
     @pytest.mark.parametrize("kind", ["fifo", "directory", "device"])
     def test_only_a_regular_file_is_read(self, tmp_path, kind):
@@ -467,6 +465,24 @@ class TestReadTenantFile:
         with pytest.raises(TenantPathError, match="larger than"):
             read_tenant_file(str(path), str(repo))
 
+    def test_growth_after_fstat_is_checked_in_bytes(self, tmp_path, monkeypatch):
+        from oduflow import fsutil
+
+        repo, _ = _checkout(tmp_path)
+        path = repo / ".oduflow" / "odoo.conf"
+        monkeypatch.setattr(fsutil, "MAX_TENANT_FILE_BYTES", 4)
+        path.write_bytes("éé".encode())
+        before_growth = path.stat()
+        assert fsutil.read_tenant_file(str(path), str(repo)) == "éé"
+
+        # Simulate growth between fstat and read. Three characters take five bytes.
+        path.write_bytes("éé!".encode())
+        with (
+            patch("oduflow.fsutil.os.fstat", return_value=before_growth),
+            pytest.raises(fsutil.TenantPathError, match="larger than"),
+        ):
+            fsutil.read_tenant_file(str(path), str(repo))
+
     def test_the_refusal_names_the_path_inside_the_checkout_only(self, tmp_path):
         """The message is shown (TenantPathError is a FlowError), so it must
         not carry the host's workspace layout."""
@@ -501,11 +517,24 @@ class TestAptPackagesFile:
         assert SECRET not in log
         container.exec_run.assert_not_called()
 
-    def test_a_line_that_is_not_a_package_name_is_refused(self, tmp_path):
-        """Every line lands on the apt-get command line."""
+    def test_multiple_packages_per_line(self, tmp_path):
         repo, _ = _checkout(tmp_path)
         (repo / ".oduflow" / "apt_packages.txt").write_text(
-            "poppler-utils\n-o APT::Get::AllowUnauthenticated=true\n"
+            "  # build dependencies\nlibpq-dev build-essential\n\n git\tlibc6:i386\n"
+        )
+
+        log, container = self._install(repo)
+
+        packages = "libpq-dev build-essential git libc6:i386"
+        assert log == f"[APT] Installed: {packages}"
+        assert container.exec_run.call_args_list[-1].args[0] == (
+            f"apt-get install -y {packages}"
+        )
+
+    def test_an_option_among_package_names_is_refused(self, tmp_path):
+        repo, _ = _checkout(tmp_path)
+        (repo / ".oduflow" / "apt_packages.txt").write_text(
+            "poppler-utils\nlibpq-dev -o APT::Get::AllowUnauthenticated=true\n"
         )
 
         log, container = self._install(repo)
