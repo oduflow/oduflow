@@ -77,6 +77,37 @@ def test_safe_urlopen_rejects_redirect_without_forwarding_body():
         assert connection._create_connection is url_safety._connect_checked
 
 
+def test_safe_urlopen_reads_body_from_keep_alive_server():
+    import threading
+    import urllib.request
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from oduflow import url_safety
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self):
+            body = b'{"result": ["db"]}'
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        request = urllib.request.Request(f"http://127.0.0.1:{server.server_port}/")
+        with url_safety.safe_urlopen(request, timeout=5, trusted_origin=True) as resp:
+            assert resp.read() == b'{"result": ["db"]}'
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 def test_checked_connection_revalidates_all_resolved_addresses_before_dialling():
     import socket
     from unittest.mock import patch

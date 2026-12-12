@@ -23,6 +23,8 @@ from oduflow.errors import BusyError, FlowError
 T = TypeVar("T")
 logger = logging.getLogger("oduflow")
 MAX_BYTES = 10_000_000
+# The 5 seconds of timeout -k plus slack for exec start and stream drain.
+_GRACE = 15
 # An SDK call can outlive a disconnected peer. Keep its slot until it exits.
 _slots = threading.BoundedSemaphore(40)
 # A deadline releases the caller, but the SDK worker owns its team's I/O
@@ -68,15 +70,30 @@ def with_deadline(fn: Callable[[], T], seconds: float) -> T:
 
 
 def collect(
-    chunks: Iterable[Any], *, demux: bool = False, limit: int = MAX_BYTES
+    chunks: Iterable[Any],
+    *,
+    demux: bool = False,
+    limit: int = MAX_BYTES,
+    keep_tail: bool = False,
 ) -> Any:
-    """Stop reading at the cap. Never pass partial structured output as valid."""
+    """Stop reading at the cap. Never pass partial structured output as valid.
+
+    keep_tail is for logs of work that must run to completion, such as an
+    Odoo upgrade: keep reading and return the last *limit* bytes instead.
+    """
     buffers = [bytearray(), bytearray()]
     remaining = limit
+    truncated = False
     try:
         for chunk in chunks:
             for index, part in enumerate(chunk if demux else (chunk,)):
                 if not part:
+                    continue
+                if keep_tail and not demux:
+                    buffers[0].extend(part)
+                    if len(buffers[0]) > limit:
+                        del buffers[0][: len(buffers[0]) - limit]
+                        truncated = True
                     continue
                 remaining -= len(part)
                 if remaining < 0:
@@ -90,6 +107,8 @@ def collect(
             # Some transports do not support explicit stream cancellation.
             with suppress(Exception):
                 close()
+    if truncated:
+        return b"[earlier output truncated]\n" + bytes(buffers[0])
     return (bytes(buffers[0]), bytes(buffers[1])) if demux else bytes(buffers[0])
 
 
@@ -152,6 +171,7 @@ def execute(
     limit: int = MAX_BYTES,
     demux: bool = False,
     shellless: bool = False,
+    keep_tail: bool = False,
     **kwargs: Any,
 ) -> tuple[int, Any]:
     """Limit the process inside Docker, then verify exit even on read failure."""
@@ -185,10 +205,12 @@ def execute(
             stream = api.exec_start(created, stream=True, demux=demux)
         finally:
             starting.clear()
-        return collect(stream, demux=demux, limit=limit)
+        return collect(stream, demux=demux, limit=limit, keep_tail=keep_tail)
 
     try:
-        data = with_deadline(run, seconds)
+        # The in-container timeout fires first, so the caller gets its output
+        # and exit status. The outer deadline only covers a stuck daemon.
+        data = with_deadline(run, seconds + _GRACE)
     finally:
         with gate:
             cancelled = True

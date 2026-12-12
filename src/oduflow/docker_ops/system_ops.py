@@ -4534,13 +4534,16 @@ def reconcile_prod_workloads(client: DockerClient, settings: Settings) -> None:
     development tier from starting.
 
     Remember exactly which applications were running before disablement.
-    A stopped PostgreSQL container alone does not imply a switch transition.
+    A stopped PostgreSQL container alone does not imply a switch transition,
+    except on an install disabled before this record existed.
     """
     resume_path = pathlib.Path(settings.base_data_dir) / ".prod-resume.json"
     try:
         resume = set(json.loads(resume_path.read_text())["containers"])
+        recorded = True
     except FileNotFoundError:
         resume = set()
+        recorded = False
 
     label_filters = [
         f"{settings.managed_label}=true",
@@ -4558,10 +4561,18 @@ def reconcile_prod_workloads(client: DockerClient, settings: Settings) -> None:
                 if decided:
                     wal_monitor.enforce_stop(client, settings, guard)
                 return
+        # Older releases left no record and stopped PostgreSQL last when
+        # disabling, so they resumed every production. Do that once.
+        legacy_resume = not recorded and not _prod_pg_running(client, settings)
         ensure_prod_infra(client, settings)
-        if not resume:
+        if not resume and not legacy_resume:
+            if not recorded:
+                atomic_write_private_json(str(resume_path), {"containers": []})
             return
         containers = client.containers.list(all=True, filters={"label": label_filters})
+        names = {c.name for c in containers} - {settings.prod_db_container}
+        resume = names if legacy_resume else resume & names
+        atomic_write_private_json(str(resume_path), {"containers": sorted(resume)})
         for container in sorted(containers, key=lambda item: item.name):
             if container.name not in resume:
                 continue
@@ -4585,8 +4596,7 @@ def reconcile_prod_workloads(client: DockerClient, settings: Settings) -> None:
         for c in containers
         if c.status == "running" and c.name != settings.prod_db_container
     )
-    if resume:
-        atomic_write_private_json(str(resume_path), {"containers": sorted(resume)})
+    atomic_write_private_json(str(resume_path), {"containers": sorted(resume)})
     # PostgreSQL is deliberately last so applications cannot keep writing while
     # the shared production database is being stopped.
     containers.sort(key=lambda item: item.name == settings.prod_db_container)

@@ -212,7 +212,11 @@ def run_environment_tests(
         },
     )
     exit_code, output = execute(
-        container, cmd, seconds=3610, environment={"PGPASSWORD": creds["pg_password"]}
+        container,
+        cmd,
+        seconds=3610,
+        keep_tail=True,
+        environment={"PGPASSWORD": creds["pg_password"]},
     )
 
     if isinstance(output, bytes):
@@ -342,7 +346,7 @@ def _run_odoo_module_command(
         action,
         extra={"env_name": env_name, "modules": modules_str},
     )
-    exit_code, output = execute(container, cmd, seconds=3610)
+    exit_code, output = execute(container, cmd, seconds=3610, keep_tail=True)
     output_str = (
         output.decode("utf-8", errors="replace")
         if isinstance(output, bytes)
@@ -1231,6 +1235,7 @@ def run_odoo_shell(
         exit_code, output = execute(
             container,
             ["sh", "-c", cmd],
+            seconds=3600,
             user="odoo",
             environment={"PGPASSWORD": creds["pg_password"]},
         )
@@ -1926,7 +1931,7 @@ def _export_po(
         "Exporting translations",
         extra={"module_name": module, "lang": lang or "template"},
     )
-    export_code, export_output = execute(container, cmd, **kwargs)
+    export_code, export_output = execute(container, cmd, seconds=3600, **kwargs)
     try:
         if export_code != 0:
             raise ExternalCommandError(label, export_code, _decode(export_output))

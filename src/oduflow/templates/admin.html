@@ -1399,7 +1399,8 @@ function drawCluster(main) {
   if (CLUSTER.result) {
     result = '<p class="field-note">Cluster restored to <span class="mono">' + esc(CLUSTER.result.target_time) + '</span>. ' +
       'The previous data directory is kept inside the volume as <span class="mono">' + esc(CLUSTER.result.displaced_data_dir) + '</span> — remove it manually after verifying. ' +
-      'Restarted productions: <span class="mono">' + esc((CLUSTER.result.restarted || []).join(', ') || 'none') + '</span>.</p>';
+      'Restarted productions: <span class="mono">' + esc((CLUSTER.result.restarted || []).join(', ') || 'none') + '</span>.</p>' +
+      pitrProblems(CLUSTER.result);
   }
 
   var pitrControls = CLUSTER.pitrBusy
@@ -1462,8 +1463,22 @@ async function runPitr() {
   }
   CLUSTER.result = data;
   CLUSTER.pitrTarget = '';
-  showToast('Cluster restored to ' + data.target_time);
+  var problems = (data.failed || []).length + (data.unhealthy || []).length;
+  showToast('Cluster restored to ' + data.target_time +
+    (problems ? ', but ' + problems + ' production(s) need attention' : ''), problems > 0);
   if (SECTION === 'cluster') renderCluster(document.getElementById('panel'));
+}
+
+// Productions that did not come back after a cluster restore.
+function pitrProblems(result) {
+  var html = '';
+  if ((result.failed || []).length) {
+    html += '<p class="field-note">Failed to start: <span class="mono">' + esc(result.failed.join(', ')) + '</span>.</p>';
+  }
+  if ((result.unhealthy || []).length) {
+    html += '<p class="field-note">Started but failed the health check: <span class="mono">' + esc(result.unhealthy.join(', ')) + '</span>.</p>';
+  }
+  return html;
 }
 
 // ── review & save ──────────────────────────────────────────────────────────
@@ -1595,6 +1610,11 @@ async function restartServer() {
         closeModal('restart-modal');
         showToast('Server restarted with the saved config');
         loadState();
+        return;
+      }
+      // api() reports an unreachable server as a result without a status.
+      if (!d.ok && (d._status === undefined || [502, 504, 524].includes(d._status))) {
+        status.innerHTML = '<span class="spinner"></span> Starting up… ' + secs + 's';
         return;
       }
       status.innerHTML = '<span class="spinner"></span> Waiting for the server to stop… ' + secs + 's';

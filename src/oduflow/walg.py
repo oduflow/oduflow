@@ -701,6 +701,12 @@ def _parse_walg_time(value: str) -> _dt.datetime | None:
     # Pad a bare "+00"/"-05" offset to "+00:00" (fromisoformat needs minutes).
     if re.search(r"[+-]\d{2}$", s):
         s = s + ":00"
+    # WAL-G trims trailing zeros from fractions; Python 3.10 needs 3 or 6 digits.
+    s = re.sub(
+        r"\.(\d+)(?=[+-]\d{2}:\d{2}$|$)",
+        lambda m: "." + m.group(1)[:6].ljust(6, "0"),
+        s,
+    )
     try:
         parsed = _dt.datetime.fromisoformat(s)
     except ValueError:
@@ -822,10 +828,17 @@ def _select_pitr_base_backup(
     while timeline in timelines:
         row = timelines[timeline]
         fork = row["switch_point_lsn"]
-        if row.get("status") != "OK" or fork >= upper:
+        if row.get("status") != "OK":
             raise PrerequisiteNotMetError(
                 "Incomplete WAL or inconsistent timeline history."
             )
+        if fork >= upper:
+            # PostgreSQL records the recovery target timeline as the parent,
+            # even when recovery stopped before that timeline began (a second
+            # PITR to an earlier time). No WAL of this timeline is on the
+            # path, so continue with its parent under the same bound.
+            timeline = row["parent_id"]
+            continue
         candidates = []
         for backup in row.get("backups", []):
             name = backup.get("backup_name")

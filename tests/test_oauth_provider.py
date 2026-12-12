@@ -523,7 +523,7 @@ class TestOduflowOAuthProvider:
         assert "/revoke" in paths
 
     def test_authorize_prunes_expired_and_limits_pending_codes(self):
-        from mcp.server.auth.provider import AuthorizationParams, AuthorizeError
+        from mcp.server.auth.provider import AuthorizationParams
         from pydantic import AnyUrl
 
         provider = OduflowOAuthProvider(_settings())
@@ -537,16 +537,22 @@ class TestOduflowOAuthProvider:
         )
         _run(provider.authorize(client, params))
         first = next(iter(provider.auth_codes.values()))
-        provider.auth_codes = {str(i): first for i in range(128)}
-        with pytest.raises(AuthorizeError):
-            _run(provider.authorize(client, params))
+        provider.auth_codes = {
+            str(i): first.model_copy(update={"expires_at": first.expires_at + i})
+            for i in range(128)
+        }
+        # Anyone can request codes, so a flood evicts the oldest instead of
+        # locking the team out.
+        _run(provider.authorize(client, params))
         assert len(provider.auth_codes) == 128
+        assert "0" not in provider.auth_codes and "127" in provider.auth_codes
         other = _run(provider.get_client("team_2"))
         _run(provider.authorize(other, params))
         assert len(provider.auth_codes) == 129
-        first.expires_at = 0
+        for pending in provider.auth_codes.values():
+            pending.expires_at = 0
         _run(provider.authorize(client, params))
-        assert len(provider.auth_codes) == 2
+        assert len(provider.auth_codes) == 1
 
     def test_authorize_rejects_head_without_issuing_code(self):
         from starlette.applications import Starlette

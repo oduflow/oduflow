@@ -140,7 +140,12 @@ class TestProductionWorkloadReconciliation:
             teams=settings.teams,
         )
         client = MagicMock()
-        # PostgreSQL status alone never signals a re-enable.
+        # Once recorded, PostgreSQL status alone never signals a re-enable.
+        client.containers.get.return_value = _container(
+            settings.prod_db_container, status="running"
+        )
+        with patch.object(system_ops, "ensure_prod_infra"):
+            system_ops.reconcile_prod_workloads(client, settings)
         client.containers.get.return_value = _container(
             settings.prod_db_container, status=postgres_status
         )
@@ -150,6 +155,24 @@ class TestProductionWorkloadReconciliation:
 
         ensure.assert_called_once()
         client.containers.list.assert_not_called()
+
+    def test_install_disabled_by_an_older_release_resumes_all_once(self, settings):
+        from dataclasses import replace
+
+        settings = replace(settings, prod_enabled=True)
+        app = _container("oduflow-1-prod-a-odoo", status="exited")
+        postgres = _container(settings.prod_db_container, status="exited")
+        client = MagicMock()
+        client.containers.get.return_value = postgres
+        client.containers.list.return_value = [postgres, app]
+
+        with patch.object(system_ops, "ensure_prod_infra"):
+            system_ops.reconcile_prod_workloads(client, settings)
+            app.start.assert_called_once()
+            postgres.start.assert_not_called()
+            # A later stop and restart is an ordinary manual stop.
+            system_ops.reconcile_prod_workloads(client, settings)
+        app.start.assert_called_once()
 
 
 class TestLazyProvisioning:

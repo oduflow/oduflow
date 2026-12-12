@@ -325,6 +325,7 @@ def _env_restore_patches(*, container=None, source_env=None, copy_result=None):
                 backup_ops.production_registry, "get_production", return_value={}
             ),
             patch.object(backup_ops.production_registry, "update_production"),
+            patch.object(backup_ops.production_registry, "set_nested"),
             patch.object(backup_ops, "database_uses_vector", return_value=False),
             patch.object(backup_ops, "get_client", return_value=client),
             patch.object(production_ops, "_source_env_info", return_value=source_env),
@@ -358,10 +359,15 @@ def test_env_restore_swaps_staged_pair_without_backup_config(tmp_path):
         for patcher in patches:
             stack.enter_context(patcher)
         sql = stack.enter_context(patch.object(backup_ops, "_exec_sql"))
+        nested = stack.enter_context(
+            patch.object(backup_ops.production_registry, "set_nested")
+        )
         result = backup_ops.restore_production_from_environment(
             settings, team, "erp", "feature-x"
         )
 
+    # A restored (possibly empty) filestore must not trip the empty-mount guard.
+    nested.assert_called_once_with(team, "erp", "backup", {"last_filestore_files": 0})
     statements = [call.args[2] for call in sql.call_args_list]
     # The scoped role takes ownership after extension provisioning.
     assert [

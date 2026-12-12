@@ -159,9 +159,19 @@ def test_sdk_stream_limit_and_demux():
     with pytest.raises(FlowError, match="exceeds"):
         bounded.execute(container, ["test"], limit=4)
     stream.close.assert_called_once()
+    # Long Odoo runs keep their final lines and real exit status.
+    api.exec_start.return_value = iter([b"abc", b"de", b"fgh"])
+    assert bounded.execute(container, ["test"], limit=4, keep_tail=True) == (
+        9,
+        b"[earlier output truncated]\nefgh",
+    )
 
 
-def test_exec_deadline_holds_environment_until_docker_confirms_exit(tmp_path):
+def test_exec_deadline_holds_environment_until_docker_confirms_exit(
+    tmp_path, monkeypatch
+):
+    # Simulate a daemon that never ends the stream.
+    monkeypatch.setattr(bounded, "_GRACE", 0)
     client = MagicMock()
     container = Container(attrs={"Id": "id"}, client=client)
     api = client.api
@@ -205,7 +215,9 @@ def test_exec_deadline_holds_environment_until_docker_confirms_exit(tmp_path):
         finish.set()
 
 
-def test_exec_create_finishing_after_deadline_never_starts_command():
+def test_exec_create_finishing_after_deadline_never_starts_command(monkeypatch):
+    # Simulate a daemon that never ends the stream.
+    monkeypatch.setattr(bounded, "_GRACE", 0)
     client = MagicMock()
     container = Container(attrs={"Id": "id"}, client=client)
     api = client.api
@@ -232,7 +244,9 @@ def test_exec_create_finishing_after_deadline_never_starts_command():
     api.exec_inspect.assert_not_called()
 
 
-def test_unstarted_exec_is_not_mistaken_for_a_finished_one():
+def test_unstarted_exec_is_not_mistaken_for_a_finished_one(monkeypatch):
+    # Simulate a daemon that never ends the stream.
+    monkeypatch.setattr(bounded, "_GRACE", 0)
     client = MagicMock()
     container = Container(attrs={"Id": "id"}, client=client)
     api = client.api
@@ -306,9 +320,9 @@ def test_exec_timeout_stops_writers_before_unlock(image, tmp_path):
             """sh -c 'trap "" TERM; sleep 2; touch /tmp/child' & """
             "sleep 2; touch /tmp/parent; wait"
         )
-        with pytest.raises(FlowError, match="exceeded"):
-            with LockManager(str(tmp_path)).env_lock("app", "team"):
-                bounded.execute(container, ["sh", "-c", command], seconds=1)
+        with LockManager(str(tmp_path)).env_lock("app", "team"):
+            code, _ = bounded.execute(container, ["sh", "-c", command], seconds=1)
+        assert code in (124, 137, 143)
         with LockManager(str(tmp_path)).env_lock("app", "team"):
             container.reload()
             assert not container.attrs["ExecIDs"]

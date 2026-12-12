@@ -146,8 +146,15 @@ def safe_urlopen(
             headers={**dict(req.header_items()), "Connection": "close"},
         )
         response = connection.getresponse()
-    finally:
+    except BaseException:
         connection.close()
+        raise
+    # Hand the socket to the response, as http.client does for a reply with
+    # Connection: close. Closing the connection would also close the reply
+    # of a server that keeps the connection alive, so its body reads empty.
+    sock, connection.sock = connection.sock, None
+    if sock is not None:
+        sock.close()
     if not 200 <= response.status < 300:
         raise urllib.error.HTTPError(
             req.full_url, response.status, response.reason, response.headers, response

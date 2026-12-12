@@ -88,7 +88,8 @@ if [[ -f "$config" ]]; then
 else
     printf '{}'
 fi | jq --arg url "$MCP_URL" '
-    .mcpServers = ((.mcpServers // {}) | del(.oduflow, .development)
+    .mcpServers = ((if (.mcpServers | type) == "object" then .mcpServers else {} end)
+        | del(.oduflow, .development)
         | .agent_browser = {type: "stdio", command: "agent-browser", args: ["mcp", "--tools", "all"]}
         | if $url == "" then . else
             .development = {type: "http", url: $url, headers: {Authorization: "Bearer ${ODUFLOW_MCP_TOKEN}"}} end)

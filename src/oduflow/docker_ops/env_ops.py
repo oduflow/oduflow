@@ -2085,7 +2085,7 @@ def _upgrade_template_modules(
     upgrade_cmd = (
         f"/entrypoint.sh odoo -d {env_db} -u {modules_str} --stop-after-init --no-http"
     )
-    exit_code, output = execute(container, upgrade_cmd, seconds=3610)
+    exit_code, output = execute(container, upgrade_cmd, seconds=3610, keep_tail=True)
     output_str = _decode_exec_output(output)
     if exit_code != 0:
         logger.error(
@@ -2139,7 +2139,7 @@ def _auto_install_modules(
     install_cmd = (
         f"/entrypoint.sh odoo -d {env_db} -i {modules_str} --stop-after-init --no-http"
     )
-    exit_code, output = execute(container, install_cmd, seconds=3610)
+    exit_code, output = execute(container, install_cmd, seconds=3610, keep_tail=True)
     output_str = _decode_exec_output(output)
     if exit_code != 0:
         logger.error(

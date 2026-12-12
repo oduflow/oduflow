@@ -839,8 +839,15 @@ def restore_production(
     if was_running:
         healthy = production_ops.wait_production_healthy(client, settings, team, name)
         production_registry.update_production(team, name, {"unhealthy": not healthy})
+    # The restored filestore is the new baseline for the empty-mount guard.
     production_registry.set_nested(
-        team, name, "backup", {"last_restore_id": snapshot_id}
+        team,
+        name,
+        "backup",
+        {
+            "last_restore_id": snapshot_id,
+            "last_filestore_files": (manifest.get("filestore") or {}).get("files", 0),
+        },
     )
 
     warning = ""
@@ -1038,6 +1045,8 @@ def restore_production_from_environment(
     if was_running:
         healthy = production_ops.wait_production_healthy(client, settings, team, name)
         production_registry.update_production(team, name, {"unhealthy": not healthy})
+    # The next snapshot sets a new baseline for the empty-mount guard.
+    production_registry.set_nested(team, name, "backup", {"last_filestore_files": 0})
 
     if str(source_env.get("template", "")).startswith(PRODUCTION_TEMPLATE_PREFIX):
         notes.append(

@@ -392,6 +392,18 @@ class TestParseWalgTime:
         dt = walg._parse_walg_time("2026-08-01T12:00:00")
         assert dt is not None and dt.utcoffset().total_seconds() == 0
 
+    @pytest.mark.parametrize(
+        "value,micro",
+        [
+            ("2026-08-29T03:30:00.1234Z", 123400),
+            ("2026-08-29T03:30:00.5+02:00", 500000),
+            ("2026-08-29 03:30:00.123456789+00", 123456),
+        ],
+    )
+    def test_trimmed_and_long_fractions(self, value, micro):
+        dt = walg._parse_walg_time(value)
+        assert dt is not None and dt.microsecond == micro
+
     def test_empty_or_garbage_is_none(self):
         assert walg._parse_walg_time("") is None
         assert walg._parse_walg_time("not-a-time") is None
@@ -477,6 +489,29 @@ class TestSelectPitrBaseBackup:
             self._choose(tmp_path, lines)
         with pytest.raises(PrerequisiteNotMetError, match="No base backup"):
             self._choose(tmp_path, lines, live="00000004")
+
+    def test_repeated_pitr_to_an_earlier_time_skips_the_abandoned_timeline(
+        self, tmp_path
+    ):
+        # Restoring TL2 to a time before its fork records TL2 as TL3's
+        # parent with a switch point below TL2's own fork from TL1.
+        old = self._base(1, 21, 50)
+        abandoned = self._base(2, 27, 150)
+        current = self._base(3, 29, 90)
+        lines = [
+            self._line(1, old),
+            self._line(2, abandoned, parent=1, fork=100),
+            self._line(3, current, parent=2, fork=80),
+        ]
+        assert self._choose(tmp_path, lines, live="00000003") == (
+            current["backup_name"],
+            3,
+        )
+        for target in ("2026-08-22 00:00:00+00", "2026-08-28 00:00:00+00"):
+            assert self._choose(tmp_path, lines, target, live="00000003") == (
+                old["backup_name"],
+                3,
+            )
 
     def test_newer_bases_and_invalid_times_are_never_selected(self, tmp_path):
         bases = [

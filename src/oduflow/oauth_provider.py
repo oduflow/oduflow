@@ -46,7 +46,6 @@ from mcp.server.auth.provider import (
 from mcp.server.auth.provider import (
     AuthorizationCode,
     AuthorizationParams,
-    AuthorizeError,
     RefreshToken,
 )
 from mcp.server.auth.routes import build_metadata, cors_middleware
@@ -727,17 +726,25 @@ class OduflowOAuthProvider(InMemoryOAuthProvider):
     ) -> str:
         # FastMCP retains even expired codes until they are explicitly looked up.
         now = time.time()
-        count = 0
         for key, code in list(self.auth_codes.items()):
             if code.expires_at <= now:
                 self.auth_codes.pop(key, None)
-            elif code.client_id == client.client_id:
-                count += 1
-        if count >= 128 or len(self.auth_codes) >= 4096:
-            raise AuthorizeError(
-                error="temporarily_unavailable",
-                error_description="Too many pending authorizations. Try again later.",
-            )
+
+        # Authorization needs no credentials, so evict the oldest pending
+        # codes instead of refusing: a flood must not lock out real clients.
+        def oldest(keys: list[str], keep: int) -> list[str]:
+            keys.sort(key=lambda key: self.auth_codes[key].expires_at)
+            return keys[: max(0, len(keys) - keep)]
+
+        mine = [
+            key
+            for key, code in self.auth_codes.items()
+            if code.client_id == client.client_id
+        ]
+        for key in oldest(mine, 127):
+            self.auth_codes.pop(key)
+        for key in oldest(list(self.auth_codes), 4095):
+            self.auth_codes.pop(key)
         return await super().authorize(client, params)
 
     async def exchange_authorization_code(

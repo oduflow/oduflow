@@ -181,7 +181,10 @@ fi
             if content_start_idx >= 0
             else ""
         )
-        if len(content.encode()) > max_bytes:
+        # Measure the bytes read: each invalid byte decodes to 3 UTF-8 bytes.
+        data = output if isinstance(output, bytes) else raw.encode()
+        marker = data.find(b"CONTENT_START\n")
+        if marker >= 0 and len(data) - marker - len(b"CONTENT_START\n") > max_bytes:
             return {
                 "error": f"Requested range exceeds {max_bytes} bytes. Select fewer lines."
             }

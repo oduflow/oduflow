@@ -95,6 +95,17 @@ class TestReadFileInVolume:
         assert "hello world" in result["output"]
         assert result["size"] == 42
 
+    def test_non_utf8_file_is_measured_in_bytes_read(self, mock_docker_client):
+        mock_docker_client.containers.create.return_value.logs.return_value = (
+            b"TYPE:FILE\nSIZE:8\nCONTENT_START\n" + "Привет\n".encode("cp1251")
+        )
+
+        result = volume_file_ops.read_file_in_volume(
+            TEST_SETTINGS, TEST_TEAM, "mydata", "file.txt", max_bytes=10
+        )
+
+        assert result["type"] == "file"
+
     def test_read_directory(self, mock_docker_client):
         mock_docker_client.containers.create.return_value.logs.return_value = (
             b"TYPE:DIR\ntotal 4\ndrwxr-xr-x 2 root root 4096 data\n"
