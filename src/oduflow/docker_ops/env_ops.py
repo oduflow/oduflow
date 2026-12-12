@@ -1554,11 +1554,9 @@ def _reconcile_team_overlays(
 
 
 # A Debian package name, optionally architecture-qualified (``libc6:i386``)
-# and pinned to a version or a release. Every
-# line of .oduflow/apt_packages.txt lands on the apt-get command line, so a
-# line that is not a package name — "-o APT::Get::AllowUnauthenticated=true",
-# or a whitespace-separated dump of some other file — must not be passed as
-# one.
+# and pinned to a version or a release. Each whitespace-separated package
+# in .oduflow/apt_packages.txt becomes an apt-get argument, so validate
+# each one to keep options out of the command line.
 _APT_PACKAGE_RE = re.compile(
     r"^[a-z0-9][a-z0-9+.-]*(:[a-z0-9][a-z0-9-]*)?"
     r"(=[A-Za-z0-9.+:~-]+|/[a-z0-9.-]+)?$"
@@ -1640,9 +1638,10 @@ def _install_apt_packages(container: Any, repo_path: str) -> str:
         return warning
 
     packages = [
-        line.strip()
+        package
         for line in content.splitlines()
-        if line.strip() and not line.startswith("#")
+        if not line.lstrip().startswith("#")
+        for package in line.split()
     ]
     if not packages:
         return ""
