@@ -55,7 +55,10 @@ def _read(path: Path) -> dict[str, Any]:
 def env_policy(team: TeamSettings, name: str) -> dict[str, Any]:
     path = Path(get_workspace_path(name, team.workspaces_dir)) / ".template-sync.json"
     try:
-        return _read(path)
+        policy = _read(path)
+        if "auto_refresh" in policy and type(policy["auto_refresh"]) is not bool:
+            raise ValueError("auto_refresh must be a boolean")
+        return policy
     except (OSError, ValueError, PrerequisiteNotMetError) as exc:
         # Fail safe: an unreadable opt-in never authorizes a reset, and one
         # broken workspace must not break listing the whole team.
@@ -362,6 +365,9 @@ def _transfer(team: TeamSettings, config: dict[str, Any], inbox: Path) -> str:
         [
             "rsync",
             "-rt",
+            # Size and mtime can survive a backup rotation. Compare content
+            # before reusing a local dump or READY file from a previous run.
+            "--checksum",
             "--delete",
             "--protect-args",
             "--no-links",
@@ -496,6 +502,7 @@ def _publish(
         settings,
         team,
         source=str(job_dir(team, name) / "inbox"),
+        local_snapshot=snapshot,
         template_name=name,
         overwrite=True,
     )
@@ -509,8 +516,9 @@ def _publish(
     skipped: list[str] = []
     for env in env_ops.list_environments(settings, team):
         env_name = env["env_name"]
-        if env.get("template_name") != name or not env_policy(team, env_name).get(
-            "auto_refresh"
+        if (
+            env.get("template_name") != name
+            or env_policy(team, env_name).get("auto_refresh") is not True
         ):
             continue
         if env_ops.is_protected(settings, team, env_name):

@@ -231,7 +231,10 @@ and the stored secret already filled in.
 How it behaves, in the order it matters at scale:
 
 - **Parallel + resumable.** Filestore files download on several connections;
-  an interrupted import re-run skips everything already staged. Nothing
+  a retry reuses completed files staged by the same import method. S3 ZIP,
+  S3 prefix, local and Odoo.sh transfers have separate staging directories.
+  After upgrading from shared staging, restart any interrupted transfer.
+  Old partial files remain on disk but are ignored. Nothing
   touches the live template until the staged copy is complete — the final
   swap happens under the standard overlay remount, so live environments keep
   their filestore changes.
@@ -373,8 +376,10 @@ The client is responsible for producing a consistent dump and filestore.
 Publish `READY` last, containing 1–256 ASCII letters/digits or `_ . : -`.
 Do not change the published directory while it is being fetched. Publish a
 new unique ID for every backup. The worker verifies the ID before and after
-rsync and in the downloaded copy, then imports from its local inbox. Failed
-or changing transfers never reach the live template. Symlinks are not copied.
+rsync and in the downloaded copy, then imports from its local inbox. A new
+ID forces a database reload even when dump size and modification time match.
+Rsync compares checksums, so both hosts read unchanged files during the scan.
+Failed or changing transfers never reach the live template. Symlinks are not copied.
 No remote dump commands are executed by Oduflow.
 
 The worker runs `rsync → import → optional environment refresh`, writes

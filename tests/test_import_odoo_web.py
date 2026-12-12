@@ -1127,6 +1127,23 @@ def test_corrupt_chunk_is_not_marked_complete(tmp_path):
     assert st["progress"]["filestore_chunks"] == ["ab"]
 
 
+def test_failed_tar_with_valid_archive_is_not_staged_until_retry(tmp_path):
+    client, _s, team = _client(tmp_path)
+    token, _ = _mint(client, "zipfit")
+    hdr = {"Authorization": f"Bearer {token}"}
+    url = "/api/templates/import/filestore?chunk=ab&trailer=1"
+    incomplete = _tar_bytes({"ab/one": b"data"})
+    assert client.post(url, headers=hdr, content=incomplete).status_code == 400
+    st = client.get("/api/templates/import/status", headers=hdr).json()
+    assert st["progress"]["filestore_chunks"] == []
+
+    retry = _tar_bytes({"ab/one": b"data", "ab/two": b"other"})
+    response = client.post(url, headers=hdr, content=retry + b"ODUFLOW-TAR-OK\n")
+    assert response.status_code == 200
+    chunk = Path(team.get_import_staging_dir("zipfit")) / "filestore" / "ab"
+    assert (chunk / "two").read_bytes() == b"other"
+
+
 def test_concurrent_filestore_retry_uses_unique_staging_tar(tmp_path):
     client, _s, team = _client(tmp_path)
     token, _ = _mint(client, "zipfit")

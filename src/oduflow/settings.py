@@ -305,16 +305,28 @@ class TeamSettings:
     def get_template_metadata_path(self, template_name: str) -> str:
         return os.path.join(self.get_template_dir(template_name), "metadata.json")
 
-    def get_import_staging_dir(self, template_name: str) -> str:
-        """Where a push-based Odoo.sh import stages its upload before finalize.
+    def get_import_staging_dir(
+        self, template_name: str, *, method: str = "odoo-sh"
+    ) -> str:
+        """Isolate resumable transfers by method and exact template name.
 
-        Kept outside ``templates/`` so a partial upload never masquerades as (or
-        clobbers) a live template; finalize swaps it into place atomically.
+        Odoo.sh treats each staged chunk directory as a completed upload.
+        Neither raw downloads nor legacy shared staging prove that invariant.
+        A leading dot cannot start a valid template name, so a method root
+        never aliases an old upload. Encoding '/' also keeps a parent's
+        cleanup from removing another template's nested staging tree.
         """
         from oduflow.naming import validate_template_name
 
         validate_template_name(template_name)
-        return os.path.join(self.data_dir, "import_staging", template_name)
+        if method not in ("odoo-sh", "s3", "archive", "local"):
+            raise ValueError(f"Unknown template import method: {method}")
+        return os.path.join(
+            self.data_dir,
+            "import_staging",
+            "." + method,
+            template_name.replace("/", "%2F"),
+        )
 
     def list_templates(self) -> list[str]:
         """Find nested templates without walking attachment trees or symlinks."""

@@ -292,7 +292,7 @@ def test_full_import_uploads_filestore_chunks(tmp_path):
     proc, urls = _run(tmp_path, home)
 
     assert proc.returncode == 0, proc.stderr
-    assert "https://srv/api/templates/import/filestore?chunk=ab" in urls
+    assert "https://srv/api/templates/import/filestore?chunk=ab&trailer=1" in urls
     assert "https://srv/api/templates/import/finalize?expected_chunks=ab" in urls
     assert not any("without_filestore" in u for u in urls)
     assert "Filestore: imported" in proc.stdout
@@ -329,7 +329,7 @@ def test_expired_token_mid_filestore_asks_for_a_new_token(tmp_path):
 
     _assert_new_token_instructions(proc)
     assert [u for u in urls if "/filestore?chunk=" in u] == [
-        "https://srv/api/templates/import/filestore?chunk=ab"
+        "https://srv/api/templates/import/filestore?chunk=ab&trailer=1"
     ]
     assert not any("/finalize" in u for u in urls)
 
@@ -629,8 +629,7 @@ def test_manifest_cut_off_after_2xx_is_sent_again(tmp_path):
 
 
 def test_local_tar_failure_fails_the_chunk_even_after_2xx(tmp_path):
-    # The server may have accepted what tar produced; the chunk still counts
-    # as failed, so the import stops before finalize.
+    # Even a server that mistakenly acknowledges this cannot trigger finalize.
     home = _home(tmp_path, with_filestore=True)
 
     proc, urls = _run(tmp_path, home, tar_stub="#!/bin/sh\nprintf partial\nexit 2\n")
@@ -640,6 +639,33 @@ def test_local_tar_failure_fails_the_chunk_even_after_2xx(tmp_path):
         proc.stderr
     )
     assert len([u for u in urls if "/filestore?chunk=" in u]) == 3
+    assert not any("/finalize" in u for u in urls)
+
+
+def test_only_successfully_tarred_chunks_carry_a_completion_marker(tmp_path):
+    home = _home(tmp_path, with_filestore=True)
+    tar_stub = f"""#!/bin/sh
+"{shutil.which("tar")}" "$@" || exit 2
+if [ ! -f "$HOME/retried" ]; then touch "$HOME/retried"; exit 1; fi
+"""
+    proc, _ = _run(tmp_path, home, tar_stub=tar_stub)
+    assert proc.returncode == 0, proc.stderr
+    failed, complete = [b for u, _, b in _calls(tmp_path) if "/filestore?" in u]
+    assert not failed.endswith(b"ODUFLOW-TAR-OK\n")
+    assert complete.endswith(b"ODUFLOW-TAR-OK\n")
+    assert tarfile.is_tarfile(io.BytesIO(failed))
+
+
+@pytest.mark.parametrize("filename", ["json", "sql.gz"])
+def test_rotation_during_upload_prevents_finalize(tmp_path, filename):
+    home = _home(tmp_path, with_filestore=True)
+    tar_stub = f"""#!/bin/sh
+echo '{{"backup_datetime_utc":"next"}}' > "$HOME/backup.daily/{DB}_daily.{filename}"
+exec "{shutil.which("tar")}" "$@"
+"""
+    proc, urls = _run(tmp_path, home, tar_stub=tar_stub)
+    assert proc.returncode == 5, proc.stderr
+    assert "daily backup changed" in proc.stderr
     assert not any("/finalize" in u for u in urls)
 
 

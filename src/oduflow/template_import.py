@@ -43,6 +43,7 @@ import logging
 import os
 import re
 import shutil
+import tempfile
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
@@ -569,7 +570,9 @@ def _local_source_dump(path: str, name: str) -> _SourceDump:
     )
 
 
-def _list_local_source(source_dir: str) -> _SourceListing:
+def _list_local_source(
+    source_dir: str, *, with_filestore: bool = True
+) -> _SourceListing:
     dumps: dict[str, _SourceDump] = {}
     root_entries: list[str] = []
     for entry in sorted(os.listdir(source_dir)):
@@ -579,12 +582,21 @@ def _list_local_source(source_dir: str) -> _SourceListing:
             root_entries.append(entry)
     filestore: dict[str, tuple[str, int]] = {}
     fs_root = os.path.join(source_dir, "filestore")
-    if os.path.isdir(fs_root):
-        for dirpath, _dirnames, filenames in os.walk(fs_root):
-            for filename in filenames:
-                path = os.path.join(dirpath, filename)
-                rel = os.path.relpath(path, fs_root)
-                filestore[rel] = (path, os.path.getsize(path))
+
+    def scan_error(exc: OSError) -> None:
+        # Only the optional root may be missing. An unreadable or disappearing
+        # subtree must never become a list of deletions on overwrite.
+        if isinstance(exc, FileNotFoundError) and exc.filename == fs_root:
+            return
+        raise exc
+
+    for dirpath, _dirnames, filenames in (
+        os.walk(fs_root, onerror=scan_error) if with_filestore else ()
+    ):
+        for filename in filenames:
+            path = os.path.join(dirpath, filename)
+            rel = os.path.relpath(path, fs_root)
+            filestore[rel] = (path, os.path.getsize(path))
     if not dumps and not filestore:
         raise NotFoundError(
             f"No importable files found in {source_dir}. Expected layout: one "
@@ -679,7 +691,7 @@ def _plan_filestore(
     """Diff the source filestore listing against staging (and the live
     template on overwrite), producing the minimal fetch set."""
     os.makedirs(staging_fs, exist_ok=True)
-    staging_fs = os.path.normpath(staging_fs)
+    staging_fs = os.path.realpath(staging_fs)
     live_fs = os.path.normpath(live_fs)
     to_fetch: list[tuple[str, str, int, str]] = []
     kept = linked = 0
@@ -1020,11 +1032,15 @@ def is_archive_key(key: str) -> bool:
     return key.lower().endswith(".zip")
 
 
-def zip_uncompressed_bytes(path: str) -> int:
+def zip_uncompressed_bytes(path: str, *, with_filestore: bool = True) -> int:
     import zipfile
 
     with zipfile.ZipFile(path, "r") as zf:
-        return sum(info.file_size for info in zf.infolist())
+        return sum(
+            info.file_size
+            for info in zf.infolist()
+            if with_filestore or info.filename == _ZIP_DUMP_NAME
+        )
 
 
 def extract_odoo_backup_zip(
@@ -1057,9 +1073,18 @@ def extract_odoo_backup_zip(
             if isinstance(loaded, dict):
                 manifest = loaded
 
-        os.makedirs(os.path.dirname(dump_dest) or ".", exist_ok=True)
-        with zf.open(_ZIP_DUMP_NAME) as src, open(dump_dest, "wb") as dst:
-            shutil.copyfileobj(src, dst)
+        # A previous dump may share its inode with the original backup.
+        # Never open that inode for writing, even when extraction fails.
+        directory = os.path.dirname(dump_dest) or "."
+        os.makedirs(directory, exist_ok=True)
+        fd, temporary = tempfile.mkstemp(dir=directory, prefix=".dump-")
+        try:
+            with os.fdopen(fd, "wb") as dst, zf.open(_ZIP_DUMP_NAME) as src:
+                shutil.copyfileobj(src, dst)
+            os.replace(temporary, dump_dest)
+        finally:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(temporary)
         logger.info("Extracted dump.sql to %s", dump_dest)
 
         if not with_filestore:
@@ -1170,7 +1195,7 @@ def import_from_s3_prefix(
     dump = listing.dump
     remote_fs = {} if without_filestore else listing.filestore
 
-    staging = team.get_import_staging_dir(template_name)
+    staging = team.get_import_staging_dir(template_name, method="s3")
     staging_fs = os.path.normpath(os.path.join(staging, "filestore"))
     os.makedirs(staging, exist_ok=True)
 
@@ -1312,8 +1337,14 @@ def import_from_s3_archive(
         last_modified=_iso(head.get("LastModified")),
     )
 
-    if overwrite and _dump_unchanged(
-        settings, team, template_name, dump, carried, client, source_url, endpoint
+    # A previous database-only sync can retain an unrelated live filestore.
+    # Only skip an attachment request when this archive supplied the baseline.
+    if (
+        overwrite
+        and (without_filestore or carried.get("source_archive_with_filestore") is True)
+        and _dump_unchanged(
+            settings, team, template_name, dump, carried, client, source_url, endpoint
+        )
     ):
         changes = {**credential_metadata(creds), "source_region": region}
         if creds.store_value or any(carried.get(k) != v for k, v in changes.items()):
@@ -1343,7 +1374,7 @@ def import_from_s3_archive(
             "pinned_envs": [],
         }
 
-    staging = team.get_import_staging_dir(template_name)
+    staging = team.get_import_staging_dir(template_name, method="archive")
     staging_fs = os.path.normpath(os.path.join(staging, "filestore"))
     os.makedirs(staging, exist_ok=True)
     staged_dump = os.path.join(staging, _ZIP_DUMP_NAME)
@@ -1370,10 +1401,12 @@ def import_from_s3_archive(
             # Clear the receipt before replacing the extracted contents.
             if os.path.isfile(archive_identity):
                 os.remove(archive_identity)
-            _check_free_disk(staging, dump.size * 2)
+            _check_free_disk(staging, dump.size if without_filestore else dump.size * 2)
             logger.info("Downloading %s (%d bytes)...", source_url, dump.size)
             _download_one(s3, bucket, key, archive)
-            unpacked = zip_uncompressed_bytes(archive)
+            unpacked = zip_uncompressed_bytes(
+                archive, with_filestore=not without_filestore
+            )
             _check_free_disk(staging, unpacked)
             extract_odoo_backup_zip(
                 archive, staged_dump, staging_fs, with_filestore=not without_filestore
@@ -1383,6 +1416,7 @@ def import_from_s3_archive(
             prepared = True
 
         metadata = _source_metadata(carried, source_url=source_url, dump=dump)
+        metadata["source_archive_with_filestore"] = not without_filestore
         metadata["source_endpoint"] = endpoint
         metadata["source_region"] = region
         metadata.update(credential_metadata(creds))
@@ -1434,6 +1468,7 @@ def import_from_local_path(
     *,
     path: str,
     template_name: str,
+    local_snapshot: str = "",
     overwrite: bool = False,
     without_filestore: bool = False,
     lock: PublishLock = contextlib.nullcontext,
@@ -1458,12 +1493,16 @@ def import_from_local_path(
             dump=_local_source_dump(source, _sniff_dump_name(source)), filestore={}
         )
     else:
-        listing = _list_local_source(source)
+        listing = _list_local_source(source, with_filestore=not without_filestore)
     dump = listing.dump
+    if local_snapshot:
+        # The scheduled inbox has a fixed path. Include READY in both the
+        # staged receipt and published metadata, even on a failed prior run.
+        dump.token = f"{dump.token}:ready:{local_snapshot}"
     remote_fs = {} if without_filestore else listing.filestore
 
     carried = _load_carried_metadata(team, template_name) if overwrite else {}
-    staging = team.get_import_staging_dir(template_name)
+    staging = team.get_import_staging_dir(template_name, method="local")
     staging_fs = os.path.normpath(os.path.join(staging, "filestore"))
     os.makedirs(staging, exist_ok=True)
 
@@ -1564,7 +1603,7 @@ def refresh_from_own_files(
         )
 
     client = get_client()
-    system_ops.prepare_template_import(client, settings, team, template_name)
+    _check_overwrite_quota(settings, team, template_name, client)
     live_fs = os.path.normpath(team.get_template_filestore_path(template_name))
     metadata = _load_carried_metadata(team, template_name)
     dump = _local_source_dump(dump_path, os.path.basename(dump_path))

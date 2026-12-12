@@ -145,7 +145,7 @@ def test_fresh_import_downloads_dump_and_filestore(monkeypatch, tmp_path):
     assert metadata["source_dump_etag"] == _etag(objects["backups/acme/dump.pgdump"])
     assert metadata["snapshot_at"] == _LAST_MODIFIED.isoformat()
     # Staging is gone after a successful promote.
-    assert not os.path.exists(team.get_import_staging_dir("acme"))
+    assert not os.path.exists(team.get_import_staging_dir("acme", method="s3"))
 
 
 def test_resume_skips_already_staged_files(monkeypatch, tmp_path):
@@ -154,7 +154,7 @@ def test_resume_skips_already_staged_files(monkeypatch, tmp_path):
     fake, _reload = _patch_s3_import(monkeypatch, objects)
 
     # A previous interrupted run staged one filestore file and the dump.
-    staging = team.get_import_staging_dir("acme")
+    staging = team.get_import_staging_dir("acme", method="s3")
     staged_file = os.path.join(staging, "filestore", "ab", "abcdef01")
     os.makedirs(os.path.dirname(staged_file))
     with open(staged_file, "wb") as f:
@@ -589,7 +589,7 @@ def test_local_dir_import_hardlinks_files(monkeypatch, tmp_path):
         metadata = json.load(f)
     assert metadata["source_url"] == source
     assert metadata["source_dump_etag"].startswith("local:")
-    assert not os.path.exists(team.get_import_staging_dir("acme"))
+    assert not os.path.exists(team.get_import_staging_dir("acme", method="local"))
 
 
 def test_local_single_dump_file_is_db_only(monkeypatch, tmp_path):
@@ -671,7 +671,7 @@ def test_resumed_import_replaces_same_sized_changed_dump(monkeypatch, tmp_path, 
     source = tmp_path / "source"
     source.mkdir()
     (source / "dump.pgdump").write_bytes(b"PGDMP old")
-    staging = team.get_import_staging_dir("acme")
+    staging = team.get_import_staging_dir("acme", method=kind)
     os.makedirs(staging)
     if kind == "s3":
         dump = template_import._list_s3_source(fake, "bucket", "backups/acme").dump
@@ -773,7 +773,9 @@ def test_failed_filestore_promotion_restores_old_lower_layer(monkeypatch, tmp_pa
         settings, team, url="s3://bucket/backups/acme", template_name="acme"
     )
     original_replace = os.replace
-    staged_fs = os.path.join(team.get_import_staging_dir("acme"), "filestore")
+    staged_fs = os.path.join(
+        team.get_import_staging_dir("acme", method="s3"), "filestore"
+    )
 
     def fail_promote(src, dst):
         if src == staged_fs:
@@ -864,3 +866,69 @@ def test_retry_reclaims_its_database_before_checking_a_new_templates_quota(
     )
     with pytest.raises(RuntimeError, match="remaining quota"):
         check(settings, team, "acme", MagicMock())
+
+
+def test_ready_change_forces_reload_with_same_dump_stat(monkeypatch, tmp_path):
+    team, settings = _team_and_settings(tmp_path)
+    _, restore = _patch_s3_import(monkeypatch, {}, db_exists=True)
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    (inbox / "filestore").mkdir()
+    for snapshot in ("first", "second", "second"):
+        path = inbox / "dump.pgdump"
+        staged = inbox / ".incoming"
+        staged.write_bytes(b"PGDMP old" if snapshot == "first" else b"PGDMP new")
+        os.utime(staged, ns=(1, 1))
+        staged.replace(path)
+        system_ops.import_template(
+            settings,
+            team,
+            source=str(inbox),
+            template_name="acme",
+            overwrite=True,
+            local_snapshot=snapshot,
+        )
+    assert restore.call_count == 2
+    assert Path(team.get_template_sql_path("acme")).read_bytes() == b"PGDMP new"
+
+
+def test_unreadable_local_filestore_aborts_listing(monkeypatch, tmp_path):
+    source = _make_local_source(tmp_path)
+
+    def denied(path, *, onerror):
+        onerror(PermissionError(13, "denied", os.path.join(path, "ab")))
+
+    monkeypatch.setattr(os, "walk", denied)
+    with pytest.raises(PermissionError):
+        template_import._list_local_source(source)
+    assert (
+        template_import._list_local_source(source, with_filestore=False).filestore == {}
+    )
+
+
+def test_pruning_via_symlink_preserves_resumed_files(tmp_path):
+    link = tmp_path / "link"
+    real = tmp_path / "real"
+    real.mkdir()
+    link.symlink_to(real, target_is_directory=True)
+    (real / "existing").write_bytes(b"ok")
+    (real / "stale").touch()
+    plan = template_import._plan_filestore(
+        {"existing": ("key", 2)}, str(link), str(tmp_path / "live"), overwrite=False
+    )
+    assert plan.kept == plan.removed == 1
+    assert (real / "existing").read_bytes() == b"ok"
+    assert not (real / "stale").exists()
+
+
+def test_drop_point_requires_quota_for_missing_database(monkeypatch, tmp_path):
+    team, settings = _team_and_settings(tmp_path)
+    _, restore = _patch_s3_import(monkeypatch, {})
+    folder = Path(team.get_template_dir("acme"))
+    folder.mkdir(parents=True)
+    (folder / "dump.pgdump").write_bytes(b"PGDMP valid")
+    quota = MagicMock(side_effect=PrerequisiteNotMetError("quota exceeded"))
+    monkeypatch.setattr(system_ops, "check_db_quota", quota)
+    with pytest.raises(PrerequisiteNotMetError, match="quota exceeded"):
+        template_import.refresh_from_own_files(settings, team, template_name="acme")
+    restore.assert_not_called()

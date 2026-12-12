@@ -3958,9 +3958,22 @@ def _build_routes(
             dir=staging, prefix=f".chunk_{chunk}_", suffix=".tar"
         )
         try:
-            with os.fdopen(fd, "wb") as f:
+            with os.fdopen(fd, "w+b") as f:
                 async for data in request.stream():
                     f.write(data)
+                # The streaming client appends this only after tar exits
+                # successfully. A valid archive alone can omit unreadable
+                # files. Older versions sent unframed tars.
+                if request.query_params.get("trailer") == "1":
+                    marker = b"ODUFLOW-TAR-OK\n"
+                    size = max(0, f.tell() - len(marker))
+                    f.seek(size)
+                    if f.read(len(marker)) != marker:
+                        return JSONResponse(
+                            {"ok": False, "error": "Incomplete filestore chunk."},
+                            status_code=400,
+                        )
+                    f.truncate(size)
 
             # Atomic: the chunk dir appears in staging only after the whole tar
             # extracted, so a truncated upload is never mistaken for a complete
