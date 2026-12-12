@@ -58,7 +58,8 @@ def package_context(tmp_path):
 
 
 def test_packaged_entrypoint_buildx_and_stack_plan(package_context, tmp_path):
-    name = "oduflowtest-package-" + uuid.uuid4().hex[:16]
+    # Also a team ID, which allows at most 31 characters.
+    name = "oduflowtest-" + uuid.uuid4().hex[:16]
     tag = "oduflowtest-package:" + name
     env = {**os.environ, "BUILDX_CONFIG": str(tmp_path / "buildx")}
     log = tmp_path / "package-build.log"

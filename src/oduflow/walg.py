@@ -794,6 +794,47 @@ def _pitr_timelines(
     return timelines
 
 
+def _add_live_history(
+    client: Any, settings: Settings, timelines: dict[int, dict[str, Any]], live: int
+) -> None:
+    """Add timelines that have no archived segment yet, such as one just
+    promoted by a PITR, from the live cluster's timeline history file."""
+    text = (
+        _pg_probe(
+            client,
+            settings,
+            f"SELECT pg_read_file('pg_wal/{live:08X}.history', true)",
+        )
+        if live > 1
+        else ""
+    )
+    entries = []
+    try:
+        for line in text.splitlines():
+            parts = line.split()
+            if not parts or not parts[0].isdigit():
+                continue  # Blank lines and comments.
+            high, low = parts[1].split("/")
+            entries.append((int(parts[0]), int(high, 16) << 32 | int(low, 16)))
+    except (IndexError, ValueError) as exc:
+        raise PrerequisiteNotMetError(
+            "Cannot read the live WAL timeline history."
+        ) from exc
+    # Each entry ends its timeline at the LSN where the next one begins.
+    children = [timeline for timeline, _ in entries[1:]] + [live]
+    for (parent, fork), child in zip(entries, children):
+        timelines.setdefault(
+            child,
+            {
+                "id": child,
+                "parent_id": parent,
+                "switch_point_lsn": fork,
+                "status": "OK",
+                "backups": [],
+            },
+        )
+
+
 def _select_pitr_base_backup(
     client: Any, settings: Settings, target_time: str
 ) -> tuple[str, int]:
@@ -812,6 +853,8 @@ def _select_pitr_base_backup(
     timelines = _pitr_timelines(client, settings, offline=not live)
     if live:
         selected = int(live, 16)
+        if selected not in timelines:
+            _add_live_history(client, settings, timelines, selected)
     else:
         tips = set(timelines) - {row["parent_id"] for row in timelines.values()}
         if len(tips) != 1:

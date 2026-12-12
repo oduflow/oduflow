@@ -487,7 +487,10 @@ class TestSelectPitrBaseBackup:
         )
         with pytest.raises(PrerequisiteNotMetError, match="multiple branches"):
             self._choose(tmp_path, lines)
-        with pytest.raises(PrerequisiteNotMetError, match="No base backup"):
+        with (
+            patch.object(walg, "_pg_probe", return_value=""),
+            pytest.raises(PrerequisiteNotMetError, match="No base backup"),
+        ):
             self._choose(tmp_path, lines, live="00000004")
 
     def test_repeated_pitr_to_an_earlier_time_skips_the_abandoned_timeline(
@@ -512,6 +515,19 @@ class TestSelectPitrBaseBackup:
                 old["backup_name"],
                 3,
             )
+
+    def test_just_promoted_timeline_comes_from_live_history(self, tmp_path):
+        # Right after a PITR the new timeline has no archived segment, so
+        # wal-show lists only its ancestors.
+        old = self._base(1, 21, 50)
+        late = self._base(1, 27, 150)
+        history = "1\t0/64\tbefore 2026-08-28 00:00:00+00\n"
+        with patch.object(walg, "_pg_probe", return_value=history) as probe:
+            for target in ("2026-08-22 00:00:00+00", "2026-08-28 00:00:00+00"):
+                assert self._choose(
+                    tmp_path, [self._line(1, old, late)], target, live="00000002"
+                ) == (old["backup_name"], 2)
+        assert "00000002.history" in probe.call_args.args[2]
 
     def test_newer_bases_and_invalid_times_are_never_selected(self, tmp_path):
         bases = [

@@ -10,7 +10,8 @@ from contextlib import closing
 
 import pytest
 
-from oduflow.docker_ops import env_ops, system_ops
+from oduflow import service_database_credentials
+from oduflow.docker_ops import env_ops, service_database_ops, system_ops
 from oduflow.docker_ops.client import get_client
 from oduflow.errors import ExternalCommandError
 from oduflow.naming import get_resource_name
@@ -166,6 +167,9 @@ def _cleanup_test_resources(settings: Settings, team: TeamSettings) -> None:
     """Remove all test containers and system resources."""
     for env in env_ops.list_environments(settings, team):
         env_ops.delete_environment(settings, team, env["env_name"])
+    # destroy_system refuses while service databases are retained.
+    for name in service_database_credentials.list_names(team):
+        service_database_ops.delete_database(settings, team, name)
     system_ops.destroy_system(settings)
     client = get_client()
     filters = {"label": f"{settings.managed_label}=true"}
