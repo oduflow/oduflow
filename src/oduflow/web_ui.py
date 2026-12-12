@@ -2657,10 +2657,16 @@ def _build_routes(
             # Load metadata from template
             settings = get_settings()
             extra_dict = None
+            # Each extra addon runs git check-ref-format, including template defaults.
             if isinstance(extra_addons_raw, dict):
-                extra_dict = _checked_extra_addons(extra_addons_raw) or None
+                extra_dict = (
+                    await _offload(_checked_extra_addons, extra_addons_raw) or None
+                )
             elif isinstance(extra_addons_raw, str) and extra_addons_raw.strip():
-                extra_dict = _parse_extra_addons(extra_addons_raw.strip()) or None
+                extra_dict = (
+                    await _offload(_parse_extra_addons, extra_addons_raw.strip())
+                    or None
+                )
             template_env_vars: dict[str, str] = {}
             if resolved_template:
                 metadata_path = team.get_template_metadata_path(resolved_template)
@@ -2679,7 +2685,9 @@ def _build_routes(
                             # Validated like the request's own mapping: the MCP
                             # create path checks the template's extras too (it
                             # re-parses them), so this one must not be the gap.
-                            extra_dict = _checked_extra_addons(raw) or None
+                            extra_dict = (
+                                await _offload(_checked_extra_addons, raw) or None
+                            )
                     if not auto_install_raw:
                         auto_install_raw = metadata.get("auto_install_modules", "")
                     template_env_vars = system_ops._template_env_vars(

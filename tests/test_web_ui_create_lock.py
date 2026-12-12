@@ -7,6 +7,9 @@ its own try and only releases it in a finally that runs solely when this request
 acquired it.
 """
 
+import asyncio
+import json
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -181,6 +184,46 @@ def test_api_create_rejects_invalid_branch_with_base(tmp_path, branch, base_bran
 
     assert resp.status_code == 400
     assert "Invalid branch name" in resp.json()["error"]
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        {"extra_addons": {"enterprise": "19.0"}},
+        {"extra_addons": "enterprise:19.0"},
+        {"template_name": "base"},
+    ],
+    ids=["mapping", "string", "template"],
+)
+def test_api_create_validates_extra_addons_off_event_loop(tmp_path, source):
+    settings = _open_settings(tmp_path)
+    app = Starlette()
+    mount_web_ui(app, lambda: settings, LockManager())
+    expected = {"enterprise": "19.0"}
+    if "template_name" in source:
+        metadata = Path(settings.teams["1"].get_template_metadata_path("base"))
+        metadata.parent.mkdir(parents=True, exist_ok=True)
+        metadata.write_text(json.dumps({"extra_addons": expected}))
+
+    def check_branch(branch):
+        # The synchronous Git check must run in a worker without an event loop.
+        with pytest.raises(RuntimeError):
+            asyncio.get_running_loop()
+
+    with (
+        patch(
+            "oduflow.extra_addons.validate_branch_name", side_effect=check_branch
+        ) as validate,
+        patch("oduflow.web_ui.env_ops.create_environment", return_value={}) as create,
+    ):
+        resp = TestClient(app).post(
+            "/api/environments/create",
+            json={"branch": "main", "repo_url": "r", "odoo_image": "i", **source},
+        )
+
+    assert resp.status_code == 200
+    validate.assert_called_once_with("19.0")
+    assert create.call_args.kwargs["extra_addons"] == expected
 
 
 def test_api_create_env_name_defaults_to_branch(tmp_path):
