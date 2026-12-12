@@ -160,11 +160,30 @@ def test_sdk_stream_limit_and_demux():
         bounded.execute(container, ["test"], limit=4)
     stream.close.assert_called_once()
     # Long Odoo runs keep their final lines and real exit status.
-    api.exec_start.return_value = iter([b"abc", b"de", b"fgh"])
-    assert bounded.execute(container, ["test"], limit=4, keep_tail=True) == (
+    marker = b"[earlier output truncated]\n"
+    api.exec_start.return_value = iter([b"x" * len(marker), b"abc", b"de", b"fgh"])
+    assert bounded.execute(
+        container, ["test"], limit=len(marker) + 4, keep_tail=True
+    ) == (
         9,
-        b"[earlier output truncated]\nefgh",
+        marker + b"efgh",
     )
+
+
+def test_log_tail_fits_output_cache_without_a_second_truncation():
+    output = bounded.collect([b"x" * bounded.MAX_BYTES, b"end"], keep_tail=True)
+    assert len(output) == bounded.MAX_BYTES
+    assert output.startswith(b"[earlier output truncated]\n") and output.endswith(
+        b"end"
+    )
+    text = output.decode()
+    assert OutputCache().store(text, "run_odoo_tests", "").lines.text == text
+
+
+def test_log_tail_preserves_exact_fit_and_tiny_limits():
+    assert bounded.collect([b"abcd"], limit=4, keep_tail=True) == b"abcd"
+    assert bounded.collect([b"abc", b"def"], limit=4, keep_tail=True) == b"cdef"
+    assert bounded.collect([b"abc"], limit=0, keep_tail=True) == b""
 
 
 def test_exec_deadline_holds_environment_until_docker_confirms_exit(

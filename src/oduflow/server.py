@@ -67,6 +67,7 @@ from oduflow.docker_ops import (
 from oduflow.errors import (
     ConfigError,
     ConflictError,
+    ExternalCommandError,
     FlowError,
     NotFoundError,
     PrerequisiteNotMetError,
@@ -110,9 +111,6 @@ _CACHE_THRESHOLD = 5_000  # chars — outputs above this are cached + summarized
 _SUMMARY_HEAD_LINES = 200
 _SUMMARY_TAIL_LINES = 100
 _SUMMARY_ERROR_CONTEXT = 5
-_ODOO_TEST_SUMMARY_RE = re.compile(
-    r"\b\d+ failed, \d+ error\(s\) of \d+ tests\b", re.IGNORECASE
-)
 
 _output_cache = OutputCache()
 _standalone_call: ContextVar[bool] = ContextVar(
@@ -368,8 +366,8 @@ def _cache_output(
 
 def _odoo_test_summary(output: str) -> str | None:
     """Return Odoo's final aggregate test result without its log prefix."""
-    matches = list(_ODOO_TEST_SUMMARY_RE.finditer(output))
-    return matches[-1].group(0) if matches else None
+    match = odoo_ops.last_test_summary(output)
+    return match.group(0) if match else None
 
 
 def _compact_pull_result(
@@ -2475,18 +2473,30 @@ def run_odoo_tests(
             default at_install position (plain TransactionCase/TestCase) will report
             "0 tests". If a class you expect does not run, re-run with upgrade=True.
         summary_only: Return only Odoo's aggregate test result and an output_id
-            instead of command logs. The complete output remains available through
-            read_output. Default False preserves the verbose response.
+            instead of command logs. Use read_output to inspect the retained log
+            (up to the last 10 MB). Interrupted runs report an error with the
+            output_id of the partial log. Default False preserves the verbose response.
     """
     settings = _get_settings()
     team = _resolve_team(ctx)
     woke = _wake_for_work(settings, team, env_name)
-    output = odoo_ops.run_environment_tests(
-        settings, team, env_name, modules, test_tags=test_tags, upgrade=upgrade
-    )
     source_args = (
         f"env={env_name}, modules={modules}, test_tags={test_tags}, upgrade={upgrade}"
     )
+    try:
+        output = odoo_ops.run_environment_tests(
+            settings, team, env_name, modules, test_tags=test_tags, upgrade=upgrade
+        )
+    except ExternalCommandError as exc:
+        # A partial log can contain a previous aggregate. Keep it available for
+        # diagnosis without presenting that aggregate as this run's result.
+        cached = _cache_output(exc.output, "run_odoo_tests", source_args)
+        message = f"{woke}Odoo tests did not complete (exit {exc.exit_code})."
+        if cached is not None:
+            message += f" [output_id={cached.output_id}]"
+        elif exc.output:
+            message += f"\n\nPartial output:\n{exc.output[-2000:]}"
+        raise ToolError(message) from None
     if summary_only:
         cached = _cache_output(
             output, "run_odoo_tests", f"{source_args}, summary_only=True"

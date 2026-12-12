@@ -487,6 +487,20 @@ def _filestore_revision_from_manifest(manifest: dict[str, Any]) -> int:
     return revision
 
 
+def _count_staged_files(root: str) -> int:
+    """Count regular files like chunkstore. A scan error must abort before swap."""
+    count = 0
+    pending = [root]
+    while pending:
+        with os.scandir(pending.pop()) as entries:
+            for entry in entries:
+                if entry.is_dir(follow_symlinks=False):
+                    pending.append(entry.path)
+                elif entry.is_file(follow_symlinks=False):
+                    count += 1
+    return count
+
+
 def _swap_restored_filestore(
     restore_dir: str, filestore_dir: str, old_dir: str
 ) -> bool:
@@ -729,10 +743,11 @@ def restore_production(
         # Build the complete target filestore before the database is swapped.
         # Revision zero is an exact empty-filestore snapshot, not an instruction
         # to retain whatever happens to be live now.
+        restored_files = 0
         if fs_revision > 0:
-            chunkstore.restore(
+            restored_files = chunkstore.restore(
                 filestore_storage(settings, team), name, fs_revision, restore_dir
-            )
+            )["files"]
         os.chmod(restore_dir, 0o777)
         odoo_image = record.get("odoo_image", "")
         if odoo_image:
@@ -831,6 +846,13 @@ def restore_production(
             except Exception:
                 pass
 
+    # The committed files establish the baseline even if the health probe fails.
+    production_registry.set_nested(
+        team,
+        name,
+        "backup",
+        {"last_restore_id": snapshot_id, "last_filestore_files": restored_files},
+    )
     # A production that was stopped before the restore is left stopped by
     # _commit_restored_pair, so probing it would burn the full timeout and then
     # brand a successful restore as a failed deploy. Only a production that was
@@ -839,16 +861,6 @@ def restore_production(
     if was_running:
         healthy = production_ops.wait_production_healthy(client, settings, team, name)
         production_registry.update_production(team, name, {"unhealthy": not healthy})
-    # The restored filestore is the new baseline for the empty-mount guard.
-    production_registry.set_nested(
-        team,
-        name,
-        "backup",
-        {
-            "last_restore_id": snapshot_id,
-            "last_filestore_files": (manifest.get("filestore") or {}).get("files", 0),
-        },
-    )
 
     warning = ""
     current_commit = ""
@@ -995,6 +1007,7 @@ def restore_production_from_environment(
                 )
             )
 
+        restored_files = _count_staged_files(restore_dir)
         odoo_image = record.get("odoo_image", "")
         if odoo_image:
             uid_str, gid_str = get_odoo_uid_gid(client, odoo_image).split(":")
@@ -1037,6 +1050,9 @@ def restore_production_from_environment(
             except Exception:
                 pass
 
+    production_registry.set_nested(
+        team, name, "backup", {"last_filestore_files": restored_files}
+    )
     # A production that was stopped before the restore is left stopped by
     # _commit_restored_pair, so probing it would burn the full timeout and then
     # brand a successful restore as a failed deploy. Only a production that was
@@ -1045,8 +1061,6 @@ def restore_production_from_environment(
     if was_running:
         healthy = production_ops.wait_production_healthy(client, settings, team, name)
         production_registry.update_production(team, name, {"unhealthy": not healthy})
-    # The next snapshot sets a new baseline for the empty-mount guard.
-    production_registry.set_nested(team, name, "backup", {"last_filestore_files": 0})
 
     if str(source_env.get("template", "")).startswith(PRODUCTION_TEMPLATE_PREFIX):
         notes.append(

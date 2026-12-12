@@ -13,7 +13,7 @@ from typing import Any
 
 import docker
 from oduflow import po_tools
-from oduflow.docker_ops.bounded import execute
+from oduflow.docker_ops.bounded import MAX_BYTES, execute
 from oduflow.docker_ops.bounded import logs as bounded_logs
 from oduflow.docker_ops.client import get_client
 from oduflow.env_credentials import load_credentials
@@ -128,6 +128,19 @@ def _scope_test_tags_without_upgrade(test_tags: str, module_list: list[str]) -> 
     return ",".join([*module_scope, *selectors])
 
 
+_ODOO_TEST_SUMMARY_RE = re.compile(
+    r"\b(\d+) failed, (\d+) error\(s\) of \d+ tests\b", re.IGNORECASE
+)
+
+
+def last_test_summary(output: str) -> re.Match[str] | None:
+    """Return Odoo's last aggregate with its failure and error counts."""
+    last = None
+    for match in _ODOO_TEST_SUMMARY_RE.finditer(output):
+        last = match
+    return last
+
+
 def run_environment_tests(
     settings: Settings,
     team: TeamSettings,
@@ -219,9 +232,14 @@ def run_environment_tests(
         environment={"PGPASSWORD": creds["pg_password"]},
     )
 
-    if isinstance(output, bytes):
-        return output.decode("utf-8", errors="replace")
-    return str(output)
+    log = _decode(output)
+    if exit_code:
+        # Only accept exit 1 as a completed test failure if the final aggregate
+        # confirms it. An interrupted run may contain an earlier passing result.
+        summary = last_test_summary(log) if exit_code == 1 else None
+        if summary is None or summary.groups() == ("0", "0"):
+            raise ExternalCommandError("odoo --test-enable", exit_code, log)
+    return log
 
 
 def get_environment_logs(
@@ -489,6 +507,20 @@ def install_odoo_modules(
 _FILE_SIZE_LIMIT = 100 * 1024  # 100KB
 
 
+def _read_command(
+    container: Any,
+    argv: list[str],
+    *,
+    limit: int = MAX_BYTES,
+) -> tuple[int, bytes]:
+    """Reject partial file data, including when a command timed out."""
+    code, output = execute(container, argv, limit=limit)
+    # Only test and grep distinguish a negative answer from a command failure.
+    if code and not (code == 1 and argv[0] in ("test", "grep")):
+        raise ExternalCommandError(argv[0], code, "Read failed. Output discarded.")
+    return code, output
+
+
 def read_file_in_environment(
     settings: Settings,
     team: TeamSettings,
@@ -515,9 +547,9 @@ def read_file_in_environment(
 
     # Check if path exists and determine its type. Use argv-form `test` calls so
     # `path` is never concatenated into a shell string (no `sh -c` injection).
-    if execute(container, ["test", "-d", path])[0] == 0:
+    if _read_command(container, ["test", "-d", path])[0] == 0:
         path_type = "DIR"
-    elif execute(container, ["test", "-f", path])[0] == 0:
+    elif _read_command(container, ["test", "-f", path])[0] == 0:
         path_type = "FILE"
     else:
         path_type = "NOTFOUND"
@@ -526,33 +558,29 @@ def read_file_in_environment(
         return {"error": f"Path not found: {path}"}
 
     if path_type == "DIR":
-        exit_code, output = execute(container, ["ls", "-la", path])
-        output_str = (
-            output.decode("utf-8", errors="replace")
-            if isinstance(output, bytes)
-            else str(output)
-        )
-        return {"type": "directory", "output": output_str}
+        _, output = _read_command(container, ["ls", "-la", path])
+        return {"type": "directory", "output": _decode(output)}
 
-    # It's a file — check if binary
-    exit_code, output = execute(container, ["file", "--mime", path])
-    mime_str = (
-        output.decode("utf-8", errors="replace")
-        if isinstance(output, bytes)
-        else str(output)
-    ).strip()
-    if "charset=binary" in mime_str:
+    try:
+        _, output = _read_command(container, ["file", "--mime", "--", path])
+        binary = "charset=binary" in _decode(output)
+    except ExternalCommandError as exc:
+        if exc.exit_code != 127:
+            raise
+        # Official Odoo images can lack file(1). Check a bounded raw prefix
+        # for NUL bytes even when the requested range starts much later.
+        _, prefix = _read_command(
+            container, ["head", "-c", "8192", "--", path], limit=8192
+        )
+        binary = b"\x00" in prefix
+    if binary:
         return {
             "error": f"Binary file, cannot display: {path}\nUse run_odoo_command for binary file operations."
         }
 
     # Check file size
-    exit_code, output = execute(container, ["stat", "-c", "%s", path])
-    size_str = (
-        output.decode("utf-8", errors="replace")
-        if isinstance(output, bytes)
-        else str(output)
-    ).strip()
+    _, output = _read_command(container, ["stat", "-c", "%s", path])
+    size_str = _decode(output).strip()
     try:
         file_size = int(size_str)
     except ValueError:
@@ -571,21 +599,16 @@ def read_file_in_environment(
             return {
                 "error": f"Invalid read_range format: '{read_range}'. START and END must be integers."
             }
-        exit_code, output = execute(
+        _, output = _read_command(
             container, ["sed", "-n", f"{start},{end}p", path], limit=_FILE_SIZE_LIMIT
         )
         if len(output) > _FILE_SIZE_LIMIT:
             return {
                 "error": f"Requested range exceeds {_FILE_SIZE_LIMIT} bytes. Select fewer lines."
             }
-        output_str = (
-            output.decode("utf-8", errors="replace")
-            if isinstance(output, bytes)
-            else str(output)
-        )
         return {
             "type": "file",
-            "output": output_str,
+            "output": _decode(output),
             "size": file_size,
             "range": read_range,
         }
@@ -601,13 +624,8 @@ def read_file_in_environment(
             )
         }
 
-    exit_code, output = execute(container, ["cat", path], limit=_FILE_SIZE_LIMIT)
-    output_str = (
-        output.decode("utf-8", errors="replace")
-        if isinstance(output, bytes)
-        else str(output)
-    )
-    return {"type": "file", "output": output_str, "size": file_size}
+    _, output = _read_command(container, ["cat", path], limit=_FILE_SIZE_LIMIT)
+    return {"type": "file", "output": _decode(output), "size": file_size}
 
 
 def run_command_in_environment(
@@ -1639,13 +1657,8 @@ def search_in_environment(
         "Searching in environment",
         extra={"env_name": env_name, "pattern": pattern, "path": path},
     )
-    exit_code, output = execute(container, cmd)
-    output_str = (
-        output.decode("utf-8", errors="replace")
-        if isinstance(output, bytes)
-        else str(output)
-    )
-
+    _, output = _read_command(container, cmd)
+    output_str = _decode(output)
     lines = output_str.strip().splitlines()[:max_results] if output_str.strip() else []
 
     return {

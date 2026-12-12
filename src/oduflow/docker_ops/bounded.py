@@ -23,6 +23,7 @@ from oduflow.errors import BusyError, FlowError
 T = TypeVar("T")
 logger = logging.getLogger("oduflow")
 MAX_BYTES = 10_000_000
+_TAIL_MARKER = b"[earlier output truncated]\n"
 # The 5 seconds of timeout -k plus slack for exec start and stream drain.
 _GRACE = 15
 # An SDK call can outlive a disconnected peer. Keep its slot until it exits.
@@ -79,7 +80,8 @@ def collect(
     """Stop reading at the cap. Never pass partial structured output as valid.
 
     keep_tail is for logs of work that must run to completion, such as an
-    Odoo upgrade: keep reading and return the last *limit* bytes instead.
+    Odoo upgrade. Keep reading and return the tail, including its truncation
+    marker within the byte limit when there is room for both.
     """
     buffers = [bytearray(), bytearray()]
     remaining = limit
@@ -107,8 +109,8 @@ def collect(
             # Some transports do not support explicit stream cancellation.
             with suppress(Exception):
                 close()
-    if truncated:
-        return b"[earlier output truncated]\n" + bytes(buffers[0])
+    if truncated and limit > len(_TAIL_MARKER):
+        buffers[0][: len(_TAIL_MARKER)] = _TAIL_MARKER
     return (bytes(buffers[0]), bytes(buffers[1])) if demux else bytes(buffers[0])
 
 

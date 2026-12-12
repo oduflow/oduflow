@@ -220,11 +220,17 @@ While disabled, the dashboard tab and production HTTP/webhook routes are not
 registered, production MCP tools return an enablement error, and scheduled
 backup work does not run.
 
-The production PostgreSQL cluster is provisioned lazily and idempotently. If
-production hosting is disabled, Oduflow stops every managed production Odoo
-container and then its dedicated PostgreSQL container without deleting any
-container, volume, database, filestore, or registry data. Re-enabling starts
-PostgreSQL first and then starts all managed production Odoo containers.
+The production PostgreSQL cluster is provisioned lazily and idempotently.
+When hosting is disabled, Oduflow records the running production Odoo
+containers in `.prod-resume.json` under `base_data_dir` before stopping them.
+It then stops the dedicated PostgreSQL container. All containers, volumes,
+databases, filestores and registry data are preserved.
+
+Re-enabling hosting starts PostgreSQL first and resumes only the recorded
+applications. Failed starts remain on the list for the next Oduflow startup.
+If the record is missing, for example after upgrading an older installation
+with hosting disabled, stopped applications stay off. Use
+[`start_production`](mcp-tools.md#start_production) for each one you want to run.
 
 Enabling production also changes the unified host resource plan. New configs
 coordinate dev PostgreSQL, production PostgreSQL, and production Odoo workers
@@ -883,8 +889,13 @@ keeps serving**, and stops Odoo only for the final swap:
    directory is replaced. If the filestore swap fails, the database rename is
    rolled back, so a restored database is never paired with old attachments.
    The old database and filestore are deleted only after both swaps succeed.
-4. Start Odoo again and wait for the health check, then record a `restore`
-   entry in the deploy history.
+4. If Odoo was running, start it again and wait for the health check. Record
+   a `restore` entry in the deploy history.
+
+After a successful swap from a snapshot or environment, Oduflow records how
+many files it restored. If that count was positive and the filestore now
+appears empty, even the first snapshot after the restore is refused. Check
+the filestore mount before retrying.
 
 Free space requirements:
 

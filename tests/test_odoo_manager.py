@@ -4983,6 +4983,77 @@ class TestRunEnvironmentTests:
             )
 
 
+@pytest.mark.parametrize(
+    "command,previous,read_range",
+    [
+        ("test", [], ""),
+        ("test", [(1, b"")], ""),
+        ("ls", [(0, b"")], ""),
+        ("file", [(1, b""), (0, b"")], ""),
+        ("head", [(1, b""), (0, b""), (127, b"file missing")], ""),
+        ("stat", [(1, b""), (0, b""), (0, b"text/plain")], ""),
+        ("sed", [(1, b""), (0, b""), (0, b"text/plain"), (0, b"80")], "1:3"),
+        ("cat", [(1, b""), (0, b""), (0, b"text/plain"), (0, b"80")], ""),
+    ],
+)
+def test_read_file_rejects_partial_result(
+    mock_docker_client, command, previous, read_range
+):
+    container = mock_docker_client.containers.get.return_value
+    container.exec_run.side_effect = [*previous, (137, b"partial content")]
+    with pytest.raises(ExternalCommandError) as error:
+        odoo_ops.read_file_in_environment(
+            TEST_SETTINGS, TEST_TEAM, "main", "/mnt/sample", read_range
+        )
+    assert error.value.cmd == command
+    assert error.value.exit_code == 137
+    assert "partial content" not in str(error.value)
+
+
+@pytest.mark.parametrize("binary", [False, True])
+def test_read_without_file_utility_checks_raw_prefix(mock_docker_client, binary):
+    container = mock_docker_client.containers.get.return_value
+    data = b"abc\x00" if binary else b"text"
+    container.exec_run.side_effect = [
+        (1, b""),
+        (0, b""),
+        (127, b"file missing"),
+        (0, data),
+        (0, b"4"),
+        (0, data),
+    ]
+    result = odoo_ops.read_file_in_environment(
+        TEST_SETTINGS, TEST_TEAM, "main", "/mnt/sample"
+    )
+    assert container.exec_run.call_args_list[3].args[0] == [
+        "head",
+        "-c",
+        "8192",
+        "--",
+        "/mnt/sample",
+    ]
+    if binary:
+        assert "Binary file" in result["error"]
+        assert container.exec_run.call_count == 4
+    else:
+        assert result == {"type": "file", "output": "text", "size": 4}
+
+
+@pytest.mark.parametrize("exit_code", [2, 124, 137, 143])
+def test_search_rejects_failed_grep(mock_docker_client, exit_code):
+    container = mock_docker_client.containers.get.return_value
+    container.exec_run.return_value = (exit_code, b"partial match")
+    with pytest.raises(ExternalCommandError, match=f"exit {exit_code}"):
+        odoo_ops.search_in_environment(TEST_SETTINGS, TEST_TEAM, "main", "term")
+
+
+def test_search_accepts_grep_no_matches(mock_docker_client):
+    container = mock_docker_client.containers.get.return_value
+    container.exec_run.return_value = (1, b"")
+    result = odoo_ops.search_in_environment(TEST_SETTINGS, TEST_TEAM, "main", "term")
+    assert result == {"matches": 0, "output": "", "truncated": False}
+
+
 class TestRunCommandInEnvironment:
     """Docker exec has no shell — pipes and redirections would reach the program
     as literal argv entries. Commands go through `sh -c` unless asked otherwise."""

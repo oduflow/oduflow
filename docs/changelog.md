@@ -4,6 +4,7 @@
 
 ### Upgrade notes
 
+- When re-enabling [production hosting](production.md), Oduflow resumes only applications recorded as running before shutdown. If an older installation has no record, start the desired applications manually with `start_production`.
 - Review [team IDs and service permissions](security.md) before restarting. Ambiguous team IDs are rejected. Host networking, external volumes, privileged mode and added capabilities require explicit team permissions. Images with reserved Oduflow or Traefik labels must be rebuilt without those labels.
 - In port routing mode, sign in again or reopen your shared link. [API clients](web-api.md) must keep the `X-Oduflow-Session` header alongside the session cookie. OAuth refresh tokens expire after 90 days without rotation.
 - Service command execution requires `timeout` with the `-k` option in the image. Commands have a one-hour limit.
@@ -13,7 +14,8 @@
 
 - Team and environment checks now cover cached output, Docker volumes, database cleanup and alternate spellings of branch names. Stack checks retained storage and protected services before applying changes.
 - Backup pruning stops when it cannot verify snapshot references. Point-in-time recovery checks WAL history and requests a fresh base backup after recovery.
-
+- Restoring from a snapshot or environment records the actual filestore file count so the next backup can detect a missing mount.
+- Interrupted Odoo tests report an error and retain the log tail within the byte limit. Failed file reads and searches discard partial output.
 - Environment recreation preserves the agent login, checkout and conversation. Deleting an environment retires its identity. Only startup migration 0012 imports legacy MCP tokens from Docker labels.
 - Production Odoo configuration files and retune backups are private from creation. Cluster restore starts all previously running productions before waiting on their health checks.
 - Template imports through CLI and MCP can stage downloads while unrelated environments are busy. S3 credential rotation also applies to unchanged archives. Scheduled sync reports cleanup failures in its log, checks cron file ownership and monitors workers independently of template mutations.

@@ -4533,17 +4533,14 @@ def reconcile_prod_workloads(client: DockerClient, settings: Settings) -> None:
     container failures are logged so production drift never prevents the
     development tier from starting.
 
-    Remember exactly which applications were running before disablement.
-    A stopped PostgreSQL container alone does not imply a switch transition,
-    except on an install disabled before this record existed.
+    Only the durable list written before shutdown authorizes automatic starts.
+    Older installations without it may have applications stopped by hand.
     """
     resume_path = pathlib.Path(settings.base_data_dir) / ".prod-resume.json"
     try:
         resume = set(json.loads(resume_path.read_text())["containers"])
-        recorded = True
     except FileNotFoundError:
         resume = set()
-        recorded = False
 
     label_filters = [
         f"{settings.managed_label}=true",
@@ -4561,18 +4558,16 @@ def reconcile_prod_workloads(client: DockerClient, settings: Settings) -> None:
                 if decided:
                     wal_monitor.enforce_stop(client, settings, guard)
                 return
-        # Older releases left no record and stopped PostgreSQL last when
-        # disabling, so they resumed every production. Do that once.
-        legacy_resume = not recorded and not _prod_pg_running(client, settings)
+        # Leave the pending list intact through every stage of PG startup.
+        # A retry must still resume the apps if PG started but setup failed.
         ensure_prod_infra(client, settings)
-        if not resume and not legacy_resume:
-            if not recorded:
-                atomic_write_private_json(str(resume_path), {"containers": []})
+        if not resume:
             return
         containers = client.containers.list(all=True, filters={"label": label_filters})
         names = {c.name for c in containers} - {settings.prod_db_container}
-        resume = names if legacy_resume else resume & names
-        atomic_write_private_json(str(resume_path), {"containers": sorted(resume)})
+        if resume - names:
+            resume.intersection_update(names)
+            atomic_write_private_json(str(resume_path), {"containers": sorted(resume)})
         for container in sorted(containers, key=lambda item: item.name):
             if container.name not in resume:
                 continue
@@ -5053,7 +5048,7 @@ def init_system(
 
     # Production hosting is a strict opt-in. Disabled installations stop all
     # managed production workloads without deleting them; enabled installations
-    # ensure PostgreSQL first and then start every production Odoo container.
+    # ensure PostgreSQL first and then resume the recorded applications.
     # Best-effort so production drift never blocks dev environments from starting.
     try:
         reconcile_prod_workloads(client, settings)

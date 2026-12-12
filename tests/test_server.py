@@ -1153,6 +1153,47 @@ def _compact_output_id(response: str) -> str:
 
 
 class TestCompactCommandResponses:
+    @pytest.mark.parametrize("summary_only", [True, False])
+    @pytest.mark.parametrize(
+        "exit_code,completed",
+        [(1, True), (1, False), (124, False), (137, False), (143, False)],
+    )
+    def test_interrupted_odoo_tests_do_not_report_an_earlier_summary(
+        self, exit_code, completed, summary_only
+    ):
+        from oduflow.docker_ops import odoo_ops
+
+        args = {"env_name": "main", "modules": "sale", "summary_only": summary_only}
+        log = b"INFO 0 failed, 0 error(s) of 7 tests\nINFO loading next module"
+        if completed:
+            log += b"\nINFO 1 failed, 0 error(s) of 12 tests"
+        with (
+            patch("oduflow.server._wake_for_work", return_value=""),
+            patch.object(odoo_ops, "get_client") as client,
+            patch.object(
+                odoo_ops,
+                "load_credentials",
+                return_value={"pg_user": "u", "pg_password": "pw"},
+            ),
+            patch.object(odoo_ops, "execute", return_value=(exit_code, log)),
+        ):
+            client.return_value.containers.get.return_value.labels = {
+                TEST_SETTINGS.image_label: "odoo:19.0"
+            }
+            if completed:
+                # Ordinary assertion failures must keep their actual result.
+                result = _call_tool("run_odoo_tests", **args)
+                assert "1 failed, 0 error(s) of 12 tests" in result
+                return
+            with pytest.raises(ToolError, match=f"exit {exit_code}") as exc:
+                _call_tool("run_odoo_tests", **args)
+        message = str(exc.value)
+        assert "0 failed" not in message
+        cached = _call_tool(
+            "read_output", output_id=_compact_output_id(message), mode="tail"
+        )
+        assert "loading next module" in cached
+
     @patch("oduflow.docker_ops.env_ops.ensure_running", return_value=False)
     @patch("oduflow.docker_ops.odoo_ops.run_environment_tests")
     def test_run_odoo_tests_returns_only_the_last_aggregate_summary(

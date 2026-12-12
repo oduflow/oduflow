@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 from contextlib import ExitStack
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -224,6 +225,34 @@ def _restore_patches(manifest, *, container=None):
     )
 
 
+@pytest.mark.parametrize("revision,files", [(0, 0), (1, 3)])
+def test_snapshot_restore_records_actual_filestore_count(tmp_path, revision, files):
+    settings, team = _restore_settings(tmp_path)
+    # Older manifests may contain a revision without a file count.
+    _client, _pg, _s3, patches = _restore_patches(_manifest(revision))
+    with ExitStack() as stack:
+        for patcher in patches:
+            stack.enter_context(patcher)
+        stack.enter_context(patch.object(backup_ops, "_exec_sql"))
+        restore = stack.enter_context(
+            patch.object(
+                backup_ops.chunkstore, "restore", return_value={"files": files}
+            )
+        )
+        nested = stack.enter_context(
+            patch.object(backup_ops.production_registry, "set_nested")
+        )
+        backup_ops.restore_production(settings, team, "erp", "snap")
+
+    assert restore.called == bool(revision)
+    nested.assert_called_once_with(
+        team,
+        "erp",
+        "backup",
+        {"last_restore_id": "snap", "last_filestore_files": files},
+    )
+
+
 def test_chunk_restore_failure_happens_before_live_database_swap(tmp_path):
     settings, team = _restore_settings(tmp_path)
     manifest = _manifest()
@@ -276,6 +305,9 @@ def test_filestore_swap_failure_rolls_database_back(tmp_path):
         for patcher in patches:
             stack.enter_context(patcher)
         stack.enter_context(patch.object(backup_ops.chunkstore, "restore"))
+        nested = stack.enter_context(
+            patch.object(backup_ops.production_registry, "set_nested")
+        )
         stack.enter_context(
             patch.object(
                 backup_ops,
@@ -287,6 +319,7 @@ def test_filestore_swap_failure_rolls_database_back(tmp_path):
         with pytest.raises(OSError, match="filestore swap failed"):
             backup_ops.restore_production(settings, team, "erp", "snap")
 
+    nested.assert_not_called()
     statements = [call.args[2] for call in sql.call_args_list]
     assert f'ALTER DATABASE "{db_name}" RENAME TO "{previous}";' in statements
     assert f'ALTER DATABASE "{staged}" RENAME TO "{db_name}";' in statements
@@ -386,6 +419,50 @@ def test_env_restore_swaps_staged_pair_without_backup_config(tmp_path):
     assert result["healthy"] is True
     assert result["source_environment"] == "feature-x"
     assert result["warning"] == ""
+
+
+def test_env_restore_keeps_empty_mount_guard_for_next_snapshot(tmp_path):
+    settings, team = _restore_settings(tmp_path)
+    registry = backup_ops.production_registry
+    registry.create_production(team, "erp", {"backup": {"last_filestore_files": 9}})
+    set_nested = registry.set_nested
+    _client, _env, patches = _env_restore_patches()
+
+    def stage_files(*args, filestore_dest):
+        root = Path(filestore_dest)
+        (root / "aa").mkdir()
+        (root / "aa" / "attachment").write_bytes(b"data")
+        (root / "empty").touch()
+        (root / "link").symlink_to("aa/attachment")
+        (root / "linked-dir").symlink_to("aa")
+        return []
+
+    with ExitStack() as stack:
+        for patcher in patches:
+            stack.enter_context(patcher)
+        stack.enter_context(patch.object(backup_ops, "_exec_sql"))
+        stack.enter_context(patch.object(registry, "set_nested", set_nested))
+        stack.enter_context(
+            patch.object(
+                production_ops,
+                "_copy_env_data_into_production",
+                side_effect=stage_files,
+            )
+        )
+        backup_ops.restore_production_from_environment(settings, team, "erp", "feature")
+
+    assert registry.get_production(team, "erp")["backup"]["last_filestore_files"] == 2
+    live = Path(production_ops.prod_filestore_dir(team, "erp"))
+    live.rename(live.with_name("offline"))
+    with (
+        patch.object(backup_ops, "get_client"),
+        patch.object(backup_ops, "scoped_dump_role", return_value="prod_user"),
+        patch.object(backup_ops.s3_client, "make_client") as s3,
+        patch.object(backup_ops.s3_client, "multipart_upload_stream", return_value=42),
+        pytest.raises(PrerequisiteNotMetError, match="unexpectedly became empty"),
+    ):
+        backup_ops.snapshot_production(settings, team, "erp")
+    s3.return_value.put_object.assert_not_called()
 
 
 def test_env_restore_copy_failure_leaves_production_running(tmp_path):

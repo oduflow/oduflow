@@ -348,6 +348,8 @@ def test_promotion_copy_and_lifecycle(production_settings, repo):
         settings, team, NAME, "dev"
     )
     assert restored["healthy"]
+    record = production_registry.get_production(team, NAME)
+    assert record["backup"]["last_filestore_files"] > 0
     relative = _attachment(settings, team, PROD, b"new dev")
     _attachment(settings, team, "dev", b"new dev")
     assert prod.get_production_info(settings, team, NAME)["commit"] == info["commit"]
@@ -426,6 +428,8 @@ def test_snapshot_pair_integrity_and_retention(backed_up_settings, repo):
     assert a["filestore"]["revision"] < b["filestore"]["revision"]
     assert b_file.read_bytes() == b"snapshot B"
     assert backup_ops.restore_production(settings, team, NAME, a["id"])["healthy"]
+    record = production_registry.get_production(team, NAME)
+    assert record["backup"]["last_filestore_files"] == a["filestore"]["files"] > 0
     assert not b_file.exists()  # DB-only rollback would leave this blob live.
     _attachment(settings, team, PROD, b"snapshot A")
 

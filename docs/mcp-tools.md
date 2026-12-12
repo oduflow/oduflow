@@ -746,7 +746,12 @@ Lock: environment.
 :   *bool · default `True`* — Upgrade the modules before testing. Set `False` for a much faster re-run when the code is already loaded — but note Odoo then collects only **`post_install`** tests, so plain `TransactionCase` classes at the default `at_install` position report "0 tests". If a class you expect does not run, re-run with `upgrade=True`.
 
 `summary_only`
-:   *bool · default `False`* — Return only Odoo's aggregate `N failed, M error(s) of K tests` line and an `output_id`; the full output stays available through [`read_output`](#read_output).
+:   *bool · default `False`* — Return only Odoo's aggregate `N failed, M error(s) of K tests` line and an `output_id`. Use [`read_output`](#read_output) to inspect the retained log.
+
+In either mode, an interrupted test run reports an error with the exit code
+and, when cached, the `output_id` of the partial log. The log retains up to
+the last 10,000,000 bytes including the truncation marker. The output cache
+also limits the number of lines.
 
 **Use it when**
 
@@ -1148,8 +1153,9 @@ its own database role.
 ### `read_file_in_odoo`
 
 Read a text file, or list a directory, inside the Odoo container. A directory
-path returns a listing (like `ls -la`); a text file returns its contents (first
-100 KB by default). Binary files are not supported — use
+path returns a listing (like `ls -la`). A text file returns its contents up
+to 100 KB. For larger files, specify a line range. If a command fails or
+times out, the tool discards partial results. Binary files are not supported — use
 [`run_odoo_command`](#run_odoo_command) for those.
 
 Prefer this over `run_odoo_command` with `cat` or `ls`.
@@ -1209,7 +1215,8 @@ Lock: environment.
 ### `search_in_odoo`
 
 Recursive fixed-string grep inside the Odoo container, returning matching lines
-with file paths and line numbers.
+with file paths and line numbers. No matches is a successful empty result.
+A failed or timed-out search reports an error and discards partial matches.
 
 **Parameters**
 
