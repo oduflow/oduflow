@@ -129,6 +129,74 @@ def test_restart_recovers_an_interrupted_swap_before_a_clone(publication, monkey
         assert (staging / "filestore" / "attachment").read_text() == "new attachment"
 
 
+@pytest.mark.parametrize("failure", ["remount", "restart"])
+def test_committed_import_retries_overlay_recovery_without_republishing(
+    publication, monkeypatch, failure
+):
+    (
+        settings,
+        team,
+        client,
+        name,
+        live_db,
+        _incoming,
+        previous,
+        catalog,
+        live,
+        staging,
+    ) = publication
+    receipt = Path(system_ops.import_publication_receipt(str(staging), "token"))
+    result = {"status": "imported", "template_name": name}
+    overlays = env_ops.remount_template_overlays
+
+    @contextmanager
+    def fail_on_exit(*args, **kwargs):
+        with overlays(*args, **kwargs) as remount:
+            yield remount
+        remount.failures.append(("feature", f"{failure}: unavailable"))
+
+    with monkeypatch.context() as override:
+        override.setattr(env_ops, "remount_template_overlays", fail_on_exit)
+        with (
+            pytest.raises(ConflictError, match="was published.*feature"),
+            system_ops.publish_imported_template(
+                client,
+                settings,
+                team,
+                name,
+                reload_db=True,
+                dump=str(staging / "dump.sql"),
+                filestore=str(staging / "filestore"),
+                receipt=str(receipt),
+                result=result,
+            ),
+        ):
+            (live / "metadata.json").write_text('{"source_dump_etag": "new"}')
+
+        assert catalog == {live_db: "200", previous: "100"}
+        assert (live / "filestore" / "attachment").read_text() == "new attachment"
+        assert not receipt.exists()
+        with pytest.raises(ConflictError, match="recover all overlays"):
+            system_ops.recover_template_publications(client, settings)
+        assert system_ops.template_publication_pending(team, name)
+        assert not receipt.exists()
+        assert catalog == {live_db: "200", previous: "100"}
+
+    # A finalize retry recovers the original running states and returns the
+    # saved receipt even though the upload has already moved into place.
+    monkeypatch.setattr(system_ops, "get_client", lambda: client)
+    assert (
+        system_ops.finalize_imported_template(
+            settings, team, name, str(staging), token="token"
+        )
+        == result
+    )
+    assert not system_ops.template_publication_pending(team, name)
+    assert json.loads(receipt.read_text()) == result
+    assert catalog == {live_db: "200"}
+    assert (live / "dump.sql").read_text() == "new dump"
+
+
 def test_clone_waits_for_the_template_and_two_replacements_commit(publication):
     (
         settings,

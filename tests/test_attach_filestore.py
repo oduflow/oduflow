@@ -211,3 +211,27 @@ def test_http_transport_cannot_start_rsync_or_read_local_files(monkeypatch, tmp_
         with pytest.raises(PrerequisiteNotMetError, match="local CLI"):
             system_ops._stage_filestore_source(source, "raw", "prepared")
     rsync.assert_not_called()
+
+
+def test_busy_overlay_prevents_filestore_swap(monkeypatch, tmp_path):
+    from contextlib import nullcontext
+    from pathlib import Path
+
+    from oduflow.errors import ConflictError
+
+    team, settings = _team_and_settings(tmp_path)
+    _write_metadata(team)
+    _patch_attach_dependencies(monkeypatch)
+    active = Path(team.get_template_filestore_path("prod"))
+    active.mkdir()
+    (active / "original").write_text("live")
+    archive = tmp_path / "filestore.zip"
+    _zip(archive, {f"60/{HASH_60}": b"new"})
+    monkeypatch.setattr(
+        "oduflow.docker_ops.env_ops.remount_template_overlays",
+        lambda *a, **k: nullcontext(MagicMock(failures=[("dev", "busy")])),
+    )
+    with pytest.raises(ConflictError, match="unmount"):
+        system_ops.attach_filestore(settings, team, "prod", str(archive))
+    assert (active / "original").read_text() == "live"
+    assert not (active / "60").exists()

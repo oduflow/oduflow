@@ -2519,10 +2519,13 @@ class TestUpdateEnvironment:
             assert get_hostname(registry, "main") == "qa"
             # An ordinary subsequent update preserves the explicit assignment.
             container.labels = labels
-            result = env_ops.update_environment(
-                settings, team, "main", pull_image=False, install_dependencies=False
-            )
+            with patch.object(env_ops, "_set_canonical_web_url") as canonical:
+                result = env_ops.update_environment(
+                    settings, team, "main", pull_image=False, install_dependencies=False
+                )
             assert result["hostname"] == "qa"
+            assert canonical.call_args.args[-1] == result["url"]
+            assert canonical.call_args.kwargs["managed_only"] is True
 
     def test_legacy_traefik_environment_gets_a_loopback_port(
         self, mock_docker_client, tmp_path

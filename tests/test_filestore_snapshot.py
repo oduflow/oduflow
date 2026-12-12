@@ -328,7 +328,7 @@ def test_publish_unpins_the_source_environment(tmp_path):
         extra_patches=(
             patch.object(system_ops.os.path, "ismount", lambda path: path == merged),
             patch.object(env_ops, "_unmount_filestore"),
-            patch.object(env_ops, "_wait_unmounted"),
+            patch.object(env_ops, "_require_unmounted"),
             patch.object(env_ops, "_mount_filestore", side_effect=mount),
         ),
     )

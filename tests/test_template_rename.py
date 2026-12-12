@@ -52,3 +52,19 @@ def test_target_collision_raises_conflict(settings, team):
     _make_template(team, "staging")
     with pytest.raises(ConflictError):
         system_ops.rename_template(settings, team, "prod", "staging")
+
+
+def test_directory_only_source_cannot_claim_existing_database(
+    settings, team, monkeypatch
+):
+    from unittest.mock import MagicMock
+
+    source = _make_template(team, "incoming")
+    client = MagicMock()
+    monkeypatch.setattr(system_ops, "get_client", lambda: client)
+    orphan = system_ops.get_template_db_name("staging", team.team_id)
+    monkeypatch.setattr(system_ops, "_db_exists", lambda c, s, db: db == orphan)
+    with pytest.raises(ConflictError, match="database"):
+        system_ops.rename_template(settings, team, "incoming", "staging")
+    assert os.path.isdir(source)
+    assert not os.path.exists(team.get_template_dir("staging"))

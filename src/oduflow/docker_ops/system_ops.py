@@ -5558,6 +5558,15 @@ def publish_imported_template(
                 journal.unlink()
                 shutil.rmtree(directory, ignore_errors=True)
             raise
+        # Remounts and restarts run on context exit, after the new snapshot
+        # has committed. Keep the journal and its original running states so
+        # recovery can finish the work without undoing the publication.
+        if remount.failures:
+            failed = ", ".join(sorted({env for env, _ in remount.failures}))
+            raise ConflictError(
+                f"Template {name!r} was published, but these environments could "
+                f"not be remounted or restarted: {failed}. Retry the import to recover."
+            )
         _finish_template_publication(client, settings, team, state)
 
 
@@ -6396,42 +6405,81 @@ def _check_template_publish_allowed(
 
 
 @contextlib.contextmanager
-def _publishing_template(team: TeamSettings, template_name: str) -> Iterator[str]:
-    """Create the template dir for a publish and leave nothing ready if it fails.
+def _publishing_template(
+    client: DockerClient,
+    settings: Settings,
+    team: TeamSettings,
+    template_name: str,
+    source_db: str,
+    *,
+    role: str,
+    container_name: str | None = None,
+) -> Iterator[str]:
+    """Stage a dump, replace the database and guard the matching filestore.
 
-    The directory is the first thing a publish leaves behind and the first thing
-    anyone checks for, so a dump or restore that failed halfway must not leave
-    an empty one: readers would take it for a template. A directory this publish
-    created is removed. Re-baselining an existing template keeps its files, but
-    its metadata is dropped: the database was replaced before the filestore and
-    metadata were, so what is left is a mix of two snapshots (or a partial
-    restore) that ``template_is_ready`` must not report as usable until the
-    publish is repeated.
+    A failed pg_dump has no effect on a previous publication. Once restoration
+    begins, keep the template unavailable until the caller has installed the
+    corresponding filestore and metadata, including on a first publication.
     """
     template_dir = team.get_template_dir(template_name)
     created = not os.path.isdir(template_dir)
     os.makedirs(template_dir, exist_ok=True)
+    dump_path = os.path.join(template_dir, "dump.pgdump")
     marker = _incomplete_template(team, template_name)
     publishing = marker.parent / ".publishing"
-    marker.touch()
-    publishing.touch()
+    replacing = restored = False
     try:
-        yield template_dir
+        logger.info("Dumping database %s as %s", source_db, role)
+        with _staged_db_dump(
+            client,
+            settings,
+            team,
+            source_db,
+            dump_path,
+            role=role,
+            container_name=container_name,
+        ) as staged_dump:
+            # The staged file is installed only after PostgreSQL accepts it.
+            publishing.touch()
+            replacing = True
+            marker.touch()
+            reload_template(
+                settings,
+                team,
+                template_name=template_name,
+                dump_path=staged_dump,
+                persist_dump=False,
+            )
+            restored = True
+        _remove_legacy_dumps(template_dir)
+        yield dump_path
         marker.unlink(missing_ok=True)
     except BaseException:
-        if created:
+        # A failed restore can itself leave a database behind. Only remove a
+        # new directory (and its guard) when there cannot be a database to use.
+        discard = created and not replacing
+        if created and replacing and not restored:
+            try:
+                discard = not _db_exists(
+                    client, settings, get_template_db_name(template_name, team.team_id)
+                )
+            except Exception:
+                logger.exception(
+                    "Could not verify cleanup of template %s", template_name
+                )
+        if discard:
             shutil.rmtree(template_dir, ignore_errors=True)
-        else:
+        elif replacing:
             with contextlib.suppress(OSError):
                 os.remove(team.get_template_metadata_path(template_name))
             logger.warning(
-                "Publish into template %s failed after its database was "
-                "replaced; the template is marked not ready until republished",
+                "Template %s is incomplete after a failed publish. Republish it before use.",
                 template_name,
             )
         raise
     finally:
-        publishing.unlink(missing_ok=True)
+        if replacing:
+            publishing.unlink(missing_ok=True)
 
 
 def _remove_legacy_dumps(template_dir: str) -> None:
@@ -6599,7 +6647,6 @@ def publish_env_as_template(
     # environment without one is refused before anything is touched.
     dump_role = scoped_dump_role(client, settings, team, env_name)
 
-    dump_path = os.path.join(team.get_template_dir(template_name), "dump.pgdump")
     env_paths = get_filestore_paths(env_name, team.workspaces_dir)
     branch_merged = env_paths["merged"]
     template_filestore_path = team.get_template_filestore_path(template_name)
@@ -6636,25 +6683,11 @@ def publish_env_as_template(
                 sc.start()
 
             cleanup.callback(restart_source)
-        template_dir = cleanup.enter_context(_publishing_template(team, template_name))
-        # 1-2. pg_dump the branch DB, then rebuild the template DB from it, and
-        # only then move the dump into the template dir — a failed restore
-        # leaves no half-published template behind. Ownership is stripped at
-        # restore time (pg_restore --no-owner in reload_template), NOT here:
-        # --no-owner is ignored by pg_dump for the -Fc archive format.
-        logger.info("Dumping branch database %s as %s", env_db, dump_role)
-        with _staged_db_dump(
-            client, settings, team, env_db, dump_path, role=dump_role
-        ) as staged_dump:
-            logger.info("Branch dump saved to %s", staged_dump)
-            reload_template(
-                settings,
-                team,
-                template_name=template_name,
-                dump_path=staged_dump,
-                persist_dump=False,
+        dump_path = cleanup.enter_context(
+            _publishing_template(
+                client, settings, team, template_name, env_db, role=dump_role
             )
-        _remove_legacy_dumps(template_dir)
+        )
 
         # Snapshot the source env's merged filestore while it is still mounted.
         # Link against the baseline the env is currently mounted on (where
@@ -6695,11 +6728,15 @@ def publish_env_as_template(
                 reset_upper=reset_env_changes,
                 exclude_envs=(env_name,),
             ) as remount:
+                if remount.failures:
+                    raise ConflictError(
+                        f"Could not unmount all overlays for template {template_name!r}."
+                    )
                 # Unmount the source overlay (after snapshot) so its lower can
                 # change.
                 if source_is_overlay:
                     env_ops._unmount_filestore(env_name, team)
-                    env_ops._wait_unmounted(branch_merged)
+                    env_ops._require_unmounted(branch_merged)
 
                 if snapshot_dir and os.path.isdir(snapshot_dir):
                     _install_filestore_snapshot(
@@ -6846,32 +6883,15 @@ def publish_production_as_template(
         container_name=settings.prod_db_container,
     )
 
-    dump_path = os.path.join(team.get_template_dir(template_name), "dump.pgdump")
-    with _publishing_template(team, template_name) as template_dir:
-        # The dump is streamed out of the production cluster straight to its
-        # staging file (nothing lands in the production container's writable
-        # layer) and restored into the dev cluster; only once that succeeded
-        # does it become the template's dump.
-        logger.info("Dumping production database %s as %s", prod_db, dump_role)
-        with _staged_db_dump(
-            client,
-            settings,
-            team,
-            prod_db,
-            dump_path,
-            role=dump_role,
-            container_name=settings.prod_db_container,
-        ) as staged_dump:
-            logger.info("Production dump staged at %s", staged_dump)
-            reload_template(
-                settings,
-                team,
-                template_name=template_name,
-                dump_path=staged_dump,
-                persist_dump=False,
-            )
-        _remove_legacy_dumps(template_dir)
-
+    with _publishing_template(
+        client,
+        settings,
+        team,
+        template_name,
+        prod_db,
+        role=dump_role,
+        container_name=settings.prod_db_container,
+    ) as dump_path:
         # A production filestore is a plain directory (never an overlay), so
         # there is no source overlay to unmount and remount here — only the
         # template's own consumers need the swap protection.
@@ -6895,6 +6915,10 @@ def publish_production_as_template(
                 template_name,
                 reset_upper=reset_env_changes,
             ) as remount:
+                if remount.failures:
+                    raise ConflictError(
+                        f"Could not unmount all overlays for template {template_name!r}."
+                    )
                 if snapshot_dir and os.path.isdir(snapshot_dir):
                     _install_filestore_snapshot(
                         client,
@@ -7065,6 +7089,10 @@ def attach_filestore(
                 reset_upper=reset_env_changes,
             ) as remount,
         ):
+            if remount.failures:
+                raise ConflictError(
+                    f"Could not unmount all overlays for template {template_name!r}."
+                )
             had_previous = os.path.exists(target_filestore)
             os.makedirs(os.path.dirname(target_filestore), exist_ok=True)
             if had_previous:
@@ -8487,9 +8515,9 @@ def rename_template(
         )
 
     db_renamed = False
+    if _db_exists(client, settings, new_db):
+        raise ConflictError(f"A template database named '{new_db}' already exists.")
     if _db_exists(client, settings, old_db):
-        if _db_exists(client, settings, new_db):
-            raise ConflictError(f"A template database named '{new_db}' already exists.")
         _wait_pg_ready(client, settings)
         _exec_sql(
             client,
