@@ -58,7 +58,8 @@ class Server:
             boot=self.settings,
         )
         app = Starlette()
-        mount_web_ui(app, lambda: self.settings, LockManager(), self.runtime)
+        self.locks = LockManager()
+        mount_web_ui(app, lambda: self.settings, self.locks, self.runtime)
         self.client = TestClient(app, base_url="http://testserver")
 
     def _build(self, raw):
@@ -217,6 +218,39 @@ class TestState:
         state = srv.state()
         assert "syntax" in state["file_error"]
         assert state["values"] is None
+
+    def test_reload_cannot_publish_an_old_snapshot_after_a_save(self, srv):
+        from concurrent.futures import ThreadPoolExecutor, TimeoutError
+
+        srv.login()
+        revision = srv.state()["revision"]
+        entered, release = threading.Event(), threading.Event()
+        real_apply = cs.apply_live
+
+        def slow_reload(runtime, raw):
+            if raw["lifecycle"]["auto_stop_hours"] == 48:
+                entered.set()
+                assert release.wait(5)
+            return real_apply(runtime, raw)
+
+        body = {
+            "changes": [{"path": ["lifecycle", "auto_stop_hours"], "value": 7}],
+            "revision": revision,
+        }
+        with (
+            patch.object(cs, "apply_live", side_effect=slow_reload),
+            ThreadPoolExecutor(2) as pool,
+        ):
+            reload = pool.submit(srv.client.post, "/admin/api/reload", json={})
+            assert entered.wait(5)
+            save = pool.submit(srv.client.post, "/admin/api/apply", json=body)
+            try:
+                with pytest.raises(TimeoutError):
+                    save.result(timeout=0.25)
+            finally:
+                release.set()
+            assert reload.result().status_code == save.result().status_code == 200
+        assert srv.settings.auto_stop_hours == 7
 
     def test_reload_applies_hand_edited_live_values(self, srv):
         srv.login()
@@ -421,6 +455,46 @@ class TestSave:
 
 
 class TestRestart:
+    def test_bad_hand_edit_does_not_schedule_restart(self, srv):
+        srv.login()
+        srv.path.write_text("invalid = [")
+        assert srv.client.post("/admin/api/restart", json={}).status_code == 400
+        assert srv.restarts == 0
+        with srv.locks.env_lock("dev", "1"):
+            pass
+
+    def test_restart_blocks_new_operations_until_exit(self, srv, monkeypatch):
+        from oduflow.errors import BusyError
+
+        monkeypatch.setattr(threading.Timer, "start", lambda self: None)
+        srv.login()
+        assert srv.client.post("/admin/api/restart", json={}).status_code == 200
+        assert srv.client.post("/admin/api/restart", json={}).status_code == 409
+        assert srv.client.post("/admin/api/reload", json={}).status_code == 409
+        with pytest.raises(BusyError, match="restart"):
+            srv.locks.acquire_env("dev", "1")
+        with pytest.raises(BusyError, match="restart"):
+            srv.locks.acquire_system()
+        with pytest.raises(BusyError, match="restart"):
+            srv.locks.acquire_team("1")
+        srv.locks.cancel_restart()
+        with srv.locks.env_lock("dev", "1"):
+            pass
+
+    def test_removing_last_dashboard_password_stays_pending(self, srv):
+        srv.login()
+        srv.path.write_text(
+            srv.path.read_text().replace(f'ui_password = "{TEAM_PW}"', "")
+            + "\n[server]\nallow_insecure_http = true\n"
+        )
+        response = srv.client.post("/admin/api/reload", json={})
+        assert response.status_code == 200, response.text
+        assert srv.settings.teams["1"].ui_password == TEAM_PW
+        assert any(
+            c["path"] == ["team", "1", "ui_password"]
+            for c in response.json()["pending"]
+        )
+
     def test_refused_while_operations_run(self, srv):
         srv.login()
         srv.busy = ["environment 'feature-x' (pull_and_apply, running for 1m00s)"]

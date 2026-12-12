@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import stat
 from pathlib import Path
@@ -123,6 +124,14 @@ class TestApplyChanges:
         out = _apply(out, {"path": ["lifecycle", "auto_stop_hours"], "unset": True})
         assert "auto_stop_hours" not in out
         assert Settings.from_raw(cs.parse_text(out), "x").auto_stop_hours == 48
+
+    @pytest.mark.parametrize("value", [True, False, {}, "true", "false", "{}"])
+    def test_tls_selector(self, value):
+        out = _apply(BASE, {"path": ["routing", "tls"], "value": value})
+        assert (
+            cs.parse_text(out)["routing"]["tls"]
+            == {"true": True, "false": False, "{}": {}}[str(value).lower()]
+        )
 
     def test_tls_inline_table(self):
         out = _apply(BASE, {"path": ["routing", "tls"], "value": "{}"})
@@ -600,3 +609,87 @@ def test_opencode_provider_is_a_console_table_that_applies_live():
             ),
             "x",
         )
+
+
+def test_console_checks_postgres_image_without_running_candidates(monkeypatch):
+    from oduflow import postgres_migration as pm
+
+    def unexpected(*args):
+        pytest.fail("validation must not pull or run images")
+
+    monkeypatch.setattr(pm, "_local_image", unexpected)
+    monkeypatch.setattr(pm, "_binary_major", unexpected)
+    monkeypatch.setattr(pm, "get_client", unexpected)
+    running, _ = cs.validate_text(BASE, "x")
+    with pytest.raises(ConfigError, match="PostgreSQL 18"):
+        cs.validate_text(
+            BASE + '[database]\nimage = "postgres:18"\n', "x", running=running
+        )
+    cs.validate_text(
+        BASE + '[database]\nimage = "custom/pg:latest"\n', "x", running=running
+    )
+    cs.validate_text(BASE, "x", running=running)
+
+    monkeypatch.setattr(pm, "get_client", object)
+    monkeypatch.setattr(
+        pm, "_initialized", lambda *args: [("dev", "dev-db", "vol", None, 17)]
+    )
+    with pytest.raises(ConfigError, match="cannot be downgraded"):
+        cs.validate_text(
+            BASE + '[database]\nimage = "postgres:15"\n', "x", running=running
+        )
+
+
+@pytest.mark.parametrize(
+    ("variable", "text"),
+    [
+        ("ODUFLOW_TEAM_2_AUTH_TOKEN", '[team.2]\nauth_token = "ignored"\n'),
+        ("ODUFLOW_BACKUP_SECRET_KEY", '[backup]\nsecret_key = "ignored"\n'),
+    ],
+)
+def test_new_sections_cannot_shadow_environment_overrides(monkeypatch, variable, text):
+    monkeypatch.setenv(variable, "injected")
+    with pytest.raises(ConfigError, match=variable):
+        cs.check_console_policy(cs.parse_text(BASE), cs.parse_text(BASE + text))
+
+
+def test_nonstring_credentials_are_masked_in_state_and_diffs():
+    text = "[team.1]\nui_password = 12345678\nauth_token = false\n"
+    masked = cs.form_values(cs.parse_text(text))["team"]["1"]
+    assert (
+        masked["ui_password"] == masked["auth_token"] == {"$secret": True, "set": True}
+    )
+    diff = cs.masked_diff("", text)
+    assert "12345678" not in diff and "false" not in diff
+    assert diff.count(cs.MASK) == 2
+
+
+def test_invalid_toml_never_echoes_agent_variables():
+    bad = BASE + '[team.1.agent_env]\nDATABASE_URL = "sensitive-url"\n[broken\n'
+    for diff in (cs.masked_diff(BASE, bad), cs.masked_diff(bad, BASE)):
+        assert "sensitive-url" not in diff
+        assert "password-one" not in diff
+
+
+def test_nonfinite_values_are_json_safe_for_raw_editor():
+    raw = cs.parse_text("[backup]\nthresholds = [nan, +inf, -inf]\n")
+    masked = cs.form_values(raw)
+    json.dumps(masked, allow_nan=False)
+    assert masked["backup"]["thresholds"] == ["nan", "inf", "-inf"]
+
+
+def test_failed_replace_does_not_publish_or_retain_history(tmp_path, monkeypatch):
+    path = _write(tmp_path)
+
+    def fail(*args):
+        assert cs.list_history(path) == []
+        raise OSError("replacement failed")
+
+    monkeypatch.setattr(cs, "replace_config_file", fail)
+    with pytest.raises(OSError, match="replacement failed"):
+        cs.write_config(
+            path, BASE + "# new\n", cs.revision_of(BASE), note="failed", paths=[]
+        )
+    assert Path(path).read_text() == BASE
+    assert cs.list_history(path) == []
+    assert {f.name for f in Path(cs.history_dir(path)).iterdir()} == {".lock"}

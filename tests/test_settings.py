@@ -68,6 +68,84 @@ class TestSettings:
         with pytest.raises(ValueError, match="port_range"):
             Settings.from_toml(str(toml))
 
+    @pytest.mark.parametrize(
+        "key",
+        [
+            "allow_insecure_http",
+            "allow_local_path",
+            "trace",
+            "disable_telemetry",
+            "agent_feedback",
+        ],
+    )
+    @pytest.mark.parametrize("value", ['"false"', "0", "1"])
+    def test_server_flags_require_toml_booleans(self, tmp_path, key, value):
+        toml = tmp_path / "oduflow.toml"
+        toml.write_text(
+            f'[server]\n{key} = {value}\n[team.1]\nhostname = "localhost"\n'
+        )
+        with pytest.raises(ValueError, match=f"{key} must be a boolean"):
+            Settings.from_toml(str(toml))
+
+    def test_quoted_false_cannot_enable_agent(self, tmp_path):
+        toml = tmp_path / "oduflow.toml"
+        toml.write_text('[team.1]\nhostname = "localhost"\nagent_enabled = "false"\n')
+        with pytest.raises(ValueError, match="agent_enabled must be a boolean"):
+            Settings.from_toml(str(toml))
+
+    @pytest.mark.parametrize("port", [0, -1, 65536, True, 8000.5, "8000"])
+    def test_invalid_listener_port(self, port):
+        raw = {"server": {"port": port}, "team": {"1": {"hostname": "localhost"}}}
+        with pytest.raises(ValueError, match=r"\[server\] port"):
+            Settings.from_raw(raw, "oduflow.toml").validate()
+
+    @pytest.mark.parametrize(
+        "ports",
+        [
+            [0, 100],
+            [-1, 1],
+            [1, 65537],
+            [70000, 70100],
+            [True, 100],
+            [3, 5.5],
+            ["3", 5],
+        ],
+    )
+    def test_invalid_allocation_ports(self, ports):
+        raw = {"team": {"1": {"hostname": "localhost", "port_range": ports}}}
+        with pytest.raises(ValueError, match="port[ _]range"):
+            Settings.from_raw(raw, "oduflow.toml").validate()
+
+    @pytest.mark.parametrize("port, ports", [(1, [65535, 65536]), (65535, [1, 2])])
+    def test_listener_and_allocation_port_boundaries(self, port, ports):
+        raw = {
+            "server": {"port": port},
+            "team": {"1": {"hostname": "localhost", "port_range": ports}},
+        }
+        settings = Settings.from_raw(raw, "oduflow.toml")
+        settings.validate()
+        team = settings.teams["1"]
+        assert settings.port == port
+        assert list(range(team.port_range_start, team.port_range_end)) == [ports[0]]
+
+    @pytest.mark.parametrize(
+        "key", ["auto_stop_hours", "auto_delete_hours", "prod_purge_hours"]
+    )
+    @pytest.mark.parametrize("value", [True, False, 1.75, "1", -1])
+    def test_lifecycle_requires_nonnegative_whole_hours(self, key, value):
+        raw = {"lifecycle": {key: value}, "team": {"1": {"hostname": "localhost"}}}
+        with pytest.raises(ValueError, match=key):
+            Settings.from_raw(raw, "oduflow.toml").validate()
+
+    @pytest.mark.parametrize(
+        "key", ["environment_slots", "service_slots", "db_quota_gb", "disk_quota_gb"]
+    )
+    @pytest.mark.parametrize("value", [True, False, 0.75, "2"])
+    def test_team_limits_must_be_integers(self, key, value):
+        raw = {"team": {"1": {"hostname": "localhost", key: value}}}
+        with pytest.raises(ValueError, match=key):
+            Settings.from_raw(raw, "oduflow.toml")
+
     def test_lifecycle_from_toml(self, tmp_path):
         toml = tmp_path / "oduflow.toml"
         toml.write_text(
@@ -465,6 +543,63 @@ class TestSettings:
 
         with pytest.raises(ValueError, match="duplicate hostname"):
             Settings(teams={"1": t1, "2": t2}).validate()
+
+    @pytest.mark.parametrize(
+        "hostname",
+        [
+            "demo.example.com:8000",
+            "https://demo.example.com:443/",
+            "https://demo.example.com/path",
+            "user@demo.example.com",
+            "demo.example.com?filter",
+            "demo.example.com#section",
+            "demo..example.com",
+            "demo example.com",
+        ],
+    )
+    def test_team_requires_plain_hostname(self, hostname):
+        with pytest.raises(ValueError, match="plain hostname"):
+            Settings.from_raw(
+                {"team": {"1": {"hostname": hostname}}}, "oduflow.toml"
+            ).validate()
+
+    @pytest.mark.parametrize(
+        "value, expected",
+        [
+            ("https://demo.example.com/", "demo.example.com"),
+            ("http://localhost/", "localhost"),
+            ("127.0.0.1", "127.0.0.1"),
+        ],
+    )
+    def test_team_hostname_is_usable_for_lookup(self, value, expected):
+        raw = {"team": {"1": {"hostname": value}}}
+        settings = Settings.from_raw(raw, "oduflow.toml")
+        settings.validate()
+        team = settings.teams["1"]
+        assert team.hostname == expected
+        assert settings.get_team_by_hostname(f"{expected}:8000") is team
+
+    @pytest.mark.parametrize(
+        "password, expected", [("  team password ", "team password"), ("   ", "")]
+    )
+    def test_dashboard_password_matches_trimmed_login(self, password, expected):
+        raw = {"team": {"1": {"hostname": "localhost", "ui_password": password}}}
+        settings = Settings.from_raw(raw, "oduflow.toml")
+        assert settings.teams["1"].ui_password == expected
+
+    def test_trimmed_dashboard_passwords_must_still_be_unique(self):
+        raw = {
+            "team": {
+                "1": {"hostname": "one", "ui_password": " team-password "},
+                "2": {
+                    "hostname": "two",
+                    "ui_password": "team-password",
+                    "port_range": [50100, 50200],
+                },
+            }
+        }
+        with pytest.raises(ValueError, match="Duplicate ui_password"):
+            Settings.from_raw(raw, "oduflow.toml").validate()
 
     def test_get_team_by_hostname_is_case_insensitive_and_strips_port(self):
         team = TeamSettings(team_id="1", hostname="Oduflow.Example.com")
@@ -1115,6 +1250,36 @@ class TestExtraRoutes:
         )
         with pytest.raises(ValueError, match="url must start with http"):
             Settings.from_toml(str(toml)).validate()
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "http://",
+            "https:///path",
+            "http://:8080",
+            "https://server:",
+            "http://host name:80",
+            "http://server:0",
+            "http://server:65536",
+            "https://server:not-a-port",
+            "https://[::1",
+        ],
+    )
+    def test_route_requires_valid_upstream_authority(self, tmp_path, url):
+        toml = self._traefik_toml(
+            tmp_path, f'[route.r]\nhost = "api.example.com"\nurl = "{url}"\n'
+        )
+        with pytest.raises(ValueError, match="valid upstream"):
+            Settings.from_toml(str(toml)).validate()
+
+    @pytest.mark.parametrize("url", ["http://[::1]:8080/api", "https://host/path?q=1"])
+    def test_route_keeps_valid_upstream_urls(self, tmp_path, url):
+        toml = self._traefik_toml(
+            tmp_path, f'[route.r]\nhost = "api.example.com"\nurl = "{url}"\n'
+        )
+        settings = Settings.from_toml(str(toml))
+        settings.validate()
+        assert settings.extra_routes[0].url == url
 
     def test_route_host_collision_with_team_rejected(self, tmp_path):
         toml = self._traefik_toml(

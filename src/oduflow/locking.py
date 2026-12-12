@@ -426,6 +426,7 @@ class LockManager:
         # mutual exclusion (and its holder hints).
         self._active_prod_keys: set[str] = set()
         self._system_holder: _Holder | None = None
+        self._restart_pending = False
         self._map_lock = threading.Lock()  # protects dict access
 
     def _acquire_files(
@@ -436,6 +437,10 @@ class LockManager:
         Files are never unlinked: replacing an inode would split the lock space.
         All acquires are nonblocking, including mixed key/team acquisition.
         """
+        # All acquisition paths pass here while holding _map_lock, including
+        # in-memory locks. Nothing may start between reservation and exec.
+        if self._restart_pending:
+            raise BusyError("Server restart is pending. Try again after restart.")
         if not self.lock_dir:
             return
         import fcntl
@@ -785,6 +790,19 @@ class LockManager:
         with self._map_lock:
             self._release_files("system", "system")
             self._system_holder = None
+
+    def reserve_restart(self) -> None:
+        """Atomically transition from idle to refusing new work."""
+        with self._map_lock:
+            if self._restart_pending:
+                raise BusyError("A server restart is already pending.")
+            if self._env_holders or self._team_holders or self._system_holder:
+                raise BusyError("Operations are running. Wait for them to finish.")
+            self._restart_pending = True
+
+    def cancel_restart(self) -> None:
+        with self._map_lock:
+            self._restart_pending = False
 
     def active_operations(self) -> list[str]:
         """Human-readable list of operations holding a lock right now.

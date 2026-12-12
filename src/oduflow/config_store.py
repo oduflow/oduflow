@@ -31,6 +31,7 @@ import fcntl
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -38,7 +39,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
@@ -414,7 +415,7 @@ def check_http_auth(settings: Settings) -> None:
 
 
 def validate_text(
-    text: str, path: str, *, http: bool = True
+    text: str, path: str, *, http: bool = True, running: Settings | None = None
 ) -> tuple[Settings, dict[str, Any]]:
     """Dry-run ``text`` through the boot parser; raise ConfigError if refused."""
     raw = parse_text(text)
@@ -428,6 +429,16 @@ def validate_text(
         validate_etc_dir(settings.etc_dir)
         if http:
             check_http_auth(settings)
+        from oduflow import postgres_migration
+
+        try:
+            postgres_migration.validate_image_change(settings, running)
+        except PrerequisiteNotMetError:
+            raise
+        except Exception as exc:
+            raise ConfigError(
+                "Could not verify the PostgreSQL cluster versions."
+            ) from exc
     except PrerequisiteNotMetError as exc:
         raise ConfigError(str(exc)) from exc
     except (ValueError, TypeError, AttributeError, KeyError, OverflowError) as exc:
@@ -440,7 +451,7 @@ def check_console_policy(old_raw: dict[str, Any], new_raw: dict[str, Any]) -> No
     # A key an environment variable overrides is changed by changing the
     # variable; editing the file would only look like it worked. Dropping the
     # whole team or [backup] table stays allowed.
-    for path, var in env_overrides(old_raw):
+    for path, var in sorted(set(env_overrides(old_raw)) | set(env_overrides(new_raw))):
         if _get(new_raw, path[:-1]) is None:
             continue
         if _get(old_raw, path) != _get(new_raw, path):
@@ -552,6 +563,19 @@ def diff_raw(
             and f.restart_if(boot)
         ):
             apply = schema.RESTART
+        # Middleware is mounted at boot. A newly added team is itself
+        # restart-only, so its password cannot keep live login working.
+        if len(path) == 3 and path[0] == "team" and path[2] == "ui_password" and not b:
+            before, after = old.get("team"), new.get("team")
+            if (
+                isinstance(before, dict)
+                and isinstance(after, dict)
+                and not any(
+                    tid in before and isinstance(team, dict) and team.get("ui_password")
+                    for tid, team in after.items()
+                )
+            ):
+                apply = schema.RESTART
         out.append(
             LeafChange(
                 path=path,
@@ -652,8 +676,11 @@ def mask_raw(raw: Any, prefix: tuple[str, ...] = ()) -> Any:
         if prefix and prefix[-1] == "agent_env":
             return {str(k): {"$secret": True, "set": bool(v)} for k, v in raw.items()}
         return {str(k): mask_raw(v, prefix + (str(k),)) for k, v in raw.items()}
-    if isinstance(raw, str) and prefix and schema.is_secret_path(prefix):
-        return {"$secret": True, "set": bool(raw)}
+    if prefix and schema.is_secret_path(prefix):
+        # The boot parser stringifies TOML scalars, including false and 0.
+        return {"$secret": True, "set": raw is not None and raw != ""}
+    if isinstance(raw, float) and not math.isfinite(raw):
+        return str(raw)
     if isinstance(raw, (datetime,)):
         return raw.isoformat()
     if isinstance(raw, list):
@@ -708,13 +735,9 @@ def mask_text(text: str, changed: set[tuple[str, ...]] | None = None) -> str:
     try:
         doc = tomlkit.parse(text)
     except Exception:
-        # Unparseable text cannot be masked structurally; mask whole lines.
-        return "\n".join(
-            re.sub(r"=.*", f'= "{MASK}"', line)
-            if re.search(r"(password|token|secret|key)\s*=", line, re.I)
-            else line
-            for line in text.splitlines()
-        )
+        # Syntax errors destroy table context. A line-by-line fallback
+        # cannot safely identify arbitrary agent variables or multiline values.
+        return "# Invalid TOML omitted from the masked preview.\n"
 
     def walk(node: Any, prefix: tuple[str, ...]) -> None:
         for key in list(node.keys()):
@@ -722,7 +745,7 @@ def mask_text(text: str, changed: set[tuple[str, ...]] | None = None) -> str:
             path = prefix + (str(key),)
             if isinstance(item, (*_TABLES, InlineTable)):
                 walk(item, path)
-            elif isinstance(item, str) and item and schema.is_secret_path(path):
+            elif item != "" and schema.is_secret_path(path):
                 marker = f"{MASK} (changed)" if changed and path in changed else MASK
                 node[key] = marker
 
@@ -860,31 +883,38 @@ def write_config(
             return current.revision
         entry_id = _new_history_id()
         directory = history_dir(config_path)
-        atomic_write_private_text(
-            os.path.join(directory, f"{entry_id}.before.toml"), current.text
-        )
-        atomic_write_private_text(
-            os.path.join(directory, f"{entry_id}.after.toml"), new_text
-        )
+        before = os.path.join(directory, f"{entry_id}.before.toml")
+        after = os.path.join(directory, f"{entry_id}.after.toml")
+        metadata = os.path.join(directory, f"{entry_id}.json")
+        pending = metadata + ".pending"
         new_revision = revision_of(new_text)
-        atomic_write_private_text(
-            os.path.join(directory, f"{entry_id}.json"),
-            json.dumps(
-                {
-                    "id": entry_id,
-                    "ts": time.time(),
-                    "note": note,
-                    "paths": paths,
-                    "actor": actor,
-                    "before": current.revision,
-                    "after": new_revision,
-                },
-                indent=2,
-            )
-            + "\n",
-        )
-        replace_config_file(config_path, new_text)
-        _prune_history(directory)
+        entry = {
+            "id": entry_id,
+            "ts": time.time(),
+            "note": note,
+            "paths": paths,
+            "actor": actor,
+            "before": current.revision,
+            "after": new_revision,
+        }
+        try:
+            atomic_write_private_text(before, current.text)
+            atomic_write_private_text(after, new_text)
+            # Readers discover an entry by its JSON file. Prepare all three
+            # files first, but publish the entry only once replacement succeeds.
+            atomic_write_private_text(pending, json.dumps(entry, indent=2) + "\n")
+            replace_config_file(config_path, new_text)
+        except BaseException:
+            for filename in (before, after, pending):
+                with suppress(OSError):
+                    os.unlink(filename)
+            raise
+        try:
+            os.replace(pending, metadata)
+            _prune_history(directory)
+        except OSError:
+            # The config is already committed. Let its live settings take effect.
+            logger.exception("Could not finalize configuration history %s", entry_id)
     return new_revision
 
 
