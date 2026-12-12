@@ -7631,11 +7631,26 @@ def finalize_imported_template(
                 }
         except FileNotFoundError:
             actual = set()
+        # A crash after the chunk rename can leave its extraction directory
+        # beside it. Only discard these leftovers once every chunk is complete.
+        leftovers = actual.intersection(
+            f".incoming_{chunk}" for chunk in expected_chunks
+        )
+        actual -= leftovers
         if actual != expected_chunks:
             raise PrerequisiteNotMetError(
                 f"Filestore chunks do not match the backup. Missing: {sorted(expected_chunks - actual)}. "
                 f"Unexpected: {sorted(actual - expected_chunks)}. Check the staged import before retrying."
             )
+        if incoming_fs:
+            for name in leftovers:
+                with contextlib.suppress(FileNotFoundError):
+                    shutil.rmtree(os.path.join(incoming_fs, name))
+        elif not expected_chunks:
+            # No uploads created a directory. Publish an empty one through
+            # the normal swap so a failed import can restore old attachments.
+            os.makedirs(staged_fs, exist_ok=True)
+            incoming_fs = staged_fs
 
     client = get_client()
     prepare_template_import(client, settings, team, template_name)

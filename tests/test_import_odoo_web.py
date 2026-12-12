@@ -1332,6 +1332,75 @@ def test_finalize_full_import_records_filestore(tmp_path):
     chown.assert_called_once()
 
 
+@pytest.mark.parametrize("chunk", ["ab", "checklist"])
+def test_finalize_resumes_after_chunk_rename(tmp_path, chunk):
+    client, settings, team = _client(tmp_path)
+    token, _ = _mint(client)
+    staging = _stage_database(team)
+    staged = Path(staging) / "filestore"
+    (staged / chunk).mkdir(parents=True)
+    (staged / chunk / "f").write_bytes(b"blob")
+    # The server stopped between renaming the chunk and cleaning up its parent.
+    (staged / f".incoming_{chunk}").mkdir()
+    status = client.get(
+        "/api/templates/import/status", headers={"Authorization": f"Bearer {token}"}
+    ).json()
+    assert status["progress"]["filestore_chunks"] == [chunk]
+
+    result, _, _ = _finalize_with_mocks(
+        settings, team, staging, expected_chunks={chunk}
+    )
+
+    live = Path(team.get_template_filestore_path("zipfit"))
+    assert list(live.iterdir()) == [live / chunk]
+    assert (live / chunk / "f").read_bytes() == b"blob"
+    assert result["filestore"] == "imported"
+
+
+def test_finalize_empty_inventory_replaces_old_filestore_atomically(tmp_path):
+    _, settings, team = _client(tmp_path)
+    staging = _stage_database(team)
+    live = Path(team.get_template_filestore_path("zipfit"))
+    (live / "ff").mkdir(parents=True)
+    old = live / "ff" / "old"
+    old.write_bytes(b"old")
+
+    def fail_swap(*args):
+        assert list(live.iterdir()) == []
+        raise RuntimeError("swap failed")
+
+    with (
+        patch.object(system_ops, "_publication_swap", fail_swap),
+        pytest.raises(RuntimeError, match="swap failed"),
+    ):
+        _finalize_with_mocks(settings, team, staging, expected_chunks=set())
+    assert old.read_bytes() == b"old"
+
+    result, metadata, _ = _finalize_with_mocks(
+        settings, team, staging, expected_chunks=set()
+    )
+    assert list(live.iterdir()) == []
+    assert result["filestore"] == "imported"
+    assert result["includes_filestore"] is False
+    assert metadata["includes_filestore"] is False
+
+
+@pytest.mark.parametrize(
+    "options", [{}, {"without_filestore": True, "expected_chunks": set()}]
+)
+def test_finalize_without_filestore_upload_preserves_existing_files(tmp_path, options):
+    _, settings, team = _client(tmp_path)
+    staging = _stage_database(team)
+    old = Path(team.get_template_filestore_path("zipfit")) / "ff" / "old"
+    old.parent.mkdir(parents=True)
+    old.write_bytes(b"old")
+
+    result, _, _ = _finalize_with_mocks(settings, team, staging, **options)
+
+    assert old.read_bytes() == b"old"
+    assert result["filestore"] == "kept"
+
+
 def test_finalize_database_only_keeps_live_filestore(tmp_path):
     """Staged chunks are not promoted as a partial filestore; the template's
     existing filestore stays, like the other database-only imports."""
@@ -1485,10 +1554,15 @@ def test_retry_after_partially_received_range(tmp_path):
 
 
 @pytest.mark.parametrize("expected", ["ab,cd", "", "cd"])
-def test_incomplete_chunk_set_does_not_restore(tmp_path, expected):
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_incomplete_chunk_set_does_not_restore(tmp_path, expected, interrupted):
     client, _, team = _client(tmp_path)
     token, _ = _mint(client)
-    _stage_database(team, leftover_chunk=True)
+    staging = _stage_database(team, leftover_chunk=True)
+    # An extraction in progress doesn't count as a completed chunk.
+    partial = Path(staging) / "filestore" / ".incoming_cd" / "cd"
+    if interrupted:
+        partial.mkdir(parents=True)
     with patch.object(system_ops, "get_client") as docker:
         response = client.post(
             f"/api/templates/import/finalize?expected_chunks={expected}",
@@ -1497,7 +1571,9 @@ def test_incomplete_chunk_set_does_not_restore(tmp_path, expected):
     docker.assert_not_called()
     assert 400 <= response.status_code < 500
     assert "chunks" in response.json()["error"]
-    assert os.path.exists(team.get_import_staging_dir("zipfit"))
+    assert os.path.exists(staging)
+    if interrupted:
+        assert partial.is_dir()
 
 
 def test_published_generation_distinct_from_staged_backup(tmp_path):
