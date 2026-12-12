@@ -149,6 +149,8 @@ class TestSchemaAndValidation:
         cfg.write_text(text, encoding="utf-8")
         monkeypatch.setattr(server, "find_toml", lambda: str(cfg))
         monkeypatch.setattr(server, "_settings", None)
+        monkeypatch.setattr(settings_mod, "_cached_data_dir", str(tmp_path))
+        monkeypatch.setattr(server._locks, "lock_dir", str(tmp_path / ".locks"))
         return server
 
     def test_missing_dir_is_one_clear_line(self, monkeypatch, tmp_path):
@@ -180,6 +182,16 @@ class TestSchemaAndValidation:
                 server._get_settings()
         finally:
             ro.chmod(0o700)
+
+    def test_server_config_does_not_leak_lock_directory(self, monkeypatch, tmp_path):
+        import oduflow.server as server
+
+        original = server._locks.lock_dir
+        with monkeypatch.context() as scoped:
+            self._server_with_config(scoped, tmp_path, MINIMAL_TOML)
+            server._get_settings()
+            assert server._locks.lock_dir == str(tmp_path / ".locks")
+        assert server._locks.lock_dir == original
 
     def test_default_dir_passes(self, monkeypatch, tmp_path):
         server = self._server_with_config(monkeypatch, tmp_path, MINIMAL_TOML)

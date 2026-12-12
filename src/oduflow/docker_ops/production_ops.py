@@ -3282,12 +3282,14 @@ def _reset_code(repo_path: str, old_head: str, worktree_heads: dict[str, str]) -
     """git reset --hard the main repo and every extra worktree."""
     from oduflow.git_ops import reset_hard
 
-    reset_hard(repo_path, old_head)
-    for wt_path, head in worktree_heads.items():
+    failures = []
+    for path, head in [(repo_path, old_head), *worktree_heads.items()]:
         try:
-            reset_hard(wt_path, head)
+            reset_hard(path, head)
         except Exception as exc:
-            logger.warning("Could not reset worktree %s: %s", wt_path, exc)
+            failures.append(f"{path}: {exc}")
+    if failures:
+        raise FlowError("Could not reset production checkouts: " + "; ".join(failures))
 
 
 def _run_pre_update_hooks(
@@ -3471,6 +3473,18 @@ def _update_production(
                 restart=restart,
                 before_apply=_before_apply,
             )
+            # Production runs without --dev=xml: a "refresh" outcome (XML/JS
+            # only) still requires a restart to serve the new code.
+            if result.get("action") == "refresh":
+                from oduflow.wal_monitor import assert_writable
+
+                assert_writable(settings)
+                container.restart()
+                result["action"] = "restart"
+                result["message"] = (
+                    "Changes applied; container restarted (production serves "
+                    "without --dev=xml)."
+                )
         except Exception as exc:
             # A preflight SQL error can happen after Git advanced. Route it
             # through the same code rollback as a nonzero module exit code.
@@ -3503,20 +3517,6 @@ def _update_production(
                 team, name, {"deploy_in_progress": False}
             )
             return {**result, "name": name, "commit": new_head}
-
-        # Production runs without --dev=xml: a "refresh" outcome (XML/JS
-        # only) still requires a restart to serve the new code.
-        if result.get("action") == "refresh":
-            from oduflow.wal_monitor import assert_writable
-
-            assert_writable(settings)
-            container.restart()
-            deploy["action"] = "restart"
-            result["action"] = "restart"
-            result["message"] = (
-                "Changes applied; container restarted (production serves "
-                "without --dev=xml)."
-            )
 
         report_progress(progress_key, "verifying health")
         ok = deploy["exit_code"] == 0 and wait_production_healthy(
@@ -3744,7 +3744,22 @@ def rollback_production(
     # target deploy recorded their HEADs; otherwise reset only the main
     # checkout (an arbitrary manual commit has no recorded worktree state).
     matched_worktrees = _worktrees_for_commit(team, name, target)
-    _reset_code(repo_path, target, matched_worktrees or {})
+    deploy: dict[str, Any] = {
+        "ts_start": ts_start,
+        "trigger": trigger,
+        "from_commit": current,
+        "to_commit": target,
+        "action": "rollback",
+    }
+    try:
+        _reset_code(repo_path, target, matched_worktrees or {})
+    except FlowError as exc:
+        production_registry.update_production(team, name, {"unhealthy": True})
+        deploy.update(
+            ts_end=_now_iso(), exit_code=1, status="rollback_failed", error=str(exc)
+        )
+        append_deploy(team, name, deploy)
+        raise
     worktree_note = ""
     if matched_worktrees is None and _worktree_heads(team, name):
         worktree_note = (
@@ -3759,17 +3774,12 @@ def rollback_production(
     healthy = wait_production_healthy(client, settings, team, name)
 
     production_registry.update_production(team, name, {"unhealthy": not healthy})
-    deploy = {
-        "ts_start": ts_start,
-        "ts_end": _now_iso(),
-        "trigger": trigger,
-        "from_commit": current,
-        "to_commit": target,
-        "action": "rollback",
-        "exit_code": 0,
-        "status": "success" if healthy else "rollback_failed",
-        "error": "" if healthy else "Health check failed after rollback.",
-    }
+    deploy.update(
+        ts_end=_now_iso(),
+        exit_code=0,
+        status="success" if healthy else "rollback_failed",
+        error="" if healthy else "Health check failed after rollback.",
+    )
     append_deploy(team, name, deploy)
     return {
         "action": "rollback",

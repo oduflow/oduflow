@@ -305,14 +305,19 @@ def _scan_tree(source_dir: str) -> list[tuple[str, os.stat_result, str]]:
     """
     root = os.path.abspath(source_dir)
     out: list[tuple[str, os.stat_result, str]] = []
-    for dirpath, dirnames, filenames in os.walk(root):
+
+    def scan_error(exc: OSError) -> None:
+        if not isinstance(exc, FileNotFoundError) or exc.filename == root:
+            raise exc
+
+    for dirpath, dirnames, filenames in os.walk(root, onerror=scan_error):
         dirnames.sort()
         for dirname in dirnames:
             full = os.path.join(dirpath, dirname)
             rel = os.path.relpath(full, root).replace(os.sep, "/")
             try:
                 st = os.lstat(full)
-            except OSError:
+            except FileNotFoundError:
                 continue
             if stat_module.S_ISLNK(st.st_mode):
                 out.append((rel, st, "link"))
@@ -323,7 +328,7 @@ def _scan_tree(source_dir: str) -> list[tuple[str, os.stat_result, str]]:
             rel = os.path.relpath(full, root).replace(os.sep, "/")
             try:
                 st = os.lstat(full)
-            except OSError:
+            except FileNotFoundError:
                 continue
             if stat_module.S_ISLNK(st.st_mode):
                 out.append((rel, st, "link"))
@@ -478,11 +483,10 @@ def backup(
     unchanged_count = 0
 
     scan_started = time.monotonic()
-    tree = _scan_tree(source_dir)
-    scan_seconds = time.monotonic() - scan_started
-    files_total = sum(1 for _rel, _st, kind in tree if kind == "file")
-
     try:
+        tree = _scan_tree(source_dir)
+        scan_seconds = time.monotonic() - scan_started
+        files_total = sum(1 for _rel, _st, kind in tree if kind == "file")
         for rel, st, kind in tree:
             full = os.path.join(source_dir, rel)
             if progress is not None and kind == "file":
@@ -499,7 +503,7 @@ def backup(
             if kind == "link":
                 try:
                     target = os.readlink(full)
-                except OSError:
+                except FileNotFoundError:
                     continue
                 entries.append({"path": rel, "kind": "link", "target": target})
                 continue

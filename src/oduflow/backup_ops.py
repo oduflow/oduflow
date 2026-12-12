@@ -32,6 +32,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shutil
 import tempfile
 import time
@@ -60,11 +61,18 @@ from oduflow.errors import (
     NotFoundError,
     PrerequisiteNotMetError,
 )
-from oduflow.locking import LockManager, prod_lock_key, report_progress
+from oduflow.fsutil import atomic_write_private_json
+from oduflow.locking import (
+    LockManager,
+    prod_backups_lock_key,
+    prod_lock_key,
+    report_progress,
+)
 from oduflow.naming import (
     PRODUCTION_TEMPLATE_PREFIX,
     get_db_name,
     get_filestore_paths,
+    get_restore_db_names,
     prod_env_name,
 )
 from oduflow.settings import BackupSettings, Settings, TeamSettings
@@ -98,8 +106,7 @@ def _cache_manifest(team: TeamSettings, name: str, manifest: dict[str, Any]) -> 
     cache_dir = _manifest_cache_dir(team, name)
     os.makedirs(cache_dir, exist_ok=True)
     path = os.path.join(cache_dir, f"{manifest['id']}.json")
-    with open(path, "w") as f:
-        json.dump(manifest, f, indent=2)
+    atomic_write_private_json(path, manifest)
 
 
 def _now_utc() -> datetime.datetime:
@@ -175,7 +182,7 @@ def snapshot_production(
 ) -> dict[str, Any]:
     """Take a snapshot (DB dump + filestore revision + manifest) to S3.
 
-    The caller holds the production's lock. The manifest is uploaded LAST:
+    The caller holds the production and team backup locks. The manifest is uploaded LAST:
     a snapshot without a manifest does not exist (orphaned dump/chunks are
     reclaimed by prune).
     """
@@ -239,7 +246,11 @@ def snapshot_production(
         )
 
     # 2. Filestore: chunkstore revision (incremental, deduplicated).
-    if os.path.isdir(filestore_dir):
+    try:
+        os.stat(filestore_dir)
+    except FileNotFoundError:
+        filestore_info = {"revision": 0, "files": 0, "bytes": 0, "seconds": 0.0}
+    else:
         fs_started = time.monotonic()
         last_report = 0.0
 
@@ -270,8 +281,6 @@ def snapshot_production(
             "uploaded_bytes": fs_result.uploaded_bytes,
             "seconds": round(time.monotonic() - fs_started, 1),
         }
-    else:
-        filestore_info = {"revision": 0, "files": 0, "bytes": 0, "seconds": 0.0}
 
     # 3. Manifest (uploaded last — commits the snapshot).
     manifest = {
@@ -335,19 +344,46 @@ def list_snapshots(
 
     if refresh:
         backup = _require_backup(settings)
-        storage = s3_client.S3Storage(backup, _snapshot_prefix(backup, team, name))
+        prefix = _snapshot_prefix(backup, team, name)
+        storage = s3_client.S3Storage(backup, prefix)
         os.makedirs(cache_dir, exist_ok=True)
-        seen = set()
+        # Retention needs the complete remote inventory. Never infer deletion
+        # from a failed read or reconcile stale files after a partial refresh.
+        refreshed: dict[str, dict[str, Any]] = {}
         for key in storage.list("manifests/"):
             try:
                 manifest = json.loads(storage.get(key).decode("utf-8"))
+                sid = manifest["id"]
+                if (
+                    not isinstance(sid, str)
+                    or not sid
+                    or "/" in sid
+                    or key != f"manifests/{sid}.json"
+                    or manifest.get("production", name) != name
+                    or manifest.get("team", team.team_id) != team.team_id
+                ):
+                    raise ValueError("Snapshot identity mismatch")
+                dump = manifest["db"]
+                if (
+                    dump["key"] != f"{prefix}/db/{sid}.pgdump"
+                    or type(dump["bytes"]) is not int
+                    or dump["bytes"] <= 0
+                    or not re.fullmatch(r"[a-f0-9]{64}", dump["sha256"])
+                ):
+                    raise ValueError("Invalid snapshot dump metadata")
+                datetime.datetime.fromisoformat(manifest["created_at"])
+                _filestore_revision_from_manifest(manifest)
                 _cache_manifest(team, name, manifest)
-                seen.add(f"{manifest['id']}.json")
-            except Exception:
-                logger.warning("Unreadable manifest %s", key)
+                refreshed[f"{sid}.json"] = manifest
+            except Exception as exc:
+                raise PrerequisiteNotMetError(
+                    f"Cannot refresh snapshot manifest {key} for '{name}'. "
+                    "Check storage and retry before pruning."
+                ) from exc
         for stale in os.listdir(cache_dir):
-            if stale.endswith(".json") and stale not in seen:
+            if stale.endswith(".json") and stale not in refreshed:
                 os.remove(os.path.join(cache_dir, stale))
+        return [refreshed[key] for key in sorted(refreshed)]
 
     manifests = []
     if os.path.isdir(cache_dir):
@@ -536,12 +572,17 @@ def _commit_restored_pair(
                 restore_dir, filestore_dir, old_dir
             )
         except BaseException:
-            # The filesystem helper has already put the old filestore back.
-            # Compensate the successful database rename so callers never get a
-            # restored DB paired with stale/missing attachment files.
+            # The compensating filesystem rename can itself have failed.
             _rollback_database_swap(
                 client, settings, db_name, restore_db, old_db, pg_container
             )
+            if os.path.lexists(old_dir) or (
+                was_running and not os.path.isdir(filestore_dir)
+            ):
+                raise PrerequisiteNotMetError(
+                    f"Production '{name}' remains stopped. Could not confirm "
+                    f"filestore recovery at {filestore_dir}. Inspect {old_dir} before restarting."
+                )
             live_state_safe = True
             raise
 
@@ -568,11 +609,12 @@ def _commit_restored_pair(
                 logger.exception("Could not restart production '%s'", name)
         elif container is not None and container_stopped:
             logger.error(
-                "Production '%s' remains stopped because database rollback "
-                "did not complete; inspect %s and %s before restarting",
+                "Production '%s' remains stopped because rollback did not "
+                "complete. Inspect databases %s and %s and filestore %s before restarting",
                 name,
                 db_name,
                 old_db,
+                old_dir,
             )
 
 
@@ -585,7 +627,7 @@ def restore_production(
     """Restore a production's database + filestore from a snapshot.
 
     Swap-based, so a failed restore never leaves a half-written live state:
-    the dump is restored into ``{db}__restore`` and swapped in by rename;
+    the dump is restored into a separate scratch database and swapped in by rename;
     the filestore is rebuilt into a sibling directory and swapped by
     rename. The caller holds the production's lock.
     """
@@ -617,8 +659,7 @@ def restore_production(
     container = production_ops._get_container(client, settings, team, name)
     was_running = container is not None and container.status == "running"
 
-    restore_db = f"{db_name}__restore"
-    old_db = f"{db_name}__old"
+    restore_db, old_db = get_restore_db_names(team.team_id, name)
     filestore_parent = os.path.dirname(filestore_dir)
     restore_dir = ""
     old_dir = ""
@@ -849,8 +890,7 @@ def restore_production_from_environment(
     container = production_ops._get_container(client, settings, team, name)
     was_running = container is not None and container.status == "running"
 
-    restore_db = f"{db_name}__restore"
-    old_db = f"{db_name}__old"
+    restore_db, old_db = get_restore_db_names(team.team_id, name)
     restore_dir = ""
     committed = False
     notes: list[str] = []
@@ -1032,6 +1072,7 @@ def backup_status(settings: Settings, team: TeamSettings) -> dict[str, Any]:
 def prune_backups(settings: Settings, team: TeamSettings) -> dict[str, Any]:
     """Apply retention to snapshots (manifests + dumps) and the chunkstore.
 
+    The caller holds the team's cross-process backup lock throughout.
     Retention is decided ONCE at the manifest level; the chunkstore then
     keeps exactly the filestore revisions the surviving manifests
     reference (lockstep — no orphaned or dangling references).
@@ -1042,8 +1083,13 @@ def prune_backups(settings: Settings, team: TeamSettings) -> dict[str, Any]:
     deleted_snapshots: list[str] = []
     keep_revisions: dict[str, set[int]] = {}
 
-    for name in production_registry.list_productions(team):
-        manifests = list_snapshots(settings, team, name, refresh=True)
+    # One shared chunkstore per team. Validate every production before the
+    # first destructive operation, even if a later production is unreadable.
+    inventory = {
+        name: list_snapshots(settings, team, name, refresh=True)
+        for name in production_registry.list_productions(team)
+    }
+    for name, manifests in inventory.items():
         dated = []
         by_id: dict[str, dict[str, Any]] = {}
         for index, manifest in enumerate(manifests, start=1):
@@ -1061,7 +1107,7 @@ def prune_backups(settings: Settings, team: TeamSettings) -> dict[str, Any]:
         for snapshot_id in ids:
             manifest = by_id[snapshot_id]
             if snapshot_id in keep_ids:
-                rev = int(manifest.get("filestore", {}).get("revision", 0) or 0)
+                rev = _filestore_revision_from_manifest(manifest)
                 if rev:
                     revisions.add(rev)
                 continue
@@ -1076,7 +1122,10 @@ def prune_backups(settings: Settings, team: TeamSettings) -> dict[str, Any]:
         keep_revisions[name] = revisions
 
     prune_result = chunkstore.prune(
-        filestore_storage(settings, team), keep_revisions=keep_revisions, now=now
+        filestore_storage(settings, team),
+        keep_revisions=keep_revisions,
+        now=now,
+        exclusive=True,
     )
     return {
         "deleted_snapshots": deleted_snapshots,
@@ -1175,13 +1224,16 @@ def restore_cluster_pitr(
     }
 
 
-def register_pre_update_hook() -> None:
+def register_pre_update_hook(locks: LockManager) -> None:
     """Hook a best-effort snapshot before every production deploy."""
 
     def _pre_update_snapshot(settings: Settings, team: TeamSettings, name: str) -> None:
         if settings.backup is None:
             return
-        snapshot_production(settings, team, name, trigger="pre-update")
+        with locks.env_lock(
+            prod_backups_lock_key(team.team_id), operation="pre-update snapshot"
+        ):
+            snapshot_production(settings, team, name, trigger="pre-update")
 
     # Idempotent registration (server startup may run more than once in tests).
     names = {getattr(h, "__name__", "") for h in production_ops.pre_update_hooks}

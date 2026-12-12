@@ -1629,3 +1629,80 @@ class TestEnsureConfigRace:
         assert loser.seed == winner.seed
         assert loser.hash_key == winner.hash_key
         assert loser.id_key == winner.id_key
+
+
+@pytest.mark.parametrize("operation", ["scandir", "lstat"])
+def test_unreadable_source_aborts_snapshot(
+    tmp_path, small_config_storage, monkeypatch, operation
+):
+    src = tmp_path / "src"
+    _make_tree(str(src), {"ab/data": b"attachment"})
+    original = getattr(os, operation)
+
+    def denied(path, *args, **kwargs):
+        if path == str(src / "ab"):
+            raise PermissionError("unreadable directory")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, operation, denied)
+    with pytest.raises(PermissionError):
+        chunkstore.backup(str(src), small_config_storage, "erp")
+    assert list_revisions(small_config_storage, "erp") == []
+
+
+@pytest.mark.parametrize("tracked_idle", [True, False])
+def test_exclusive_sweep_keeps_idle_data_without_waiting_for_new_backup(
+    tmp_path, small_config_storage, tracked_idle
+):
+    store = small_config_storage
+    src = tmp_path / "src"
+    _make_tree(str(src), {"a": b"idle"})
+    chunkstore.backup(str(src), store, "idle")
+    for value in (b"old", b"new"):
+        (src / "a").write_bytes(value)
+        chunkstore.backup(str(src), store, "active")
+    keep = {"active": {2}}
+    if tracked_idle:
+        keep["idle"] = {1}
+    now = datetime.datetime.now(datetime.timezone.utc)
+    first = chunkstore.prune(store, keep_revisions=keep, now=now)
+    assert first.fossilized_chunks > 0
+    later = now + datetime.timedelta(hours=2)
+    assert not chunkstore.prune(store, keep_revisions=keep, now=later).deleted_chunks
+    with patch(
+        "oduflow.chunkstore.prune._revision_chunk_hashes", side_effect=TimeoutError()
+    ):
+        assert not chunkstore.prune(
+            store, keep_revisions=keep, now=later, exclusive=True
+        ).deleted_chunks
+    result = chunkstore.prune(store, keep_revisions=keep, now=later, exclusive=True)
+    assert result.deleted_chunks == first.fossilized_chunks
+    chunkstore.restore(store, "idle", 1, str(tmp_path / "out"))
+    assert (tmp_path / "out" / "a").read_bytes() == b"idle"
+
+
+def test_exclusive_prune_waits_for_complete_references_before_fossilizing(
+    tmp_path, small_config_storage
+):
+    storage = small_config_storage
+    src = tmp_path / "source"
+    _make_tree(str(src), {"a": b"shared"})
+    chunkstore.backup(str(src), storage, "idle")
+    chunkstore.backup(str(src), storage, "active")
+    (src / "a").write_bytes(b"replacement")
+    chunkstore.backup(str(src), storage, "active")
+    get = storage.get
+
+    def missing_revision(key):
+        if key == "snapshots/idle/1":
+            raise TimeoutError("read failed")
+        return get(key)
+
+    with patch.object(storage, "get", side_effect=missing_revision):
+        result = chunkstore.prune(
+            storage, keep_revisions={"active": {2}}, exclusive=True
+        )
+    assert not result.fossilized_chunks
+    assert list_revisions(storage, "active") == [1, 2]
+    chunkstore.restore(storage, "idle", 1, str(tmp_path / "out"))
+    assert (tmp_path / "out" / "a").read_bytes() == b"shared"

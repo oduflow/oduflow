@@ -78,6 +78,12 @@ elif "/api/templates/import/finalize" in url:
     }
 elif "/api/templates/import/" in url:
     body = {"ok": True}
+    if "offset=" in url:
+        from urllib.parse import parse_qs, urlsplit
+        query = parse_qs(urlsplit(url).query)
+        size = log_path.with_suffix(f".{request_id}.body").stat().st_size
+        received = int(query["offset"][0]) + size
+        body.update(received=received, complete=received == int(query["total"][0]))
 else:
     body = None
 if body is not None and out:
@@ -275,7 +281,7 @@ def test_full_import_uploads_filestore_chunks(tmp_path):
 
     assert proc.returncode == 0, proc.stderr
     assert "https://srv/api/templates/import/filestore?chunk=ab" in urls
-    assert "https://srv/api/templates/import/finalize" in urls
+    assert "https://srv/api/templates/import/finalize?expected_chunks=ab" in urls
     assert not any("without_filestore" in u for u in urls)
     assert "Filestore: imported" in proc.stdout
 
@@ -446,7 +452,8 @@ def _assert_check_templates_first(proc, template="template 'acme'"):
     assert "Invalid or unknown import token." in proc.stderr  # the server's reason
     assert "Templates tab" in proc.stderr
     assert f"for the {template}.\n" in proc.stderr
-    assert "If it is there, the import is done" in proc.stderr
+    assert "template name alone" in proc.stderr
+    assert "If it is there, the import is done" not in proc.stderr
     # Nothing staged survives a completed import: no promise to resume.
     assert "What was uploaded so far is kept" not in proc.stderr
     assert "It skips what is already uploaded." not in proc.stderr
@@ -930,3 +937,90 @@ def test_fallback_checkout_under_home_with_comma(tmp_path):
 
     assert proc.returncode == 0, proc.stderr
     assert len([u for u in _uploaded(urls) if "name=enterprise&" in u]) == 1
+
+
+@pytest.mark.parametrize(
+    "endpoint, body",
+    [
+        ("/manifest", "<html>Sign in</html>"),
+        ("/dump?", {"ok": True, "received": 1, "complete": False}),
+        ("/dump?", {"ok": True}),
+        ("/filestore?", {"ok": False, "error": "failed"}),
+        ("/filestore?", "<html>Sign in</html>"),
+    ],
+)
+def test_unconfirmed_upload_never_finalizes(tmp_path, endpoint, body):
+    home = _home(tmp_path, with_filestore=True)
+    proc, urls = _run(
+        tmp_path, home, progress={}, http_status={endpoint: {"body": body}}
+    )
+    assert proc.returncode == 5
+    assert len([u for u in urls if endpoint in u]) == 3
+    assert not any("/finalize" in u for u in urls)
+
+
+def test_finalize_includes_resumed_chunks(tmp_path):
+    home = _home(tmp_path, with_filestore=True)
+    (home / f"backup.daily/{DB}_daily/home/odoo/data/filestore/{DB}/cd").mkdir()
+    proc, urls = _run(
+        tmp_path,
+        home,
+        progress={"manifest": True, "dump": True, "filestore_chunks": ["ab"]},
+    )
+    assert proc.returncode == 0, proc.stderr
+    final = next(u for u in urls if "/finalize" in u)
+    assert parse_qs(urlsplit(final).query)["expected_chunks"] == ["ab,cd"]
+
+
+def test_overwrite_recovery_compares_backup_date(tmp_path):
+    home = _home(tmp_path, with_filestore=True)
+    (home / f"backup.daily/{DB}_daily.json").write_text(
+        json.dumps({"backup_datetime_utc": "2026-03-05 08:04:00"})
+    )
+    proc, _ = _run(
+        tmp_path,
+        home,
+        http_status={"/finalize": {"code": 200, "body": "<html>login</html>"}},
+    )
+    assert proc.returncode == 6
+    assert "2026-03-05 08:04:00" in proc.stderr
+    assert "If it is there" not in proc.stderr
+
+
+def test_import_refuses_a_mixed_generation(tmp_path):
+    home = _home(tmp_path, with_filestore=True)
+    (home / f"backup.daily/{DB}_daily.json").write_text(
+        json.dumps({"backup_datetime_utc": "new"})
+    )
+    proc, urls = _run(
+        tmp_path,
+        home,
+        progress={"manifest": True, "dump": True, "backup_datetime_utc": "old"},
+    )
+    assert proc.returncode == 4
+    assert "staged backup" in proc.stderr
+    assert not any("/finalize" in u for u in urls)
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        {},
+        {"template_name": "other"},
+        {"template_name": "acme", "backup_datetime_utc": "old"},
+    ],
+)
+def test_finalize_requires_a_matching_result(tmp_path, result):
+    home = _home(tmp_path, with_filestore=True)
+    (home / f"backup.daily/{DB}_daily.json").write_text(
+        json.dumps({"backup_datetime_utc": "new"})
+    )
+    proc, urls = _run(
+        tmp_path,
+        home,
+        http_status={"/finalize": {"body": {"ok": True, "result": result}}},
+    )
+    assert proc.returncode == 6
+    assert "result of finalize is unknown" in proc.stderr
+    assert ">> Done" not in proc.stdout
+    assert sum("/finalize" in url for url in urls) == 1

@@ -130,6 +130,7 @@ def _deploy_in_background(
 
     key = prod_lock_key(team.team_id, name)
     pending_key = f"{team.team_id}/{name}"
+    owns_slot = True
     queued_at = time.time()
     try:
         if not locks.acquire_env_blocking(
@@ -159,6 +160,7 @@ def _deploy_in_background(
         # arriving from here on may queue the next one.
         with _guard:
             _pending.discard(pending_key)
+            owns_slot = False
         try:
             result = production_ops.update_production(
                 settings, team, name, trigger="webhook"
@@ -173,12 +175,11 @@ def _deploy_in_background(
     except Exception:
         logger.exception("Webhook deploy of production '%s' failed", name)
     finally:
-        # Safety net: the lock-timeout early return (and any exception raised
-        # before the discard above) must never leak the coalescing slot — a
-        # stuck key would make dispatch_push drop every future push for this
-        # production until the server restarts. discard is idempotent.
-        with _guard:
-            _pending.discard(pending_key)
+        # Only a timeout or exception before taking the lock leaves our
+        # slot pending. A later push may already own the same key.
+        if owns_slot:
+            with _guard:
+                _pending.discard(pending_key)
 
 
 def dispatch_push(
@@ -202,7 +203,12 @@ def dispatch_push(
             name=f"oduflow-webhook-{team.team_id}-{name}",
             daemon=True,
         )
-        thread.start()
+        try:
+            thread.start()
+        except Exception:
+            with _guard:
+                _pending.discard(pending_key)
+            raise
         queued.append(name)
     return queued
 

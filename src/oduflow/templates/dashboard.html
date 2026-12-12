@@ -10694,7 +10694,7 @@ function ensureChatAssets() {
   // chat.js and acp-client.js are an interdependent pair of our own code; bump
   // this shared CHAT_V whenever either one changes (see AGENTS.md). One version
   // busts both at once, preventing a stale chat.js/acp-client.js mismatch.
-  var CHAT_V = '8';
+  var CHAT_V = '9';
   // marked.min.js and purify.min.js are vendored third-party assets (not part
   // of the CHAT_V pair — bump their filename if upgraded). DOMPurify must load
   // before chat.js: renderMarkdown sanitizes marked's raw-HTML output with it.
@@ -11419,7 +11419,17 @@ async function _prodPost(url, body, okMsg, skipReload) {
       ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }
       : { method: 'POST' });
     var data = await readResult(r);
-    if (data.ok) { if (okMsg) showToast(okMsg); if (!skipReload) await loadProductions(); return data; }
+    if (data.ok) {
+      if (okMsg) {
+        var unhealthy = data.healthy === false;
+        var message = data.message || okMsg;
+        if (unhealthy) message = 'Production is unhealthy. Check its logs.' + (data.message ? ' ' + data.message : '');
+        if (data.warning) message += ' Warning: ' + data.warning;
+        showToast(message, unhealthy || !!data.warning);
+      }
+      if (!skipReload) await loadProductions();
+      return data;
+    }
     showToast(data.error || 'Request failed', true);
   } catch (e) {
     showToast('Connection error: ' + e.message, true);
@@ -11460,7 +11470,7 @@ async function prodRollback(name) {
     confirmLabel: 'Roll back',
     danger: true
   }))) return;
-  _prodPost(API_PRODUCTIONS + '/' + encodeURIComponent(name) + '/rollback', undefined,
+  await _prodPost(API_PRODUCTIONS + '/' + encodeURIComponent(name) + '/rollback', undefined,
     'Rollback of "' + name + '" completed');
 }
 
@@ -11589,7 +11599,7 @@ async function prodRestore(name, snapshotId) {
     danger: true
   });
   if (typed === null) return;
-  _prodPost(API_PRODUCTIONS + '/' + encodeURIComponent(name) + '/restore',
+  await _prodPost(API_PRODUCTIONS + '/' + encodeURIComponent(name) + '/restore',
     { snapshot_id: snapshotId, confirm: typed },
     'Restore of "' + name + '" completed');
 }

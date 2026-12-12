@@ -13,7 +13,7 @@ import pytest
 from oduflow import backup_ops
 from oduflow.docker_ops import pgvector, production_ops
 from oduflow.errors import ExternalCommandError, PrerequisiteNotMetError
-from oduflow.naming import get_filestore_paths
+from oduflow.naming import get_filestore_paths, get_restore_db_names
 from oduflow.settings import BackupSettings, Settings, TeamSettings
 
 
@@ -270,6 +270,7 @@ def test_filestore_swap_failure_rolls_database_back(tmp_path):
     manifest = _manifest()
     _client, _pg, _s3, patches = _restore_patches(manifest)
     db_name = production_ops.prod_db_name(team, "erp")
+    staged, previous = get_restore_db_names(team.team_id, "erp")
 
     with ExitStack() as stack:
         for patcher in patches:
@@ -287,10 +288,10 @@ def test_filestore_swap_failure_rolls_database_back(tmp_path):
             backup_ops.restore_production(settings, team, "erp", "snap")
 
     statements = [call.args[2] for call in sql.call_args_list]
-    assert f'ALTER DATABASE "{db_name}" RENAME TO "{db_name}__old";' in statements
-    assert f'ALTER DATABASE "{db_name}__restore" RENAME TO "{db_name}";' in statements
-    assert f'ALTER DATABASE "{db_name}" RENAME TO "{db_name}__restore";' in statements
-    assert f'ALTER DATABASE "{db_name}__old" RENAME TO "{db_name}";' in statements
+    assert f'ALTER DATABASE "{db_name}" RENAME TO "{previous}";' in statements
+    assert f'ALTER DATABASE "{staged}" RENAME TO "{db_name}";' in statements
+    assert f'ALTER DATABASE "{db_name}" RENAME TO "{staged}";' in statements
+    assert f'ALTER DATABASE "{previous}" RENAME TO "{db_name}";' in statements
 
 
 def _env_restore_settings(tmp_path):
@@ -351,6 +352,7 @@ def test_env_restore_swaps_staged_pair_without_backup_config(tmp_path):
     prod_container = MagicMock(status="running")
     _client, _env, patches = _env_restore_patches(container=prod_container)
     db_name = production_ops.prod_db_name(team, "erp")
+    staged, previous = get_restore_db_names(team.team_id, "erp")
 
     with ExitStack() as stack:
         for patcher in patches:
@@ -366,13 +368,13 @@ def test_env_restore_swaps_staged_pair_without_backup_config(tmp_path):
         call.args[0][-1]
         for call in _client.containers.get.return_value.exec_run.call_args_list
     ] == [
-        f'CREATE DATABASE "{db_name}__restore" OWNER "{settings.db_user}";',
-        f'REVOKE ALL ON DATABASE "{db_name}__restore" FROM PUBLIC;',
-        f'ALTER DATABASE "{db_name}__restore" OWNER TO "prod_user";',
+        f'CREATE DATABASE "{staged}" OWNER "{settings.db_user}";',
+        f'REVOKE ALL ON DATABASE "{staged}" FROM PUBLIC;',
+        f'ALTER DATABASE "{staged}" OWNER TO "prod_user";',
         'ALTER SCHEMA public OWNER TO "prod_user";',
     ]
-    assert f'ALTER DATABASE "{db_name}" RENAME TO "{db_name}__old";' in statements
-    assert f'ALTER DATABASE "{db_name}__restore" RENAME TO "{db_name}";' in statements
+    assert f'ALTER DATABASE "{db_name}" RENAME TO "{previous}";' in statements
+    assert f'ALTER DATABASE "{staged}" RENAME TO "{db_name}";' in statements
     prod_container.stop.assert_called_once_with()
     prod_container.start.assert_called_once_with()
     assert result["healthy"] is True
@@ -384,7 +386,7 @@ def test_env_restore_copy_failure_leaves_production_running(tmp_path):
     settings, team = _env_restore_settings(tmp_path)
     prod_container = MagicMock(status="running")
     _client, _env, patches = _env_restore_patches(container=prod_container)
-    db_name = production_ops.prod_db_name(team, "erp")
+    staged, _ = get_restore_db_names(team.team_id, "erp")
 
     with ExitStack() as stack:
         for patcher in patches:
@@ -405,7 +407,7 @@ def test_env_restore_copy_failure_leaves_production_running(tmp_path):
     statements = [call.args[2] for call in sql.call_args_list]
     assert not any("ALTER DATABASE" in statement for statement in statements)
     # The staged database is cleaned, the live one untouched.
-    assert f'DROP DATABASE IF EXISTS "{db_name}__restore" WITH (FORCE);' in statements
+    assert f'DROP DATABASE IF EXISTS "{staged}" WITH (FORCE);' in statements
     prod_container.stop.assert_not_called()
 
 
@@ -694,3 +696,120 @@ class TestClusterPitr:
                 )
         finally:
             locks.release_env(prod_lock_key("1", "erp"))
+
+
+@pytest.mark.parametrize(
+    "failure", ["timeout", "malformed", "revision", "mismatch", "cache", "dump"]
+)
+def test_prune_requires_complete_manifest_inventory(tmp_path, monkeypatch, failure):
+    import json
+
+    from oduflow.chunkstore import LocalStorage
+
+    settings, team = _restore_settings(tmp_path)
+    storage = LocalStorage(str(tmp_path / "store"))
+    for i in (1, 2):
+        manifest = {
+            **_manifest(i),
+            "id": str(i),
+            "created_at": f"2024-01-0{i}T00:00:00+00:00",
+        }
+        manifest["db"]["key"] = (
+            f"{backup_ops._snapshot_prefix(settings.backup, team, 'erp')}/db/{i}.pgdump"
+        )
+        backup_ops._cache_manifest(team, "erp", manifest)
+        if i == 1 and failure == "dump":
+            del manifest["db"]
+        if i == 1 and failure == "revision":
+            del manifest["filestore"]["revision"]
+        if i == 1 and failure == "mismatch":
+            manifest["id"] = "2"
+        storage.put(
+            f"manifests/{i}.json",
+            b"{"
+            if i == 1 and failure == "malformed"
+            else json.dumps(manifest).encode(),
+        )
+    read = storage.get
+
+    def load(key):
+        if failure == "timeout" and key == "manifests/1.json":
+            raise TimeoutError("S3 unavailable")
+        return read(key)
+
+    monkeypatch.setattr(
+        backup_ops.production_registry, "list_productions", lambda _: {"erp": {}}
+    )
+    monkeypatch.setattr(backup_ops.production_registry, "get_production", lambda *_: {})
+    monkeypatch.setattr(backup_ops.s3_client, "S3Storage", lambda *_: storage)
+    monkeypatch.setattr(storage, "get", load)
+    if failure == "cache":
+        monkeypatch.setattr(
+            backup_ops, "_cache_manifest", MagicMock(side_effect=OSError("disk full"))
+        )
+    with patch.object(backup_ops.chunkstore, "prune") as prune:
+        with pytest.raises(PrerequisiteNotMetError, match="manifest"):
+            backup_ops.prune_backups(settings, team)
+        prune.assert_not_called()
+    assert storage.list("manifests/") == ["manifests/1.json", "manifests/2.json"]
+    assert [m["id"] for m in backup_ops.list_snapshots(settings, team, "erp")] == [
+        "1",
+        "2",
+    ]
+
+
+def test_failed_filestore_compensation_keeps_production_stopped(tmp_path, monkeypatch):
+    settings, _ = _restore_settings(tmp_path)
+    container = MagicMock()
+    live, staged, old = (tmp_path / name for name in ("live", "staged", ".old-erp"))
+    live.mkdir()
+    staged.mkdir()
+    (live / "attachment").write_text("original")
+    replace = os.replace
+
+    def fail_install(src, dst):
+        if dst == str(live):
+            raise OSError("read only")
+        return replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", fail_install)
+    with (
+        patch.object(backup_ops, "_exec_sql"),
+        pytest.raises(PrerequisiteNotMetError, match=r"\.old-erp"),
+    ):
+        backup_ops._commit_restored_pair(
+            None,
+            settings,
+            "erp",
+            container,
+            True,
+            "live",
+            "restore",
+            "old",
+            str(staged),
+            str(live),
+            str(old),
+            "pg",
+        )
+    container.start.assert_not_called()
+    assert (old / "attachment").read_text() == "original"
+
+
+def test_pre_update_snapshot_respects_other_process_pruning(tmp_path, monkeypatch):
+    from oduflow.errors import BusyError
+    from oduflow.locking import LockManager, prod_backups_lock_key
+
+    settings, team = _restore_settings(tmp_path)
+    directory = str(tmp_path / ".locks")
+    monkeypatch.setattr(production_ops, "pre_update_hooks", [])
+    backup_ops.register_pre_update_hook(LockManager(directory))
+    (hook,) = production_ops.pre_update_hooks
+    with patch.object(backup_ops, "snapshot_production") as snapshot:
+        with (
+            LockManager(directory).env_lock(prod_backups_lock_key(team.team_id)),
+            pytest.raises(BusyError),
+        ):
+            hook(settings, team, "erp")
+        snapshot.assert_not_called()
+        hook(settings, team, "erp")
+        snapshot.assert_called_once_with(settings, team, "erp", trigger="pre-update")

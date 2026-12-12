@@ -207,6 +207,8 @@ class TestMountFilestoreClearsStale:
         assert detached == [staged]
 
     def test_forced_recovery_ignores_copy_metadata(self, tmp_path, stale, monkeypatch):
+        # This simulates a Linux FUSE mount, including on macOS test hosts.
+        monkeypatch.setattr(env_ops.sys, "platform", "linux")
         template_fs = tmp_path / "template" / "filestore"
         template_fs.mkdir(parents=True)
         metadata = tmp_path / "template" / "metadata.json"

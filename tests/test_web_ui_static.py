@@ -2902,3 +2902,44 @@ console.log(JSON.stringify({ok: true}));
 """
     )
     assert _run_node(harness) == {"ok": True}
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is not installed")
+def test_restore_and_rollback_show_health_and_version_warnings():
+    source = _DASHBOARD.read_text(encoding="utf-8")
+    program = "\n".join(
+        _js_function(source, f) for f in ("_prodPost", "prodRestore", "prodRollback")
+    )
+    result = _run_node(
+        program
+        + """
+var API_PRODUCTIONS = '/api/productions', notices = [], reply;
+async function fetch() { return {}; }
+async function readResult() { return reply; }
+async function loadProductions() {}
+async function promptDialog() { return 'erp'; }
+async function confirmDialog() { return true; }
+function showToast(message, error) { notices.push([message, !!error]); }
+(async function() {
+  reply = {ok:true, healthy:false, warning:'Odoo version mismatch'};
+  await prodRestore('erp', 's1');
+  reply = {ok:true, healthy:false, message:'Code reset. Check logs.'};
+  await prodRollback('erp');
+  reply = {ok:true, healthy:true, warning:'Newer version'};
+  await prodRestore('erp', 's2');
+  reply = {ok:true, healthy:true};
+  await prodRollback('erp');
+  await new Promise(resolve => setImmediate(resolve));
+  console.log(JSON.stringify({notices}));
+})();
+"""
+    )
+    restore, rollback, warning, success = result["notices"]
+    assert (
+        restore[1]
+        and "unhealthy" in restore[0]
+        and "Odoo version mismatch" in restore[0]
+    )
+    assert rollback[1] and "unhealthy" in rollback[0]
+    assert warning[1] and "Newer version" in warning[0]
+    assert not success[1]

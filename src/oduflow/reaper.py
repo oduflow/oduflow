@@ -52,18 +52,50 @@ def _is_running(env: dict[str, Any]) -> bool:
     return any(c.get("status") == "running" for c in env.get("containers", []))
 
 
+def _still_eligible(
+    settings: Settings,
+    team: TeamSettings,
+    candidate: dict[str, Any],
+    record: dict[str, Any],
+    *,
+    running: bool,
+) -> bool:
+    """Revalidate the original decision under the environment lock."""
+    name = candidate["env_name"]
+    fresh = env_ops.list_environments(settings, team, lifecycle_env=name)
+    current = next((env for env in fresh if env["env_name"] == name), None)
+    if not current or current.get("protected") or not current.get("containers"):
+        return False
+    if (
+        current["containers"] != candidate["containers"]
+        or _is_running(current) != running
+    ):
+        return False
+    if not running and any(
+        c["status"] not in ("exited", "dead") for c in current["containers"]
+    ):
+        return False
+    # A user may have finished an operation between the sweep and this lock.
+    # The unchanged record already passed the threshold at sweep start.
+    return activity.get_all(team).get(name) == record
+
+
 def _auto_stop(
     settings: Settings,
     team: TeamSettings,
     locks: LockManager,
-    env_name: str,
+    env: dict[str, Any],
+    record: dict[str, Any],
     hours: int,
 ) -> None:
+    env_name = env["env_name"]
     try:
         locks.acquire_env(env_name, team.team_id, operation="auto-stop")
     except BusyError:
         return  # an operation is in flight; it counts as activity anyway
     try:
+        if not _still_eligible(settings, team, env, record, running=True):
+            return
         env_ops.stop_environment(settings, team, env_name)
         activity.mark_stopped(team, env_name, by="auto")
         logger.info(
@@ -81,13 +113,20 @@ def _auto_stop(
 
 
 def _auto_delete(
-    settings: Settings, team: TeamSettings, locks: LockManager, env_name: str
+    settings: Settings,
+    team: TeamSettings,
+    locks: LockManager,
+    env: dict[str, Any],
+    record: dict[str, Any],
 ) -> None:
+    env_name = env["env_name"]
     try:
         locks.acquire_env(env_name, team.team_id, operation="auto-delete")
     except BusyError:
         return
     try:
+        if not _still_eligible(settings, team, env, record, running=False):
+            return
         env_ops.delete_environment(settings, team, env_name)
         logger.info(
             "Auto-deleted environment '%s' (stopped longer than %dh)",
@@ -136,7 +175,7 @@ def sweep(settings: Settings, locks: LockManager) -> None:
         if settings.prod_purge_hours > 0:
             _purge_deleted_productions(settings, team, locks)
         try:
-            envs = env_ops.list_environments(settings, team)
+            envs = env_ops.list_environments(settings, team, lifecycle_env="")
         except Exception:
             logger.debug(
                 "Reaper could not list environments for team %s",
@@ -167,7 +206,7 @@ def sweep(settings: Settings, locks: LockManager) -> None:
                     and not env.get("protected")
                     and now - last > stop_after
                 ):
-                    _auto_stop(settings, team, locks, env_name, stop_hours)
+                    _auto_stop(settings, team, locks, env, rec, stop_hours)
             else:
                 stopped = activity.parse_ts(rec.get("stopped_at"))
                 if stopped is None:
@@ -180,7 +219,7 @@ def sweep(settings: Settings, locks: LockManager) -> None:
                     and not env.get("protected")
                     and now - stopped > delete_after
                 ):
-                    _auto_delete(settings, team, locks, env_name)
+                    _auto_delete(settings, team, locks, env, rec)
 
 
 def start_reaper(

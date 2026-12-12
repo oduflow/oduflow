@@ -652,7 +652,21 @@ def test_addon_chunked_upload(tmp_path):
         "branch": "18.0",
         "origin_url": "",
         "category": "",
+        "archive_bytes": total,
     }
+    # A retry cannot use the client's proposed total as proof of receipt.
+    retry = client.post(
+        f"/api/templates/import/addon?name=enterprise&branch=18.0&offset={half}&total={total + 1}",
+        headers=hdr,
+        content=tar[half:],
+    )
+    assert retry.status_code == 409
+    retry = client.post(
+        f"/api/templates/import/addon?name=enterprise&branch=18.0&offset={half}&total={total}",
+        headers=hdr,
+        content=tar[half:],
+    )
+    assert retry.json()["received"] == total
     st = client.get("/api/templates/import/status", headers=hdr).json()
     assert st["progress"]["addons"] == ["enterprise"]
 
@@ -1446,3 +1460,64 @@ def test_finalize_can_retry_after_reload_failure_without_reupload(tmp_path):
     assert result["template_db"] == "tdb"
     assert reload.call_count == 2
     assert not os.path.exists(staging)
+
+
+def test_retry_after_partially_received_range(tmp_path):
+    client, _, team = _client(tmp_path)
+    token, _ = _mint(client)
+    hdr = {"Authorization": f"Bearer {token}"}
+    for offset, body, expected in [
+        (0, b"aaaa", 4),
+        (4, b"bb", 6),
+        (4, b"bbbb", 8),
+        (4, b"bb", 8),
+        (8, b"cccc", 12),
+    ]:
+        response = client.post(
+            f"/api/templates/import/dump?offset={offset}&total=12",
+            headers=hdr,
+            content=body,
+        )
+        assert response.json()["received"] == expected
+    assert (
+        Path(team.get_import_staging_dir("zipfit")) / "dump.sql.gz"
+    ).read_bytes() == b"aaaabbbbcccc"
+
+
+@pytest.mark.parametrize("expected", ["ab,cd", "", "cd"])
+def test_incomplete_chunk_set_does_not_restore(tmp_path, expected):
+    client, _, team = _client(tmp_path)
+    token, _ = _mint(client)
+    _stage_database(team, leftover_chunk=True)
+    with patch.object(system_ops, "get_client") as docker:
+        response = client.post(
+            f"/api/templates/import/finalize?expected_chunks={expected}",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+    docker.assert_not_called()
+    assert 400 <= response.status_code < 500
+    assert "chunks" in response.json()["error"]
+    assert os.path.exists(team.get_import_staging_dir("zipfit"))
+
+
+def test_published_generation_distinct_from_staged_backup(tmp_path):
+    client, settings, team = _client(tmp_path)
+    token, _ = _mint(client)
+    hdr = {"Authorization": f"Bearer {token}"}
+    staging = _stage_database(team, leftover_chunk=True)
+    live = Path(team.get_template_metadata_path("zipfit"))
+    live.parent.mkdir(parents=True, exist_ok=True)
+    live.write_text(json.dumps({"backup_datetime_utc": "old"}))
+    assert (
+        client.post(
+            "/api/templates/import/manifest",
+            headers=hdr,
+            json={"backup_datetime_utc": "new"},
+        ).status_code
+        == 200
+    )
+    status = client.get("/api/templates/import/status", headers=hdr).json()
+    assert status["published_backup_datetime_utc"] == "old"
+    assert status["progress"]["backup_datetime_utc"] == "new"
+    result, _, _ = _finalize_with_mocks(settings, team, staging, expected_chunks={"ab"})
+    assert result["backup_datetime_utc"] == "new"

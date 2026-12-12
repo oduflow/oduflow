@@ -2376,16 +2376,11 @@ def _build_routes(
         with contextlib.ExitStack() as stack:
             if team_wide:
                 stack.enter_context(locks.team_lock(team.team_id, operation=operation))
-            # dict.fromkeys de-duplicates while keeping order: a rename to the
-            # template's own name passes the same name twice, and entering one
-            # key twice would report a phantom concurrent operation instead of
-            # the ConflictError that rename really deserves.
-            for name in dict.fromkeys(names):
-                stack.enter_context(
-                    locks.env_lock(
-                        template_lock_key(team.team_id, name), operation=operation
-                    )
-                )
+            # Different spellings can resolve to the same database. Enter
+            # its key once so the caller can report the actual conflict.
+            keys = (template_lock_key(team.team_id, name) for name in names)
+            for key in dict.fromkeys(keys):
+                stack.enter_context(locks.env_lock(key, operation=operation))
             yield
 
     async def api_save_as_template(request: Request) -> JSONResponse:
@@ -3422,6 +3417,18 @@ def _build_routes(
 
         return _sync_wrapper
 
+    def _backup_timestamp(path: str) -> str:
+        # Informational only: a missing/legacy timestamp cannot confirm a
+        # successful overwrite.
+        try:
+            with open(path) as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            return ""
+        return (
+            str(data.get("backup_datetime_utc") or "") if isinstance(data, dict) else ""
+        )
+
     def _import_progress(
         team: TeamSettings, template_name: str, token: str
     ) -> dict[str, object]:
@@ -3518,6 +3525,11 @@ def _build_routes(
                     addon_bytes[nm] = os.path.getsize(os.path.join(staging, entry))
         return {
             "manifest": manifest,
+            "backup_datetime_utc": _backup_timestamp(
+                staged_meta if os.path.isfile(staged_meta) else live_meta
+            )
+            if manifest
+            else "",
             "dump": dump,
             "dump_bytes": dump_bytes,
             "filestore_chunks": sorted(chunks),
@@ -3633,6 +3645,9 @@ def _build_routes(
             {
                 "ok": True,
                 "template_name": record["template_name"],
+                "published_backup_datetime_utc": _backup_timestamp(
+                    team.get_template_metadata_path(name)
+                ),
                 "progress": progress,
                 "expires_at": record["expires_at"],
                 "max_expires_at": record["max_expires_at"],
@@ -3678,31 +3693,28 @@ def _build_routes(
         return JSONResponse({"ok": True})
 
     async def _receive_offset_chunk(
-        request: Request, part_path: str, offset: int
+        request: Request, part_path: str, offset: int, total: int
     ) -> tuple[str, int]:
-        """Append a byte-range chunk to ``part_path`` at ``offset`` (in order).
-
-        Chunked uploads work around proxies that cap request body size (e.g.
-        Cloudflare's 100 MB limit) by splitting a large payload into parts the
-        server concatenates. Returns ``(state, size)`` where state is
-        ``"written"`` (appended), ``"duplicate"`` (offset already covered — a
-        resent part, discarded) or ``"gap"`` (offset beyond current size —
-        caller should 409). ``offset == 0`` truncates/starts fresh. The request
-        body is always drained so the connection closes cleanly.
-        """
+        """Resume a range, even if a disconnected request wrote only its prefix."""
         cur = os.path.getsize(part_path) if os.path.exists(part_path) else 0
-        if offset > cur:
+        if offset < 0 or offset > cur or offset >= total or (offset and cur > total):
             async for _ in request.stream():
                 pass
             return "gap", cur
-        if 0 < offset < cur:
-            async for _ in request.stream():
-                pass
-            return "duplicate", cur
-        mode = "wb" if offset == 0 else "ab"
-        with open(part_path, mode) as f:
+        # A fresh upload starts at zero. For retries, verify the overlap
+        # without truncating later parts that have already arrived.
+        with open(part_path, "w+b" if offset == 0 else "r+b") as f:
+            f.seek(offset)
+            overlap = cur - offset if offset else 0
             async for data in request.stream():
-                f.write(data)
+                if f.tell() + len(data) > total:
+                    return "gap", os.fstat(f.fileno()).st_size
+                n = min(overlap, len(data))
+                if n and f.read(n) != data[:n]:
+                    return "gap", cur
+                overlap -= n
+                if len(data) > n:
+                    f.write(data[n:])
         return "written", os.path.getsize(part_path)
 
     @_import_token_activity
@@ -3751,7 +3763,7 @@ def _build_routes(
                 status_code=400,
             )
         try:
-            state, size = await _receive_offset_chunk(request, part, offset)
+            state, size = await _receive_offset_chunk(request, part, offset, total)
         except Exception:
             logger.exception("Failed to receive dump chunk for %s", template_name)
             return JSONResponse(
@@ -3886,6 +3898,7 @@ def _build_routes(
         def _finish(final_tar: str) -> None:
             """Extract the assembled tar and record the addon; clean up."""
             try:
+                archive_bytes = os.path.getsize(final_tar)
                 with import_staging_locks.for_path(staging):
                     if not os.path.isdir(os.path.join(addons_dir, name)):
                         system_ops.extract_addon_dir(final_tar, addons_dir, name)
@@ -3898,6 +3911,7 @@ def _build_routes(
                             "branch": branch,
                             "origin_url": "",
                             "category": category,
+                            "archive_bytes": archive_bytes,
                         },
                     )
             finally:
@@ -3928,8 +3942,6 @@ def _build_routes(
             return JSONResponse({"ok": True})
 
         # Chunked upload: append at `offset`, extract when the part hits `total`.
-        if os.path.isdir(os.path.join(addons_dir, name)):  # already extracted
-            return JSONResponse({"ok": True, "complete": True})
         try:
             offset = int(offset_raw)
             total = int(request.query_params.get("total", "0"))
@@ -3938,8 +3950,35 @@ def _build_routes(
                 {"ok": False, "error": "offset and total must be integers"},
                 status_code=400,
             )
+        if os.path.isdir(os.path.join(addons_dir, name)):  # already extracted
+            # The final reply may have been lost. Only acknowledge the size
+            # of the archive we actually extracted, never a new claimed total.
+            try:
+                with open(os.path.join(staging, "addons.json")) as descriptor:
+                    entries = json.load(descriptor)
+                received = next(
+                    (
+                        entry.get("archive_bytes")
+                        for entry in entries
+                        if isinstance(entry, dict)
+                        and entry.get("name") == name
+                        and entry.get("kind") == "local"
+                    ),
+                    None,
+                )
+            except (OSError, ValueError, TypeError):
+                received = None
+            if received != total or not 0 <= offset < total:
+                return JSONResponse(
+                    {
+                        "ok": False,
+                        "error": "Cannot confirm staged addon size. Check import status before retrying.",
+                    },
+                    status_code=409,
+                )
+            return JSONResponse({"ok": True, "received": received, "complete": True})
         try:
-            state, size = await _receive_offset_chunk(request, part, offset)
+            state, size = await _receive_offset_chunk(request, part, offset, total)
         except Exception:
             logger.exception(
                 "Failed to receive addon chunk %s for %s", name, template_name
@@ -4052,6 +4091,18 @@ def _build_routes(
                 {"ok": False, "error": "without_filestore must be 1 or 0."},
                 status_code=400,
             )
+        # Older import scripts sent no inventory. An explicitly empty list
+        # means there must be no staged hash directories either.
+        raw_chunks = request.query_params.get("expected_chunks")
+        expected_chunks = None
+        if raw_chunks is not None:
+            expected_chunks = set(raw_chunks.split(",")) if raw_chunks else set()
+            if any(
+                not re.fullmatch(r"[0-9a-f]{2}|checklist", c) for c in expected_chunks
+            ):
+                return JSONResponse(
+                    {"ok": False, "error": "Invalid expected chunks."}, status_code=400
+                )
         # Team lock: unlike the pull-based import, finalize can promote into an
         # existing template and so remounts live environments' overlays. The
         # uploads that precede it stay lock-free — only this swap is team-wide.
@@ -4072,6 +4123,7 @@ def _build_routes(
                         or import_tokens.ADDON_ERROR_POLICY_STRICT
                     ),
                     without_filestore=without_filestore,
+                    expected_chunks=expected_chunks,
                     token=str(record["token"]),
                 )
                 import_tokens.invalidate(team, str(record["token"]))

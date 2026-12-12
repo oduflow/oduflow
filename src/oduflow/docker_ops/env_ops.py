@@ -5092,7 +5092,10 @@ def _template_auto_refresh(team: TeamSettings, env_name: str) -> bool:
     return bool(env_policy(team, env_name).get("auto_refresh", False))
 
 
-def list_environments(settings: Settings, team: TeamSettings) -> list[dict[str, Any]]:
+def list_environments(
+    settings: Settings, team: TeamSettings, *, lifecycle_env: str | None = None
+) -> list[dict[str, Any]]:
+    """Return full environment info, or a lightweight reaper view ("" for all)."""
     client = get_client()
     filters = {
         "label": [
@@ -5100,6 +5103,8 @@ def list_environments(settings: Settings, team: TeamSettings) -> list[dict[str, 
             f"{settings.team_label}={team.team_id}",
         ]
     }
+    if lifecycle_env:
+        filters["label"].append(f"{settings.branch_label}={lifecycle_env}")
     containers = client.containers.list(
         all=True,
         filters=filters,
@@ -5112,6 +5117,24 @@ def list_environments(settings: Settings, team: TeamSettings) -> list[dict[str, 
             continue
         env_name = container.labels.get(settings.branch_label)
         if not env_name:
+            continue
+
+        if lifecycle_env is not None:
+            if env_name not in envs:
+                envs[env_name] = {
+                    "env_name": env_name,
+                    "protected": is_protected(settings, team, env_name),
+                    "containers": [],
+                }
+            state = container.attrs.get("State", {})
+            envs[env_name]["containers"].append(
+                {
+                    "id": container.id,
+                    "status": container.status,
+                    "started": state.get("StartedAt"),
+                    "finished": state.get("FinishedAt"),
+                }
+            )
             continue
 
         if env_name not in envs:
@@ -5180,6 +5203,11 @@ def list_environments(settings: Settings, team: TeamSettings) -> list[dict[str, 
                 pass
 
         envs[env_name]["containers"].append(container_info)
+
+    if lifecycle_env is not None:
+        for env in envs.values():
+            env["containers"].sort(key=lambda c: c["id"])
+        return list(envs.values())
 
     records = activity.get_all(team)
     for env_name, env in envs.items():

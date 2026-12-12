@@ -5,13 +5,17 @@ Presets are persisted as a single JSON file at ``{team.data_dir}/service_presets
 
 from __future__ import annotations
 
+import fcntl
 import json
 import logging
 import os
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
 
 from oduflow.errors import NotFoundError
 from oduflow.fsutil import atomic_write_private_json
+from oduflow.locking import keyed_mutex, service_registry_key
 from oduflow.settings import TeamSettings
 
 logger = logging.getLogger("oduflow")
@@ -20,6 +24,19 @@ logger = logging.getLogger("oduflow")
 def _presets_path(team: TeamSettings) -> str:
     """Return the absolute path to the presets JSON file."""
     return os.path.join(team.data_dir, "service_presets.json")
+
+
+@contextmanager
+def _preset_lock(team: TeamSettings) -> Iterator[None]:
+    """Serialize whole read-modify-write cycles across threads and CLI processes."""
+    with keyed_mutex(service_registry_key(team.team_id)):
+        os.makedirs(team.data_dir, exist_ok=True)
+        fd = os.open(_presets_path(team) + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(fd)
 
 
 def _load_presets(team: TeamSettings) -> dict[str, Any]:
@@ -73,7 +90,10 @@ def save_preset(
     short_hostname = hostname or ""
     if short_hostname and base_hostname:
         suffix = f".{base_hostname}"
-        if short_hostname.endswith(suffix):
+        if (
+            short_hostname.endswith(suffix)
+            and "." not in short_hostname[: -len(suffix)]
+        ):
             short_hostname = short_hostname[: -len(suffix)]
     preset: dict[str, Any] = {
         "image": image,
@@ -95,9 +115,10 @@ def save_preset(
         preset["runtime"] = runtime
     if command:
         preset["command"] = list(command)
-    data = _load_presets(team)
-    data[name] = preset
-    _save_presets(team, data)
+    with _preset_lock(team):
+        data = _load_presets(team)
+        data[name] = preset
+        _save_presets(team, data)
     return preset
 
 
@@ -123,9 +144,10 @@ def delete_preset(team: TeamSettings, name: str) -> dict[str, Any]:
 
     Raises :class:`NotFoundError` if the preset does not exist.
     """
-    data = _load_presets(team)
-    if name not in data:
-        raise NotFoundError(f"Service preset '{name}' not found")
-    del data[name]
-    _save_presets(team, data)
+    with _preset_lock(team):
+        data = _load_presets(team)
+        if name not in data:
+            raise NotFoundError(f"Service preset '{name}' not found")
+        del data[name]
+        _save_presets(team, data)
     return {"name": name}

@@ -574,3 +574,17 @@ class TestCanonicalEnvKey:
         locks.release_env("release/v1.2")
         assert locks.acquire_env_blocking("release-v12", timeout=0.05) is True
         locks.release_env("release-v12")
+
+
+def test_long_names_lock_the_database_with_its_team_prefix(tmp_path):
+    directory = str(tmp_path / "locks")
+    manager = LockManager(directory)
+    with manager.env_lock("a" * 53, "1"):
+        for other in (manager, LockManager(directory)):
+            with pytest.raises(BusyError):
+                with other.env_lock("a" * 53 + "b", "1"):
+                    pass
+        with manager.env_lock("a" * 53 + "b", "2"):
+            pass
+    with manager.env_lock("a" * 53 + "b", "1"):
+        pass

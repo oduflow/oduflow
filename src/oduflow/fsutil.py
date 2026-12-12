@@ -18,6 +18,7 @@ import json
 import os
 import shutil
 import stat
+import tempfile
 from collections.abc import Callable
 from typing import Any
 
@@ -134,12 +135,10 @@ def _within(path: str, root: str) -> bool:
 
 def atomic_write_private_text(path: str, text: str) -> None:
     """Atomically write *text* to *path* with owner-only (0600) permissions."""
-    tmp = f"{path}.tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path) or ".", prefix=".oduflow-")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            # O_CREAT's mode is masked by the umask and ignored for a
-            # pre-existing tmp file; fchmod pins 0600 in both cases.
+            # Pin 0600 even with a restrictive umask.
             os.fchmod(handle.fileno(), 0o600)
             handle.write(text)
             handle.flush()
