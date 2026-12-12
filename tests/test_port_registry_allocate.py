@@ -121,6 +121,15 @@ class TestExhaustion:
 
 
 class TestCorruptRegistry:
+    @pytest.mark.parametrize("invalid", [None, [], {}, True, 50000.1, "bad", 0, 65536])
+    def test_malformed_entry_does_not_discard_other_reservations(
+        self, tmp_path, invalid
+    ):
+        path = _seed(tmp_path, {"old": "50000", "broken": invalid})
+        assert get_port(path, "broken") is None
+        assert allocate_port(path, "new", 50_000, 50_100) == 50_001
+        assert get_port(path, "old") == 50_000
+
     def test_unreadable_registry_is_treated_as_empty(self, tmp_path):
         path = _path(tmp_path)
         with open(path, "w") as f:

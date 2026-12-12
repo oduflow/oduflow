@@ -124,6 +124,14 @@ def test_api_update_renames_with_new_name(tmp_path):
     assert update.call_args.kwargs["rename_to"] == "next"
 
 
+def test_api_update_rename_preserving_database(tmp_path):
+    client = _client(tmp_path)
+    with patch("oduflow.web_ui.env_ops.update_environment", return_value={}) as update:
+        resp = client.post("/api/environments/main/update", json={"new_name": "Main"})
+    assert resp.json()["ok"] is True
+    assert update.call_args.kwargs["rename_to"] == "Main"
+
+
 def test_api_update_new_name_equal_to_the_current_one_is_not_a_rename(tmp_path):
     client = _client(tmp_path)
     with patch("oduflow.web_ui.env_ops.update_environment", return_value={}) as update:

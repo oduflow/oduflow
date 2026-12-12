@@ -84,6 +84,7 @@ from oduflow.domains import (
     NameIndex,
     assert_public_hostname_free,
     build_name_index,
+    claim_public_hostnames,
     default_production_domain,
     validate_production_domain,
 )
@@ -1813,25 +1814,26 @@ def create_production(
         pass
 
     # Reserve the name in the registry (authoritative record).
-    record = production_registry.create_production(
-        team,
-        name,
-        {
-            "domain": domain,
-            "extra_domains": extra_domains,
-            "repo_url": sanitize_repo_url(repo_url),
-            "branch": branch,
-            "odoo_image": odoo_image,
-            "git_user": git_user,
-            "extra_addons": extra_addons or {},
-            "env_vars": env_vars,
-            "auto_update": bool(auto_update),
-            "allow_copy_to_dev_mcp": bool(allow_copy_to_dev_mcp),
-            "server_mode": server_mode,
-            "meta": {"stack": stack_metadata} if stack_metadata else {},
-            "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-        },
-    )
+    with claim_public_hostnames(client, settings, team, domain, *extra_domains):
+        record = production_registry.create_production(
+            team,
+            name,
+            {
+                "domain": domain,
+                "extra_domains": extra_domains,
+                "repo_url": sanitize_repo_url(repo_url),
+                "branch": branch,
+                "odoo_image": odoo_image,
+                "git_user": git_user,
+                "extra_addons": extra_addons or {},
+                "env_vars": env_vars,
+                "auto_update": bool(auto_update),
+                "allow_copy_to_dev_mcp": bool(allow_copy_to_dev_mcp),
+                "server_mode": server_mode,
+                "meta": {"stack": stack_metadata} if stack_metadata else {},
+                "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            },
+        )
 
     db_created = False
     promo_notes: list[str] = []
@@ -2616,7 +2618,17 @@ def reconfigure_production(
                 resolve_extra_addons_path(staged.get(repo, live), repo)
             )
 
-        with ExitStack() as rollback:
+        changed_hosts = (
+            [effective_domain, *(record.get("extra_domains") or [])]
+            if "domain" in updates or "extra_domains" in updates
+            else []
+        )
+        with (
+            claim_public_hostnames(
+                client, settings, team, *changed_hosts, exclude_production=name
+            ),
+            ExitStack() as rollback,
+        ):
             if provision_role:
                 assert_writable(settings)
             if previous is not None:

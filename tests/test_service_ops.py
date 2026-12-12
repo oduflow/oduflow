@@ -3521,10 +3521,10 @@ class TestStagingImageServices:
         real_mutex = build_ops.keyed_mutex
 
         @contextmanager
-        def observe_pruning_lock(key):
+        def observe_pruning_lock(key, data_dir=""):
             if key == registry_key:
                 registry_requested.set()
-            with real_mutex(key):
+            with real_mutex(key, data_dir):
                 yield
 
         def prune():
@@ -3910,3 +3910,23 @@ def test_update_reuses_slot_and_pulled_image(running_redis, mock_docker_client, 
         labels=run["labels"], attrs={"Config": {"Image": run["image"]}}
     )
     assert service_ops._container_image_reference(replacement) == "redis:7"
+
+
+def test_recheck_route_claimed_during_pull(mock_docker_client, monkeypatch):
+    client = mock_docker_client
+    client.containers.get.side_effect = docker.errors.NotFound("missing")
+    client.containers.list.return_value = []
+    monkeypatch.setattr("oduflow.docker_ops.client.get_client", lambda: client)
+
+    def publish(*args, **kwargs):
+        live = _service_container("search")
+        live.labels["traefik.http.routers.search.rule"] = "Host(`www.example.com`)"
+        client.containers.list.return_value = [live]
+        return "sha256:example"
+
+    monkeypatch.setattr(service_ops, "resolve_image", publish)
+    with pytest.raises(ConflictError, match="service 'search'"):
+        service_ops.create_service(
+            TRAEFIK_SETTINGS, TRAEFIK_TEAM, "web", "nginx", 80, hostname="www"
+        )
+    client.containers.run.assert_not_called()

@@ -1,3 +1,6 @@
+import multiprocessing
+from concurrent.futures import ProcessPoolExecutor
+from itertools import repeat
 from unittest.mock import MagicMock, call, mock_open, patch
 
 import pytest
@@ -66,6 +69,51 @@ class TestProjectIds:
         # Stable across calls (persisted).
         assert quotas._project_id_for(settings, "1") == 1001
 
+    def test_concurrent_processes_keep_all_assignments(self, tmp_path):
+        settings = _settings(tmp_path)
+        teams = [f"team{i}" for i in range(24)]
+        with ProcessPoolExecutor(
+            max_workers=3, mp_context=multiprocessing.get_context("spawn")
+        ) as pool:
+            ids = list(pool.map(quotas._project_id_for, repeat(settings), teams))
+
+        assert sorted(ids) == list(range(1001, 1001 + len(teams)))
+        assert quotas._load_project_ids(settings) == dict(zip(teams, ids))
+
+    def test_allocation_uses_a_private_temporary_file(self, tmp_path):
+        shared = tmp_path / "quota_projects.json.tmp"
+        shared.write_text("another writer")
+        assert quotas._project_id_for(_settings(tmp_path), "1") == 1001
+        assert shared.read_text() == "another writer"
+
+    @pytest.mark.parametrize(
+        "contents",
+        [
+            '{"other": 1001,',
+            "[]",
+            '{"other": null}',
+            '{"other": true}',
+            '{"other": 1001.5}',
+            '{"other": 0}',
+            '{"other": 1001, "duplicate": 1001}',
+        ],
+    )
+    def test_corrupt_registry_cannot_be_replaced(self, tmp_path, contents):
+        path = tmp_path / "quota_projects.json"
+        path.write_text(contents)
+        with pytest.raises(ValueError):
+            quotas._project_id_for(_settings(tmp_path), "1")
+        assert path.read_text() == contents
+
+    def test_read_failure_cannot_reset_allocations(self, tmp_path):
+        settings = _settings(tmp_path)
+        assert quotas._project_id_for(settings, "other") == 1001
+        with patch.object(quotas.json, "load", side_effect=OSError("read failed")):
+            with pytest.raises(OSError, match="read failed"):
+                quotas._project_id_for(settings, "1")
+        assert quotas._project_id_for(settings, "1") == 1002
+        assert quotas._load_project_ids(settings) == {"other": 1001, "1": 1002}
+
 
 class TestApplyAll:
     def test_disabled_when_no_quota_set(self, tmp_path, monkeypatch):
@@ -73,6 +121,28 @@ class TestApplyAll:
         monkeypatch.setattr(quotas, "quota_support", lambda s: called.append(1))
         quotas.apply_all(_settings(tmp_path, quota_gb=0))
         assert called == []  # support not even probed
+
+    def test_disabling_last_quota_clears_only_its_limit(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(quotas, "quota_support", lambda s: (True, "/srv"))
+        settings = _settings(tmp_path)
+        quotas._project_id_for(settings, "other")
+        with patch.object(quotas, "_xfs_quota") as xfs:
+            quotas.apply_all(settings)
+            assert call("/srv", "limit -p bhard=10g 1002") in xfs.call_args_list
+            xfs.reset_mock()
+            quotas.apply_all(_settings(tmp_path, quota_gb=0))
+            xfs.assert_called_once_with("/srv", "limit -p bhard=0 1002")
+
+        assert quotas._load_project_ids(settings) == {"other": 1001, "1": 1002}
+
+    def test_unreadable_registry_logs_and_skips_quota_changes(self, tmp_path, caplog):
+        path = tmp_path / "quota_projects.json"
+        path.write_text("invalid json")
+        with patch.object(quotas, "_xfs_quota") as xfs:
+            quotas.apply_all(_settings(tmp_path))
+        xfs.assert_not_called()
+        assert "quota_projects.json" in caplog.text
+        assert path.read_text() == "invalid json"
 
     def test_unsupported_logs_and_skips(self, tmp_path, monkeypatch):
         monkeypatch.setattr(quotas, "quota_support", lambda s: (False, "no xfs"))

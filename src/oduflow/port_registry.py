@@ -45,7 +45,7 @@ def _registry_lock(registry_path: str) -> Iterator[None]:
 
 
 def _load_registry(registry_path: str) -> dict[str, int]:
-    """Load port registry from disk. Returns empty dict if file doesn't exist or is corrupt."""
+    """Load valid reservations, skipping malformed entries in a readable registry."""
     if not os.path.isfile(registry_path):
         return {}
     try:
@@ -56,7 +56,18 @@ def _load_registry(registry_path: str) -> dict[str, int]:
             # a hand-edit) would raise AttributeError past the handlers below.
             logger.warning("Ignoring malformed port registry %s", registry_path)
             return {}
-        return {k: int(v) for k, v in data.items()}
+        # Keep valid reservations even if one hand-edited entry is malformed.
+        registry: dict[str, int] = {}
+        for name, value in data.items():
+            if isinstance(value, str) and value.isdecimal() and len(value) <= 5:
+                value = int(value)
+            if type(value) is not int or not 1 <= value <= 65535:
+                logger.warning(
+                    "Ignoring invalid port for %r in %s", name, registry_path
+                )
+                continue
+            registry[name] = value
+        return registry
     except (json.JSONDecodeError, ValueError, OSError) as e:
         logger.warning("Could not load port registry %s: %s", registry_path, e)
         return {}

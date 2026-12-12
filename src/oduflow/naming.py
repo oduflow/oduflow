@@ -52,11 +52,10 @@ def validate_env_name(env_name: str) -> str:
     workspaces dir is a name that IS a traversal component (``.``/``..``) or that
     smuggles a native path separator/NUL. Reject those (and empty/oversized
     names) at the creation chokepoint so every derived path stays contained.
-    Legitimate git branch names (``19.0``, ``feature/x``, ``release/v1.2``) pass.
-    Returns the name **unchanged** (it is not canonicalized): a padded name like
-    ``"foo "`` is rejected rather than silently trimmed, because slugified
-    container/DB names strip the space while the workspace path keeps it — so the
-    trimmed and raw forms would collide on containers yet diverge on disk.
+    Branch names such as ``19.0``, ``feature/x`` and ``release/v1.2`` pass.
+    The name must also fit Docker's container name syntax once slashes have
+    been folded. Reject padded names so the database slug and workspace path
+    cannot disagree about trailing spaces.
     """
     name = env_name or ""
     if name != name.strip():
@@ -80,7 +79,15 @@ def validate_env_name(env_name: str) -> str:
             f"Invalid environment name '{env_name}': '/'-separated segments must "
             "be non-empty and not '.' or '..'."
         )
-    # A name made up only of stripped characters (e.g. "@@@", non-ASCII) would
+    # Container names preserve all characters except '/', which becomes '-'.
+    # Git permits additional characters. Such branches need an explicit name.
+    if not re.fullmatch(r"[a-zA-Z0-9_./-]+", name):
+        raise ValueError(
+            f"Invalid environment name '{env_name}': use ASCII letters, digits, "
+            "dots, underscores, hyphens and slashes. For other Git branch names "
+            "set env_name explicitly."
+        )
+    # A name made up only of stripped characters (e.g. "...") would
     # slugify to "", producing a degenerate DB name ("oduflow_<team>_") that
     # collides with every other such name. Require at least one slug char.
     if not slugify_branch(name):
@@ -280,10 +287,7 @@ def is_prod_env_name(env_name: str) -> bool:
     return slugify_branch(env_name or "").startswith(PROD_ENV_PREFIX)
 
 
-_DOMAIN_RE = re.compile(
-    r"^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?"
-    r"(\.[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?)+$"
-)
+_DNS_LABEL_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 
 
 def validate_domain(domain: str) -> str:
@@ -293,7 +297,11 @@ def validate_domain(domain: str) -> str:
     plain dotted hostname is accepted — no scheme, port, path or wildcard.
     """
     normalized = (domain or "").strip().lower().rstrip(".")
-    if not normalized or len(normalized) > 253 or not _DOMAIN_RE.match(normalized):
+    if (
+        "." not in normalized
+        or len(normalized) > 253
+        or not all(_DNS_LABEL_RE.fullmatch(label) for label in normalized.split("."))
+    ):
         raise ValueError(
             f"Invalid domain '{domain}': expected a fully-qualified hostname "
             "like erp.example.com (no scheme, port, or wildcard)."
@@ -421,7 +429,10 @@ def get_repo_path(env_name: str, workspaces_dir: str) -> str:
 
 
 def get_env_short_hostname(env_name: str, route_hostname: str = "") -> str:
-    slug = slugify_branch(route_hostname or env_name).replace("_", "-")
+    if route_hostname:
+        # A reserved label may contain meaningful consecutive hyphens (xn--…).
+        return validate_env_hostname(route_hostname)
+    slug = slugify_branch(env_name).replace("_", "-")
     slug = re.sub(r"-+", "-", slug).strip("-")
     return slug
 
@@ -479,6 +490,11 @@ def get_env_hostname(
     env_name: str, hostname: str, route_hostname: str = "", base_domain: str = ""
 ) -> str:
     short_hostname = get_env_short_hostname(env_name, route_hostname)
+    if not short_hostname:
+        raise ValueError(
+            f"Environment '{env_name}' produces an empty DNS label. "
+            "Set an explicit hostname or choose another environment name."
+        )
     if base_domain:
         # Team base-domain mode: every environment is a direct child of the
         # base domain (feature.example.com), a sibling of the dashboard host.
@@ -491,7 +507,7 @@ def get_env_hostname(
 def validate_env_hostname(hostname: str) -> str:
     """Validate a short environment hostname such as ``dev1`` or ``qa``."""
     value = hostname.strip().lower()
-    if not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", value):
+    if not _DNS_LABEL_RE.fullmatch(value):
         raise ValueError(
             f"Invalid environment hostname '{hostname}': expected one DNS label "
             "such as 'dev1' (letters, digits and internal hyphens only)."
@@ -650,7 +666,7 @@ def sanitize_repo_url(url: str) -> str:
 # Matches inline credentials embedded in any URL anywhere inside a larger string
 # (e.g. git's stderr, which frequently echoes the full remote incl. user:PAT@host).
 # sanitize_repo_url only handles a whole-string URL; this scrubs free text.
-_URL_CREDS_RE = re.compile(r"(\w+://)[^/\s@]+@")
+_URL_CREDS_RE = re.compile(r"\b(\w+://)[^/\s]+@")
 
 
 def redact_url_credentials(text: str) -> str:

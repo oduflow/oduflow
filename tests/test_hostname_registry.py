@@ -4,6 +4,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 import docker
+from oduflow import production_registry
 from oduflow.docker_ops import env_ops
 from oduflow.errors import ConflictError, FlowError
 from oduflow.hostname_registry import (
@@ -422,4 +423,33 @@ def test_base_url_reads_persisted_short_hostname(tmp_path):
     assert env_ops.get_env_base_url(settings, team, "feature-a", container) == (
         "https://dev2.example.com",
         "dev2.example.com",
+    )
+
+
+def test_slots_skip_registered_domains_and_other_teams_live_routes(tmp_path):
+    settings, team = _traefik_settings(tmp_path, slots=3)
+    production_registry.create_production(
+        team,
+        "erp",
+        {"domain": "erp.example.com", "extra_domains": ["dev1.example.com"]},
+    )
+    client = MagicMock()
+    other = MagicMock()
+    other.labels = {
+        settings.team_label: "2",
+        settings.branch_label: "elsewhere",
+        "traefik.http.routers.other.rule": "Host(`dev2.example.com`)",
+    }
+    client.containers.list.return_value = [other]
+    active, used = env_ops._environment_hostname_usage(client, settings, team)
+    assert not active
+    assert (
+        allocate_hostname(
+            team.hostname_registry_path,
+            "feature",
+            3,
+            hostname_prefix="dev",
+            used_hostnames=used,
+        )
+        == "dev3"
     )

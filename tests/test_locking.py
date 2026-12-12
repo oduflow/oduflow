@@ -588,3 +588,14 @@ def test_long_names_lock_the_database_with_its_team_prefix(tmp_path):
             pass
     with manager.env_lock("a" * 53 + "b", "1"):
         pass
+
+
+def test_production_database_aliases_share_lock():
+    team = "t" * 31
+    name = "a" * 18
+    locks = LockManager()
+    with locks.env_lock(prod_lock_key(team, name)):
+        with pytest.raises(BusyError):
+            locks.acquire_env(prod_lock_key(team, name + "b"))
+        with locks.env_lock(prod_lock_key(team, "other")):
+            pass

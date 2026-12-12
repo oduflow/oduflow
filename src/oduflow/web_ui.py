@@ -104,6 +104,7 @@ from oduflow.locking import (
     credentials_lock_key,
     current_waiters,
     image_cleanup_lock_key,
+    needs_rename_lock,
     prod_backups_lock_key,
     prod_lock_key,
     service_database_lock_key,
@@ -2269,10 +2270,13 @@ def _build_routes(
             return _error_response(e)
         # The rename target is locked too, so a concurrent create cannot claim
         # the name while the environment is moving onto it.
+        lock_target = False
         if new_name:
             try:
                 _validate_dev_env_name(new_name)
-                locks.acquire_env(new_name, team.team_id)
+                lock_target = needs_rename_lock(branch, new_name, team.team_id)
+                if lock_target:
+                    locks.acquire_env(new_name, team.team_id)
             except ValueError as exc:
                 locks.release_env(branch, team.team_id)
                 return _error_text_response(exc)
@@ -2305,7 +2309,7 @@ def _build_routes(
                 {"ok": False, "error": "Internal server error."}, status_code=500
             )
         finally:
-            if new_name:
+            if lock_target:
                 locks.release_env(new_name, team.team_id)
             locks.release_env(branch, team.team_id)
 
@@ -2381,10 +2385,13 @@ def _build_routes(
             return _error_response(e)
         # The rename target is locked too, so a concurrent create cannot claim
         # the name while the environment is moving onto it.
+        lock_target = False
         if new_name:
             try:
                 _validate_dev_env_name(new_name)
-                locks.acquire_env(new_name, team.team_id)
+                lock_target = needs_rename_lock(branch, new_name, team.team_id)
+                if lock_target:
+                    locks.acquire_env(new_name, team.team_id)
             except ValueError as exc:
                 locks.release_env(branch, team.team_id)
                 return _error_text_response(exc)
@@ -2425,7 +2432,7 @@ def _build_routes(
                 {"ok": False, "error": "Internal server error."}, status_code=500
             )
         finally:
-            if new_name:
+            if lock_target:
                 locks.release_env(new_name, team.team_id)
             locks.release_env(branch, team.team_id)
 

@@ -1107,7 +1107,7 @@ def _prune_staging_images(
                 continue
             with (
                 keyed_mutex(image_build_lock_key(team.team_id, job.build_id)),
-                keyed_mutex(service_registry_key(team.team_id)),
+                keyed_mutex(service_registry_key(team.team_id), team.data_dir),
             ):
                 # Docker can untag an in-use image when another tag exists
                 # (e.g. a cached rebuild). Preserve the exact reference used

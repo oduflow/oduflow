@@ -69,7 +69,7 @@ from oduflow.docker_ops.system_ops import (
     restrict_database_access,
     template_snapshot_lock,
 )
-from oduflow.domains import env_hostname
+from oduflow.domains import claim_public_hostnames, env_hostname
 from oduflow.env_credentials import create_credentials, load_credentials
 from oduflow.env_tokens import invalidate_cache
 from oduflow.errors import (
@@ -117,6 +117,7 @@ from oduflow.naming import (
     split_team_hostname,
     team_hostname_parent,
     validate_env_hostname,
+    validate_env_name,
 )
 from oduflow.port_registry import (
     PortReservation,
@@ -521,6 +522,23 @@ def _team_parent_domain(team: TeamSettings) -> str:
     return team_hostname_parent(team.hostname)
 
 
+@contextlib.contextmanager
+def _claim_env_route(
+    client: DockerClient,
+    settings: Settings,
+    team: TeamSettings,
+    env_name: str,
+    route_hostname: str,
+) -> Iterator[None]:
+    if settings.routing_mode != "traefik":
+        yield
+        return
+    with claim_public_hostnames(
+        client, settings, team, env_hostname(team, env_name, route_hostname)
+    ):
+        yield
+
+
 def _assert_env_hostname_available(
     settings: Settings,
     team: TeamSettings,
@@ -583,30 +601,36 @@ def _environment_hostname_usage(
     """
     active_envs: set[str] = set()
     used_hostnames: set[str] = set()
-    suffix = f".{_team_parent_domain(team)}"
+    from oduflow import production_registry
+
+    suffix = f".{_team_parent_domain(team)}".lower().rstrip(".")
+
+    def include(fqdn: str) -> None:
+        fqdn = fqdn.lower().rstrip(".")
+        if fqdn.endswith(suffix):
+            used_hostnames.add(fqdn[: -len(suffix)])
+
     for configured_team in settings.teams.values():
-        if configured_team.hostname.endswith(suffix):
-            used_hostnames.add(configured_team.hostname[: -len(suffix)])
+        include(configured_team.hostname)
+        for record in production_registry.list_productions(configured_team).values():
+            include(record.get("domain") or "")
+            for domain in record.get("extra_domains") or []:
+                include(domain)
     for route in settings.extra_routes:
-        if route.host.endswith(suffix):
-            used_hostnames.add(route.host[: -len(suffix)])
-    filters = {
-        "label": [
-            f"{settings.managed_label}=true",
-            f"{settings.team_label}={team.team_id}",
-        ]
-    }
+        include(route.host)
+    # Hostnames are global, but only this team's environments consume slots.
+    filters = {"label": [f"{settings.managed_label}=true"]}
     for container in client.containers.list(all=True, filters=filters):
+        own_team = container.labels.get(settings.team_label) == team.team_id
         env_name = container.labels.get(settings.branch_label, "")
-        if env_name == exclude_env:
+        if own_team and env_name and env_name == exclude_env:
             continue
         for key, value in container.labels.items():
             if not key.startswith("traefik.http.routers.") or not key.endswith(".rule"):
                 continue
             for fqdn in re.findall(r"Host\(`([^`]+)`\)", value):
-                if fqdn.endswith(suffix):
-                    used_hostnames.add(fqdn[: -len(suffix)])
-        if env_name:
+                include(fqdn)
+        if own_team and env_name:
             active_envs.add(env_name)
             used_hostnames.add(
                 get_env_short_hostname(
@@ -2318,7 +2342,11 @@ def _cleanup_old_environment(
         verb="replace",
         container_labels=old.labels if old is not None else None,
     )
-    if old is not None:
+    if old is not None and (
+        old.labels.get(settings.team_label) == team.team_id
+        and old.labels.get(settings.branch_label) == env_name
+        and not old.labels.get("oduflow.service")
+    ):
         try:
             old.stop()
             old.remove(v=True)
@@ -2392,7 +2420,16 @@ def _init_empty_database(
     """
     init_name = get_resource_name(env_name, "odoo-init", settings.prefix, team.team_id)
     try:
-        client.containers.get(init_name).remove(force=True, v=True)
+        previous = client.containers.get(init_name)
+        if (
+            previous.labels.get("oduflow.init") != env_name
+            or previous.labels.get(settings.team_label) != team.team_id
+            or previous.labels.get("oduflow.service")
+        ):
+            raise ConflictError(
+                f"Container '{init_name}' is not this environment's initializer."
+            )
+        previous.remove(force=True, v=True)
     except docker.errors.NotFound:
         pass
 
@@ -2400,6 +2437,7 @@ def _init_empty_database(
     init_container = client.containers.create(
         image=odoo_image,
         name=init_name,
+        labels={"oduflow.init": env_name, settings.team_label: team.team_id},
         network=get_team_network_name(team.team_id, settings.prefix),
         extra_hosts={"host.docker.internal": "host-gateway"},
         **default_env_limits(),
@@ -3165,6 +3203,7 @@ def create_environment(
             "which is reserved: its container, workspace and database are a "
             "production's. Use create_production instead."
         )
+    validate_env_name(resolved_env_name)
     requested_hostname = validate_env_hostname(hostname) if hostname else ""
     if requested_hostname and settings.routing_mode != "traefik":
         raise ValueError("hostname is supported only when routing.mode = 'traefik'.")
@@ -3347,6 +3386,7 @@ def _create_environment_impl(
     )
     try:
         existing = client.containers.get(odoo_container_name)
+        _require_canonical_name(existing.labels, settings, env_name)
         if existing.status == "running":
             existing.reload()
             try:
@@ -3750,9 +3790,10 @@ def _create_environment_impl(
                 )
         else:
             url = f"{settings.public_scheme_for(team)}://{team.hostname}:{reservation.port}"
-        container, host_port = _run_env_container(
-            client, settings, reservation.port, run_kwargs, setup_logs
-        )
+        with _claim_env_route(client, settings, team, env_name, hostname):
+            container, host_port = _run_env_container(
+                client, settings, reservation.port, run_kwargs, setup_logs
+            )
         if host_port is None:
             _rollback_env_port(team, env_name, reservation)
         setup_logs.extend(
@@ -4846,6 +4887,10 @@ def set_note(
 def _require_canonical_name(
     labels: dict[str, str], settings: Settings, env_name: str
 ) -> None:
+    if labels.get("oduflow.service"):
+        raise ConflictError(
+            f"Container for '{env_name}' belongs to an auxiliary service."
+        )
     canonical = labels.get(settings.branch_label)
     if isinstance(canonical, str) and canonical and canonical != env_name:
         raise ConflictError(
@@ -5454,7 +5499,9 @@ def _assert_team_owns(
     not disclosed.
     """
     label = container.labels.get(settings.team_label)
-    if label is not None and label != team.team_id:
+    if container.labels.get("oduflow.service") or (
+        label is not None and label != team.team_id
+    ):
         raise NotFoundError(
             f"Environment '{env_name}' does not exist. Use create_environment first."
         )
@@ -6515,6 +6562,7 @@ def pull_environment(
             f"Environment '{env_name}' does not exist. Use create_environment first."
         )
 
+    _assert_team_owns(container_obj, settings, team, env_name)
     local_path = container_obj.labels.get("oduflow.local_path", "")
     is_local = bool(local_path)
     is_production = container_obj.labels.get("oduflow.prod") == "true"
@@ -7015,6 +7063,7 @@ def switch_environment_branch(
             f"Environment '{env_name}' does not exist. Use create_environment first."
         )
 
+    _assert_team_owns(container_obj, settings, team, env_name)
     labels = dict(container_obj.labels or {})
     if labels.get("oduflow.prod") == "true":
         raise ConflictError(
@@ -7225,8 +7274,6 @@ def check_rename_target(
     the name is Oduflow's to change at all: a production's name is recorded in
     productions.json and a stack member's in the stack definition.
     """
-    from oduflow.naming import validate_env_name
-
     labels = source_labels or {}
     if is_prod_env_name(env_name) or labels.get("oduflow.prod") == "true":
         raise ConflictError(
@@ -7838,7 +7885,8 @@ def update_environment(
             except Exception as exc:
                 if reservation.port is not None:
                     run_kwargs["ports"] = _odoo_port_binding(settings, reservation.port)
-                stopped = client.containers.create(**run_kwargs)
+                with _claim_env_route(client, settings, team, env_name, route_hostname):
+                    stopped = client.containers.create(**run_kwargs)
                 stopped_after_rename = True
                 try:
                     _reapply_odoo_conf(settings, team, env_name, stopped)
@@ -7849,9 +7897,10 @@ def update_environment(
                     "The replacement container remains stopped. Repair the mount "
                     "and run update_environment to finish setup."
                 ) from exc
-        new_container, host_port = _run_env_container(
-            client, settings, reservation.port, run_kwargs, setup_logs
-        )
+        with _claim_env_route(client, settings, team, env_name, route_hostname):
+            new_container, host_port = _run_env_container(
+                client, settings, reservation.port, run_kwargs, setup_logs
+            )
         if host_port is None:
             _rollback_env_port(team, env_name, reservation)
     except BaseException:
