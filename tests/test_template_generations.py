@@ -56,6 +56,7 @@ def prepared(tmp_path, monkeypatch):
     client.containers.run.return_value = runner
     sql = Mock(return_value="")
     monkeypatch.setattr(system_ops, "_exec_sql", sql)
+    monkeypatch.setattr(env_ops, "_exec_sql", Mock(return_value="{}"))
     for name in [
         "check_disk_space",
         "reassign_db_ownership",
@@ -161,6 +162,73 @@ def test_stopped_environment_stays_stopped(prepared):
     p.container.start.assert_not_called()
 
 
+def test_staged_refresh_upgrades_newer_checkout_modules_before_promotion(prepared):
+    p = prepared
+    p.container.status = "exited"
+    p.container.labels["oduflow.auto_install_modules"] = "install_me,upgrade_me"
+    workspace = Path(get_workspace_path("dev", p.team.workspaces_dir))
+    (workspace / "odoo.conf").write_text(
+        "[options]\naddons_path = /mnt/extra-addons/addons,/mnt/extra-addons-oca\n"
+    )
+    for repo, destination, module in (
+        ("repo", "/mnt/extra-addons", "addons/upgrade_me"),
+        ("oca", "/mnt/extra-addons-oca", "other_upgrade"),
+        ("oca", "/mnt/extra-addons-oca", "same_version"),
+    ):
+        addon = workspace / repo / module
+        addon.mkdir(parents=True)
+        (addon / "__manifest__.py").write_text('{"version": "1.2"}')
+        mount = {"Source": str(workspace / repo), "Destination": destination}
+        if mount not in p.container.attrs["Mounts"]:
+            p.container.attrs["Mounts"].append(mount)
+    env_ops._exec_sql.return_value = json.dumps(
+        {
+            "base": "19.0.1",
+            "upgrade_me": "19.0.1.1",
+            "other_upgrade": "19.0.1.0",
+            "same_version": "19.0.1.2",
+        }
+    )
+
+    refresh(p)
+
+    staged_db = p.sanitize.call_args.kwargs["database"]
+    assert env_ops._exec_sql.call_args.kwargs == {"db": staged_db, "user": "u_1_dev"}
+    (command,) = p.runner.exec_run.call_args.args
+    assert command[command.index("-d") + 1] == staged_db
+    assert command[command.index("-u") + 1] == "other_upgrade,upgrade_me"
+    assert command[command.index("-i") + 1] == "install_me"
+    p.container.start.assert_not_called()
+
+
+@pytest.mark.parametrize("fail_check", [True, False])
+def test_failed_module_check_or_upgrade_keeps_live_environment(
+    prepared, monkeypatch, fail_check
+):
+    p = prepared
+    outcome = (
+        ({}, "cannot inspect database")
+        if fail_check
+        else ({"sale": ("1.0", "2.0")}, None)
+    )
+    monkeypatch.setattr(
+        env_ops, "_template_module_upgrades", Mock(return_value=outcome)
+    )
+    p.runner.exec_run.return_value = (1, b"upgrade failed")
+    with pytest.raises(
+        PrerequisiteNotMetError, match="cannot inspect database|upgrade failed"
+    ):
+        refresh(p)
+    if fail_check:
+        p.runner.exec_run.assert_not_called()
+    else:
+        assert "-u" in p.runner.exec_run.call_args.args[0]
+    p.container.stop.assert_not_called()
+    assert Path(p.paths["merged"], "old").read_text() == "old attachment"
+    assert all("RENAME TO" not in c.args[2] for c in p.sql.call_args_list)
+    assert not gen.pinned(p.team, "dev")
+
+
 def test_failed_sanitization_never_stops_or_renames_old_database(prepared):
     p = prepared
     p.sanitize.return_value = ["[SANITIZE] WARNING: script failed"]
@@ -224,6 +292,17 @@ def test_gc_preserves_pins_and_does_not_follow_current_template(prepared):
     assert Path(gen.lower_paths(p.team, "dev", "prod")[0], "new").exists()
 
 
+@pytest.mark.parametrize("generation", ["truncated", "g" * 32, 10**31, None])
+def test_invalid_generation_pin_prevents_all_collection(prepared, generation):
+    p = prepared
+    another = gen.snapshot(p.team, "prod")
+    gen._marker(p.team, "dev").write_text(json.dumps({"generation": generation}))
+    assert gen.is_pinned(p.team, "dev")
+    gen.collect_best_effort(p.team)
+    for retained in (p.generation, another):
+        assert gen._generation_dir(p.team, retained).is_dir()
+
+
 def test_pinned_overlay_is_not_remounted_by_ordinary_refresh(prepared, monkeypatch):
     p = prepared
     atomic_write_private_json(
@@ -279,6 +358,36 @@ def test_database_cloned_from_the_current_snapshot_is_not_reset(prepared):
     p.sql.assert_not_called()
     p.sanitize.assert_not_called()
     assert Path(p.paths["merged"], "old").exists()
+
+
+def test_unpin_preserves_refreshed_snapshot_across_the_next_sync(prepared):
+    p = prepared
+    gen.record_template_snapshot(p.team, "prod", "snapshot-0")
+    gen.record_provenance(p.team, "dev", "prod")
+    refresh(p)
+    gen.unpin(p.team, "dev")
+    assert not gen.has_pin(p.team, "dev")
+    assert gen.data_snapshot(p.team, "dev") == "snapshot-1"
+    local = Path(p.paths["merged"], "developer-change")
+    local.write_text("keep")
+    # pin_existing saves only the current lower, without a new snapshot ID.
+    atomic_write_private_json(
+        str(gen._marker(p.team, "dev")), {"generation": p.generation}
+    )
+    refresh(p)
+    assert local.read_text() == "keep"
+    assert p.sanitize.call_count == 1
+
+
+def test_unpin_keeps_pin_when_provenance_cannot_be_saved(prepared, monkeypatch):
+    p = prepared
+    refresh(p)
+    monkeypatch.setattr(
+        gen, "atomic_write_private_json", Mock(side_effect=OSError("disk full"))
+    )
+    with pytest.raises(OSError, match="disk full"):
+        gen.unpin(p.team, "dev")
+    assert gen.pinned(p.team, "dev")["snapshot"] == "snapshot-1"
 
 
 def test_provenance_needs_a_template_written_by_sync(prepared):

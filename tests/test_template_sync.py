@@ -212,6 +212,9 @@ def test_unreadable_opt_in_never_authorizes_a_reset(setup):
     workspace.mkdir(parents=True)
     (workspace / ".template-sync.json").write_text('{"auto_refresh": tr')
     assert sync.env_policy(team, "dev") == {}
+    for value in ('"false"', "1", "[]"):
+        (workspace / ".template-sync.json").write_text('{"auto_refresh":' + value + "}")
+        assert sync.env_policy(team, "dev") == {}
     (workspace / ".template-sync.json").write_text("[true]")
     assert sync.env_policy(team, "dev") == {}
 
@@ -257,6 +260,7 @@ def test_worker_only_refreshes_opted_in_unprotected_environments(setup, monkeypa
     assert result["skipped_envs"] == ["protected"]
     assert refresh.call_count == 1
     assert importer.call_args.kwargs["overwrite"]
+    assert importer.call_args.kwargs["local_snapshot"] == "snapshot-1"
     assert sync.inspect_job(*setup, "prod")["state"]["finished_at"]
     # Environments created from the template from now on know its snapshot.
     from oduflow import template_generations as gen
@@ -431,5 +435,6 @@ def test_transfer_rejects_changing_ready_marker(setup, monkeypatch):
         sync._transfer(team, config(), inbox)
     assert "StrictHostKeyChecking=yes" in calls[0]
     assert "--protect-args" in calls[1]
+    assert "--checksum" in calls[1]
     assert "--inplace" not in calls[1]
     assert str(inbox) + "/" == calls[1][-1]

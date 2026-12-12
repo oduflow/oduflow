@@ -54,8 +54,10 @@ def pinned(team: TeamSettings, env_name: str) -> dict[str, Any]:
         raise PrerequisiteNotMetError(
             f"Unreadable filestore generation pin for {env_name}: {exc}"
         ) from exc
-    if not isinstance(data, dict) or not re.fullmatch(
-        r"[a-f0-9]{32}", str(data.get("generation", ""))
+    if (
+        not isinstance(data, dict)
+        or not isinstance(data.get("generation"), str)
+        or not re.fullmatch(r"[a-f0-9]{32}", data["generation"])
     ):
         raise PrerequisiteNotMetError(f"Invalid filestore generation for {env_name}")
     return data
@@ -80,7 +82,16 @@ def has_pin(team: TeamSettings, env_name: str) -> bool:
 
 def unpin(team: TeamSettings, env_name: str) -> None:
     """Let *env_name* follow the template's live filestore again."""
-    _marker(team, env_name).unlink(missing_ok=True)
+    marker = _marker(team, env_name)
+    # Publishing the merged filestore leaves the database unchanged. Preserve
+    # the refreshed snapshot before removing the pin that supersedes the
+    # original clone's provenance, even if the process stops between writes.
+    snapshot = pinned(team, env_name).get("snapshot")
+    if snapshot:
+        atomic_write_private_json(
+            str(marker.with_name(PROVENANCE)), {"snapshot": snapshot}
+        )
+    marker.unlink(missing_ok=True)
 
 
 def record_provenance(team: TeamSettings, env_name: str, template: str) -> None:
@@ -218,8 +229,11 @@ def collect(team: TeamSettings) -> None:
         return
     referenced = set()
     for path in workspaces.glob("*/" + PIN):
-        # Corrupt state must retain data rather than risk deleting a live lower.
-        data = json.loads(path.read_text())
+        # Validate all pins before deleting anything. A corrupt or disappearing
+        # pin makes it impossible to identify the lower layer still in use.
+        data = pinned(team, path.parent.name)
+        if not data:
+            return
         referenced.add(data["generation"])
     root = Path(team.data_dir) / "template_generations"
     if root.exists():
@@ -333,6 +347,7 @@ def _refresh(
     snapshot_id: str,
 ) -> None:
     from oduflow.docker_ops import env_ops, system_ops
+    from oduflow.docker_ops.odoo_ops import _validate_module_names
     from oduflow.docker_ops.stats import default_env_limits
     from oduflow.env_credentials import load_credentials
     from oduflow.odoo_version import major_from_container_labels
@@ -524,6 +539,23 @@ def _refresh(
             raise PrerequisiteNotMetError(
                 "Database neutralization failed; keeping the previous environment data"
             )
+        # Compare the checkout with the new database, using the same role and
+        # generated addons_path as creation. Upgrade in the maintenance runner
+        # so even a stopped environment gets a compatible schema before swap.
+        conf = workspace / "odoo.conf"
+        upgrades, check_error = env_ops._template_module_upgrades(
+            client,
+            settings,
+            staged_db,
+            {source: volumes[source] for source, _ in dependency_paths},
+            str(conf) if conf.is_file() else None,
+            env_name,
+            db_user=creds["pg_user"],
+        )
+        if check_error:
+            raise PrerequisiteNotMetError(
+                f"Could not check module versions before refresh: {check_error}"
+            )
         modules = container.labels.get("oduflow.auto_install_modules", "")
         command = [
             "/entrypoint.sh",
@@ -534,11 +566,15 @@ def _refresh(
             "--no-http",
             "--max-cron-threads=0",
         ]
+        if upgrades:
+            upgrade_names = sorted(upgrades)
+            _validate_module_names(upgrade_names)
+            command.extend(["-u", ",".join(upgrade_names)])
         if modules:
-            from oduflow.docker_ops.odoo_ops import _validate_module_names
-
-            _validate_module_names(modules.split(","))
-            command.extend(["-i", modules])
+            installs = [name for name in modules.split(",") if name not in upgrades]
+            if installs:
+                _validate_module_names(installs)
+                command.extend(["-i", ",".join(installs)])
         code, output = runner.exec_run(command)
         if code:
             raise PrerequisiteNotMetError(

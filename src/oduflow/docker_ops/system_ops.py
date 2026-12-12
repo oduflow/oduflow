@@ -7358,6 +7358,8 @@ def import_template(
     s3_secret_key: str = "",
     s3_region: str = "",
     lock: Callable[[], contextlib.AbstractContextManager[Any]] = contextlib.nullcontext,
+    *,
+    local_snapshot: str = "",
 ) -> dict[str, object]:
     """Import a template — the single door for external data, dispatched on
     the shape of ``source``:
@@ -7434,6 +7436,7 @@ def import_template(
             settings,
             team,
             path=source,
+            local_snapshot=local_snapshot,
             template_name=template_name,
             overwrite=overwrite,
             lock=lock,

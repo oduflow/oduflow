@@ -15,6 +15,7 @@ import json
 import os
 import zipfile
 from contextlib import contextmanager
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
@@ -243,7 +244,7 @@ def test_a_zip_import_restores_the_dump_and_the_filestore(monkeypatch, env):
     # Freshness describes the data, not the import.
     assert metadata["snapshot_at"] == _WHEN.isoformat()
     # Nothing is resumable here, so staging does not survive.
-    assert not os.path.exists(team.get_import_staging_dir("acme"))
+    assert not os.path.exists(team.get_import_staging_dir("acme", method="archive"))
 
 
 def test_database_only_never_unpacks_the_attachments(monkeypatch, env):
@@ -360,7 +361,7 @@ def test_a_corrupt_archive_leaves_no_staging_or_secret(monkeypatch, env):
             secret_key="RAW",
         )
 
-    assert not os.path.exists(team.get_import_staging_dir("acme"))
+    assert not os.path.exists(team.get_import_staging_dir("acme", method="archive"))
     assert secret_store.list_secrets(team) == []
 
 
@@ -424,3 +425,92 @@ def test_a_failed_zip_restore_reuses_the_extracted_backup(monkeypatch, env):
     assert fake.downloads == ["backup.zip"]
     assert result["downloaded_files"] == 0
     assert result["reused_files"] == 1
+
+
+def test_extract_replaces_hardlink_without_modifying_backup(tmp_path):
+    source = tmp_path / "source.sql"
+    source.write_bytes(b"precious database")
+    staged = tmp_path / "dump.sql"
+    os.link(source, staged)
+    archive = tmp_path / "input.zip"
+    archive.write_bytes(_backup_zip(dump=b"replacement"))
+    template_import.extract_odoo_backup_zip(
+        str(archive), str(staged), str(tmp_path / "filestore")
+    )
+    assert staged.read_bytes() == b"replacement"
+    assert source.read_bytes() == b"precious database"
+
+
+def test_archive_receipt_survives_unrelated_failed_raw_import(monkeypatch, env):
+    team, settings = env
+    fake = _FakeS3(_backup_zip(_DEFAULT_MEMBERS))
+    _patch(monkeypatch, fake, reload_fails=True)
+    args = {"url": "s3://bucket/backup.zip", "template_name": "acme"}
+    with pytest.raises(RuntimeError, match="restore blew up"):
+        template_import.import_from_s3_archive(settings, team, **args)
+
+    source = Path(team.data_dir, "raw")
+    source.mkdir()
+    (source / "dump.sql").write_bytes(b"another database")
+    with pytest.raises(RuntimeError, match="restore blew up"):
+        template_import.import_from_local_path(
+            settings, team, path=str(source), template_name="acme"
+        )
+    _patch(monkeypatch, fake)
+    result = template_import.import_from_s3_archive(settings, team, **args)
+    assert result["reused_files"] == 1
+    assert Path(team.get_template_sql_path("acme")).read_bytes() == b"-- SQL dump\n"
+    assert (
+        Path(team.get_template_filestore_path("acme"), "ab", "abcdef01").read_bytes()
+        == b"file-one"
+    )
+    assert (source / "dump.sql").read_bytes() == b"another database"
+
+
+def test_raw_download_chunks_cannot_signal_completed_odoo_sh_uploads(env):
+    team, _ = env
+    for method in ("s3", "archive", "local"):
+        stage = Path(team.get_import_staging_dir("acme", method=method))
+        (stage / "filestore" / "aa").mkdir(parents=True)
+        assert not Path(
+            team.get_import_staging_dir("acme/sub", method=method)
+        ).is_relative_to(stage)
+    assert not Path(team.get_import_staging_dir("acme"), "filestore", "aa").exists()
+
+
+def test_same_etag_attachments_can_follow_database_only_import(monkeypatch, env):
+    team, settings = env
+    fake = _FakeS3(_backup_zip(_DEFAULT_MEMBERS))
+    _patch(monkeypatch, fake)
+    args = {"url": "s3://bucket/backup.zip", "template_name": "acme"}
+    template_import.import_from_s3_archive(
+        settings, team, **args, without_filestore=True
+    )
+    monkeypatch.setattr(system_ops, "_db_exists", lambda *a, **k: True)
+    result = template_import.import_from_s3_archive(
+        settings, team, **args, overwrite=True
+    )
+    assert result["includes_filestore"] is True
+    assert fake.downloads == ["backup.zip", "backup.zip"]
+    assert (
+        Path(team.get_template_filestore_path("acme"), "ab", "abcdef01").read_bytes()
+        == b"file-one"
+    )
+
+
+def test_database_only_disk_admission_excludes_skipped_attachments(monkeypatch, env):
+    team, settings = env
+    fake = _FakeS3(_backup_zip({"filestore/aa/item": b"data" * 1000}, dump=b"sql"))
+    _patch(monkeypatch, fake)
+    requested = []
+    monkeypatch.setattr(
+        template_import, "_check_free_disk", lambda path, size: requested.append(size)
+    )
+    template_import.import_from_s3_archive(
+        settings,
+        team,
+        url="s3://bucket/backup.zip",
+        template_name="acme",
+        without_filestore=True,
+    )
+    assert requested == [len(fake.body), len(b"sql")]

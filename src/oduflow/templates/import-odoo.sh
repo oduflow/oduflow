@@ -109,8 +109,9 @@ PART_BYTES=$((90 * 1024 * 1024))
 STATUS_FILE="$(mktemp)"
 RESULT_FILE="$(mktemp)"
 RESP_FILE="$(mktemp)"
+MANIFEST_COPY="$(mktemp)"
 ADDON_TAR=""  # an addon tar being uploaded; a rejected token exits mid-upload
-trap 'rm -f "$STATUS_FILE" "$RESULT_FILE" "$RESP_FILE" ${ADDON_TAR:+"$ADDON_TAR"}' EXIT
+trap 'rm -f "$STATUS_FILE" "$RESULT_FILE" "$RESP_FILE" "$MANIFEST_COPY" ${ADDON_TAR:+"$ADDON_TAR"}' EXIT
 TEMPLATE_NAME=""  # from the status reply, for the "token expired" hint
 
 # ---- helpers ---------------------------------------------------------------
@@ -128,6 +129,21 @@ json_field() {  # file expr  (expr is python on obj `d`)
 d=json.load(open(sys.argv[1]))
 print('"$2"')' "$1" 2>/dev/null || true
 }
+
+backup_identity() {
+    # Detect a replacement of the dump or filestore tree even while the
+    # platform is still updating the manifest.
+    python3 -c 'import os, sys
+for path in sys.argv[1:]:
+    st = os.stat(path)
+    print(st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)' \
+        "$SQL_GZ" "$MANIFEST" ${FS_FOR_CHECK:+"$FS_FOR_CHECK"}
+}
+
+FS_FOR_CHECK=""
+if [ "$WITHOUT_FILESTORE" != 1 ]; then FS_FOR_CHECK="$FS"; fi
+initial_backup="$(backup_identity)"
+cp "$MANIFEST" "$MANIFEST_COPY"
 
 urlencode() {  # one query-string component
     python3 -c 'import sys, urllib.parse
@@ -225,7 +241,7 @@ token_expired() {
 
 backup_hint() {
     local stamp
-    stamp="$(json_field "$MANIFEST" 'd.get("backup_datetime_utc") or ""')"
+    stamp="$(json_field "$MANIFEST_COPY" 'd.get("backup_datetime_utc") or ""')"
     echo "       The template name alone cannot confirm an overwrite." >&2
     if [ -n "$stamp" ]; then
         echo "       Compare Backup (UTC) in template details with $stamp." >&2
@@ -410,8 +426,8 @@ fi
 
 TEMPLATE_NAME="$(json_field "$STATUS_FILE" 'd.get("template_name") or ""')"
 staged_backup="$(json_field "$STATUS_FILE" 'd.get("progress",{}).get("backup_datetime_utc") or ""')"
-local_backup="$(json_field "$MANIFEST" 'd.get("backup_datetime_utc") or ""')"
-if [[ -n "$staged_backup" && -n "$local_backup" && "$staged_backup" != "$local_backup" ]]; then
+local_backup="$(json_field "$MANIFEST_COPY" 'd.get("backup_datetime_utc") or ""')"
+if [[ -n "$staged_backup" && "$staged_backup" != "$local_backup" ]]; then
     echo "ERROR: the staged backup ($staged_backup) differs from this backup ($local_backup)." >&2
     echo "       Resume with the original backup or use another template." >&2
     exit 4
@@ -445,7 +461,7 @@ done
 if [ -z "$have_manifest" ]; then
     echo ">> uploading manifest"
     if ! send "manifest" -H "Content-Type: application/json" \
-              --data-binary @"$MANIFEST" -X POST "${API}/manifest"; then
+              --data-binary @"$MANIFEST_COPY" -X POST "${API}/manifest"; then
         echo "ERROR: failed to upload the manifest." >&2
         retry_hint
         exit 5
@@ -494,16 +510,13 @@ upload_chunk() {  # name
     while :; do
         # -T - streams the tar as it is produced (chunked transfer encoding);
         # --data-binary @- would buffer the whole chunk in RAM first.
-        # A local tar failure fails the pipeline, so this attempt counts as
-        # failed and the chunk is sent again. That does not mean the server
-        # rejected it: it refuses a truncated tar, but a tar that finished with
-        # an error (e.g. it skipped an unreadable file) is still a valid
-        # archive, which the server may already have accepted and staged —
-        # later attempts and runs then find this chunk uploaded.
+        # tar can emit a complete archive while reporting skipped files.
+        # The server stages this stream only if tar exited successfully and
+        # we appended its completion marker. Failed attempts stay resumable.
         src=0
-        res="$(tar -C "$FS" -cf - "$c" \
+        res="$( { tar -C "$FS" -cf - "$c" && printf 'ODUFLOW-TAR-OK\n'; } \
                | api -H "Content-Type: application/x-tar" \
-                     -T - -X POST "${API}/filestore?chunk=${c}")" || src=$?
+                     -T - -X POST "${API}/filestore?chunk=${c}&trailer=1")" || src=$?
         reply_ok "$res" "$src" "filestore chunk '$c'" && return 0
         tries=$((tries + 1))
         [ "$tries" -ge 3 ] && return 1
@@ -844,6 +857,13 @@ finalize_unknown() {  # why the outcome is unknown
     echo "       Only re-run the command if the import failed." >&2
     exit 6
 }
+
+if ! current_backup="$(backup_identity)" || [[ "$current_backup" != "$initial_backup" ]] ||
+   ! cmp -s "$MANIFEST_COPY" "$MANIFEST"; then
+    echo "ERROR: the daily backup changed during upload. Nothing was finalized." >&2
+    echo "       Start a new import with a different template name once the backup is stable." >&2
+    exit 5
+fi
 
 # The server's error body is kept on HTTP >= 400: it explains why the riskiest
 # step failed.
