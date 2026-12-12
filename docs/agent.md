@@ -83,7 +83,7 @@ enablement and credentials live in the `[team.*]` sections:
 ```toml
 # Deployment-wide (optional)
 [agent]
-image = "oduist/oduflow-coder:0.4.1"
+image = "oduist/oduflow-coder:0.4.2"
 # claude_model = ""     # optional Claude model override; empty = CLI default
 # codex_model = ""      # optional Codex model override; empty = CLI default
 # opencode_model = ""   # optional provider/model override; empty = OpenCode default
@@ -306,3 +306,14 @@ includes its upstream component license notices. Claude Code and its adapter
 are installed at first container start onto the persistent home volume —
 downloaded directly from npm by the end user's container — and refreshed in the
 background on every later container start.
+
+
+### Refreshing credentials and workspaces
+
+Changing the team's Git credential store can recreate its coding-agent
+container. Reopen active sessions after a rotation. The new container seeds
+each environment's private home from the updated store. Refresh only advances
+a local branch when it can fast-forward. Check the server log for warnings
+about unpushed commits, detached checkouts or local modifications. Oduflow
+leaves tracked `.mcp.json` files to the repository and preserves custom
+servers in an untracked file. Existing Codex configuration is retained.

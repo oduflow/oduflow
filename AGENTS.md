@@ -59,11 +59,11 @@ pytest --run-live-docker -m integration
 pytest --run-live-docker -m heavyweight
 
 # Run a single test
-pytest tests/test_naming.py::test_slugify_branch -v
+pytest tests/test_naming.py::TestSlugifyBranch::test_simple -v
 
-# Build & deploy docs
+# Build docs locally
 pip install -r requirements-docs.txt
-mkdocs gh-deploy --force
+mkdocs build
 ```
 
 ## Architecture
@@ -113,7 +113,7 @@ MCP Clients (Cursor, Claude, etc.)
 ```
 
 **Key patterns:**
-- Every MCP tool is a function in `server.py` decorated with `@mcp.tool()`, `@handle_errors`, and optionally `@with_branch_lock` or `@with_team_lock`
+- Every MCP tool is a function in `server.py` decorated with `@mcp.tool()`, `@handle_errors`, and optionally `@with_env_lock`, `@with_key_lock`, `@with_prod_lock` or `@with_team_lock`
 - Granular locking via `LockManager`: per-branch, per-team, and system locks; operations on different branches run in parallel
 - Error hierarchy: `FlowError` → `BusyError | NotFoundError | ConflictError | PrerequisiteNotMetError | ExternalCommandError | ProtectedError` (in `errors.py`)
 - Settings are a `@dataclass` loaded from `oduflow.toml` via `Settings.from_toml()`; multi-team via `[team.*]` sections
@@ -137,6 +137,7 @@ the MCP/CLI `volumes` argument; `/etc/traefik` is reserved. The implicit mount
 is not stored in the service preset, but `get_service_info` reports it from the
 live container.
 
+The operator must enable `allow_host_mode = true` for the test team.
 The test FreeSWITCH service must keep its own sounds volume and run in host
 mode. Use placeholders for deployment secrets — never commit the live values:
 

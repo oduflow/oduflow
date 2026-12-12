@@ -201,7 +201,12 @@ def build_admin_routes(
     runtime: config_store.ConfigRuntime | None,
     locks: LockManager | None = None,
 ) -> list[BaseRoute]:
-    from oduflow.web_ui import _is_cross_origin, _LoginRateLimiter
+    from oduflow.web_ui import (
+        _has_session_proof,
+        _is_cross_origin,
+        _login_success,
+        _LoginRateLimiter,
+    )
 
     limiter = _LoginRateLimiter()
 
@@ -218,7 +223,9 @@ def build_admin_routes(
             settings = get_settings()
             if not settings.admin_password:
                 return _json_error(_DISABLED, 404)
-            if not has_admin_session(request, settings):
+            if not has_admin_session(request, settings) or not _has_session_proof(
+                request, settings, request.cookies[ADMIN_COOKIE]
+            ):
                 return _json_error("Unauthorized", 401)
             if request.method != "GET" and _is_cross_origin(request.headers):
                 return _json_error("Cross-origin request blocked", 403)
@@ -244,16 +251,18 @@ def build_admin_routes(
             return RedirectResponse(f"{PREFIX}/login", status_code=302)
         html_text = (_TEMPLATE_DIR / "admin.html").read_text(encoding="utf-8")
         return HTMLResponse(
-            branding.render_page(html_text).replace(
-                "__ODUFLOW_VERSION__", html.escape(feedback.oduflow_version())
+            branding.render_page(html_text)
+            .replace(
+                "__PORT_AUTH__", "true" if settings.routing_mode == "port" else "false"
             )
+            .replace("__ODUFLOW_VERSION__", html.escape(feedback.oduflow_version()))
         )
 
     async def login(request: Request) -> Response:
         settings = get_settings()
         if not settings.admin_password:
             return Response(_DISABLED, status_code=404, media_type="text/plain")
-        if has_admin_session(request, settings):
+        if has_admin_session(request, settings) and "again" not in request.query_params:
             return RedirectResponse(PREFIX, status_code=302)
         if request.method != "POST":
             return HTMLResponse(_render_login())
@@ -290,10 +299,11 @@ def build_admin_routes(
             if mfa_version is not None:
                 limiter.clear(ip)
                 logger.info("Server settings console: signed in from %s", ip)
-                response: Response = RedirectResponse(PREFIX, status_code=303)
+                token = make_admin_token(settings, mfa_version)
+                response = _login_success(request, settings, token, PREFIX, "admin")
                 response.set_cookie(
                     ADMIN_COOKIE,
-                    make_admin_token(settings, mfa_version),
+                    token,
                     max_age=_ADMIN_MAX_AGE,
                     httponly=True,
                     samesite="strict",

@@ -38,6 +38,32 @@ team credentials; a console session does not open a team dashboard either.
 While the password is empty, `/admin` answers 404. Secrets reach the browser
 only through an explicit, logged **Reveal**.
 
+## Team IDs and upgrades
+
+Use 1–31 lowercase letters, digits, hyphens or underscores, starting with a
+letter or digit. Choose IDs that keep Docker and PostgreSQL resource names
+unambiguous. For example, `acme` cannot coexist with `acme-dev`, `acme_dev`
+or `team_acme`. The names `template` and `service`, including names beginning
+with `template_` or `service_`, are reserved. Check existing IDs before
+upgrading. A change of ID also changes the names of stored resources.
+Migrate those resources before changing a team's configuration.
+
+Service access to the host network, privileged containers, extra Linux
+capabilities and external Docker volumes requires explicit operator settings.
+Review [service permissions](services.md) before recreating existing services.
+In a deployment with multiple teams, configure separate S3 credentials for
+each team's template imports.
+
+Oduflow creates empty PostgreSQL databases from `template0`. It revokes
+public connection privileges on `template1` and `postgres` at startup,
+when provisioning the production cluster and after cluster recovery.
+The official Odoo image and Odoo itself connect to `postgres` at startup.
+Oduflow grants individual Odoo logins, including temporary template builders,
+only `CONNECT` on that database. Service and restore logins receive no such
+grant. Oduflow also revokes public access to create objects in the `public`
+schema or to create large objects in `postgres`. Use the database assigned
+to the environment for tenant data.
+
 ## Credentials from environment variables
 
 Any of these secrets can come from an environment variable of the Oduflow
@@ -139,7 +165,7 @@ Dynamic Client Registration (`/register`) is **disabled** — clients must use t
 
 4. Claude.ai performs the OAuth flow against your Oduflow instance, receives an access token, and connects.
 
-The issued access token is an independent, expiring token bound to that team (not the `auth_token`), so each team's claude.ai connector ends up scoped to its own workspaces, templates, and credentials while Claude never stores the master secret. Claude.ai transparently uses its refresh token to obtain a new access token when the old one expires; the connection also survives an Oduflow restart because minted tokens are persisted.
+Refresh tokens expire after 90 days without a rotation. Existing grants receive a full grace period at upgrade. The issued access token is an independent, expiring token bound to that team (not the `auth_token`), so each team's claude.ai connector ends up scoped to its own workspaces, templates, and credentials while Claude never stores the master secret. Claude.ai transparently uses its refresh token to obtain a new access token when the old one expires; the connection also survives an Oduflow restart because minted tokens are persisted.
 
 ### Connecting from Claude Desktop
 
@@ -305,6 +331,16 @@ link survives recreating the environment. Deleting an environment drops its
 share; renaming one carries it over.
 
 ## Web Dashboard Auth
+
+In port routing mode, a browser sends cookies for one host to all its ports.
+The dashboard, shared view and Server settings each require a second credential
+for every API call and WebSocket. The browser stores it in local storage on
+the dashboard origin, isolated from Odoo on other ports. Users upgrading from
+a cookie-only session need to sign in again or reopen the original share link.
+Use a trusted dashboard origin, enable local storage and avoid logging the
+request headers listed in [Web API authentication](web-api.md#authentication-and-responses).
+Connect As continues to issue the Odoo session cookie on the shared host.
+
 
 The browser login form checks the team's `ui_password` and, when enabled, its
 TOTP authenticator code. It creates a signed, seven-day HTTP-only session cookie

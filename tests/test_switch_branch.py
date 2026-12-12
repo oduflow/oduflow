@@ -270,7 +270,9 @@ class TestSwitchEnvironmentBranch:
     def test_extra_addons_branches_switch_with_the_main_repo(
         self, tmp_path, switch_env
     ):
-        _switch(tmp_path, extra_addons={"enterprise": "19.0"})
+        with patch("oduflow.extra_addons.ensure_shared_checkout") as prepare:
+            _switch(tmp_path, extra_addons={"enterprise": "19.0"})
+        prepare.assert_called_once()
 
         overrides = switch_env["update"].call_args.kwargs["label_overrides"]
         assert overrides["oduflow.git_branch"] == "feature/new"

@@ -313,11 +313,17 @@ def _run_basebackup_job(
         base["slot_attempts"] = attempts + 1
         _save_cluster_state(settings, state)
         walg.backup_push(client, settings)
-        if settings.backup is not None:
-            walg.delete_retain(client, settings, settings.backup.walg_keep_full)
         base["last_success_at"] = now.isoformat()
         base["last_error"] = ""
         base["slot_attempts"] = 0
+        # The base is committed even if the separate retention step fails.
+        _save_cluster_state(settings, state)
+        if settings.backup is not None:
+            try:
+                walg.delete_retain(client, settings, settings.backup.walg_keep_full)
+            except Exception:
+                base["last_error"] = "WAL-G retention failed"
+                logger.exception("WAL-G retention failed after successful backup")
         logger.info("WAL-G base backup completed")
     except Exception as exc:
         base["last_error"] = str(exc)[:500]
@@ -389,6 +395,7 @@ def _prune_team(
     try:
         result = backup_ops.prune_backups(settings, team)
         slot["last_success_at"] = now.isoformat()
+        slot["last_error"] = ""
         slot["slot_attempts"] = 0
         _append_log(
             team,
@@ -400,6 +407,7 @@ def _prune_team(
             },
         )
     except Exception as exc:
+        slot["last_error"] = str(exc)[:500] or "Prune failed"
         logger.warning("Backup prune failed for team %s: %s", team.team_id, exc)
         _append_log(
             team,
@@ -530,6 +538,47 @@ def tick(settings: Settings, locks: LockManager) -> None:
     _run_prune_job(settings, locks, now, fire)
 
 
+_heartbeat: dict[str, float] = {}
+
+
+def scheduler_health(settings: Settings) -> dict[str, str]:
+    """Published status never includes backend errors, team or database names."""
+    backup = settings.backup
+    if not settings.prod_enabled or not backup:
+        return {"status": "off", "detail": "Backups disabled"}
+    last_tick = _heartbeat.get(settings.base_data_dir)
+    if last_tick is not None and time.monotonic() - last_tick > 3600:
+        return {"status": "error", "detail": "Backup scheduler has stalled"}
+    now = _local_now()
+    base = _load_cluster_state(settings).get("basebackup", {})
+    if base.get("last_error"):
+        return {"status": "error", "detail": "Base backup or retention failed"}
+    active = False
+    for team in settings.teams.values():
+        prune = _load_job_state(os.path.join(team.data_dir, "production", "prune.json"))
+        if prune.get("last_error"):
+            return {"status": "error", "detail": "Backup prune failed"}
+        for record in production_registry.list_productions(team).values():
+            active = True
+            state = record.get("backup") or {}
+            if state.get("schedule", backup.snapshot_time) == "off":
+                continue
+            if state.get("last_result") == "error":
+                return {"status": "error", "detail": "Scheduled snapshot failed"}
+            last = _parse_ts(
+                state.get("last_snapshot_at") or record.get("created_at") or ""
+            )
+            if not last or now - last > datetime.timedelta(hours=26):
+                return {
+                    "status": "warn",
+                    "detail": "Scheduled snapshot missing or overdue",
+                }
+    last = _parse_ts(base.get("last_success_at") or "")
+    if active and (not last or now - last > datetime.timedelta(hours=26)):
+        return {"status": "warn", "detail": "Base backup missing or overdue"}
+    return {"status": "ok", "detail": "No overdue scheduled backups"}
+
+
 def start_backup_scheduler(
     get_settings: Callable[[], Settings],
     locks: LockManager,
@@ -544,9 +593,12 @@ def start_backup_scheduler(
         logger.info("Backup scheduler disabled ([backup] not configured)")
         return None
 
+    _heartbeat[settings.base_data_dir] = time.monotonic()
+
     def loop() -> None:
         while True:
             time.sleep(interval)
+            _heartbeat[settings.base_data_dir] = time.monotonic()
             try:
                 tick(get_settings(), locks)
             except Exception:

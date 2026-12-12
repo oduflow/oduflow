@@ -412,7 +412,9 @@ def test_feedback_modal_is_registered_for_escape_key(tmp_path):
 @pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is not installed")
 def test_scoped_preview_filters_environment_data_in_the_browser():
     source = _DASHBOARD.read_text(encoding="utf-8")
-    function = _js_function(source, "loadEnvironments")
+    function = "var _loadEnvironmentsSeq = 0;" + _js_function(
+        source, "loadEnvironments"
+    )
     result = _run_node(
         f"""
         var API = '/api/environments';
@@ -1118,6 +1120,7 @@ def test_create_modal_branch_suggestions_match_the_branch_picker():
         _js_function(dashboard, name)
         for name in (
             "escAttr",
+            "escHtmlAttr",
             "_tsetBranchOptions",
             "extraRepoBranchChoices",
             "extraRepoBranchNames",
@@ -1303,18 +1306,23 @@ process.stdout.write(JSON.stringify({
 def test_chat_markdown_is_sanitized_with_vendored_dompurify(tmp_path):
     """Regression for the bypassable hand-rolled sanitizer (entity-encoded
     scheme whitespace like ``java&Tab;script:``, SVG ``xlink:href``): marked's
-    raw-HTML output must go through the vendored DOMPurify with the HTML-only
-    profile, keep a plain-text fallback when DOMPurify is unavailable, and the
+    raw-HTML output must go through the vendored DOMPurify with the markdown
+    allow-list, keep a plain-text fallback when DOMPurify is unavailable, and the
     dashboard must load purify.min.js before chat.js. (Static wiring checks:
     the repo has no DOM test harness — jsdom is not available — so a
     behavioral render test cannot run here.)"""
     chat = (_DASHBOARD.parent / "static" / "chat.js").read_text(encoding="utf-8")
 
-    # marked output is sanitized by DOMPurify, HTML profile only (no
+    # marked output is sanitized by DOMPurify, markdown allow-list only (no
     # SVG/MathML — kills xlink:href), with style/form forbidden.
     assert "window.DOMPurify.sanitize(html," in chat
-    assert "USE_PROFILES: { html: true }" in chat
-    assert "FORBID_TAGS: ['style', 'form']" in chat
+    assert "USE_PROFILES" not in chat
+    tags = chat.split("ALLOWED_TAGS: [", 1)[1].split("]", 1)[0]
+    attrs = chat.split("ALLOWED_ATTR: [", 1)[1].split("]", 1)[0]
+    for tag in ("svg", "form", "input", "style", "label", "video", "img"):
+        assert f"'{tag}'" not in tags
+    for attr in ("id", "name", "for", "class", "style", "src"):
+        assert f"'{attr}'" not in attrs
     # Missing-DOMPurify (or marked failure) fallback: plain escaped text, never
     # unsanitized HTML.
     assert "if (html == null || !window.DOMPurify)" in chat
@@ -1775,6 +1783,7 @@ global.document.body = {contains: () => true};
  'ps-branch-erp', 'ps-gituser-erp', 'ps-extras-erp', 'ps-envvars-erp'].forEach(
  id => fields[id] = {value: '', defaultValue: '', checked: false, disabled: false,
                     style: {}, scrollIntoView() {}});
+fields['create-prod-modal'] = {querySelector: s => fields[s.slice(1)]};
 fields['cp-name'].value = 'erp';
 fields['cp-fromenv'].value = 'dev';
 (async () => {
@@ -1924,7 +1933,7 @@ var fields = {}, attached = true, toasts = [], reloads = 0, pending = [];
  'cp-error', 'cp-submit', 'cp-cancel', 'cp-progress', 'cp-elapsed'].forEach(
  id => fields[id] = {value: '', checked: false, disabled: false, textContent: '',
                      style: {}, scrollIntoView() {}});
-fields['create-prod-modal'] = {remove() { attached = false; }};
+fields['create-prod-modal'] = {querySelector: s => fields[s.slice(1)], remove() { attached = false; }};
 global.document = {
   getElementById: id => (id === 'create-prod-modal' && !attached) ? null : fields[id],
   body: {contains: () => attached}

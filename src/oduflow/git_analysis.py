@@ -9,7 +9,8 @@ from collections.abc import Iterable
 from typing import Any
 
 from oduflow import settings
-from oduflow.git_ops import base_git_env
+from oduflow.fsutil import read_tenant_file
+from oduflow.git_ops import base_git_env, parse_manifest
 
 logger = logging.getLogger("oduflow")
 
@@ -37,12 +38,6 @@ DEP_FILE_PATHS = {
 
 _FIELD_RE = re.compile(r"^\s*\w+\s*=\s*fields\..*", re.MULTILINE)
 _VIEW_TAG_RE = re.compile(r"<(tree|list|form)\b([^>]*)/?>")
-
-
-def _parse_manifest(path: str) -> dict[str, Any]:
-    with open(path, "r") as f:
-        manifest: dict[str, Any] = ast.literal_eval(f.read())
-        return manifest
 
 
 def _get_module_name(file_path: str, repo_path: str = "") -> str | None:
@@ -85,7 +80,9 @@ def _check_field_changes(
     abs_path = os.path.join(repo_path, py_rel_path)
 
     try:
-        new_source = open(abs_path).read() if os.path.isfile(abs_path) else ""
+        new_source = (
+            read_tenant_file(abs_path, repo_path) if os.path.isfile(abs_path) else ""
+        )
     except Exception:
         new_source = ""
 
@@ -128,7 +125,9 @@ def _check_xml_view_attr_changes(
     abs_path = os.path.join(repo_path, xml_rel_path)
 
     try:
-        new_source = open(abs_path).read() if os.path.isfile(abs_path) else ""
+        new_source = (
+            read_tenant_file(abs_path, repo_path) if os.path.isfile(abs_path) else ""
+        )
     except Exception:
         new_source = ""
 
@@ -417,7 +416,7 @@ def _check_manifest_changes(
         return None
 
     try:
-        new_manifest = _parse_manifest(manifest_abs)
+        new_manifest = parse_manifest(manifest_abs, root=repo_path)
     except Exception:
         logger.warning("Cannot parse new manifest for %s", module)
         _trace("_check_manifest(%s) -> parse error, assume upgrade", module)

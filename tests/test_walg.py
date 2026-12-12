@@ -357,6 +357,10 @@ class TestStorageDiagnostics:
         assert "private-bucket" not in result["detail"]
 
     def test_timeout_terminates_unresponsive_command(self, tmp_path, monkeypatch):
+        import shutil
+
+        if not shutil.which("timeout"):
+            pytest.skip("The WAL image provides GNU timeout")
         # Exercise the generated command with a real process that ignores TERM.
         binary = tmp_path / "wal-g"
         binary.write_text("#!/bin/sh\ntrap '' TERM\nwhile :; do sleep 1; done\n")
@@ -394,53 +398,113 @@ class TestParseWalgTime:
 
 
 class TestSelectPitrBaseBackup:
-    _BACKUPS = [
-        {"backup_name": "base_001", "finish_time": "2026-08-27T03:30:00Z"},
-        {"backup_name": "base_002", "finish_time": "2026-08-28T03:30:00Z"},
-        {"backup_name": "base_003", "finish_time": "2026-08-29T03:30:00Z"},
-    ]
+    @staticmethod
+    def _base(timeline, day, lsn):
+        return {
+            "backup_name": f"base_{timeline:08X}{day:016X}",
+            "finish_time": f"2026-08-{day:02d}T03:30:00Z",
+            "finish_lsn": lsn,
+        }
 
-    def test_no_target_uses_latest(self):
-        assert walg._select_pitr_base_backup(MagicMock(), MagicMock(), "") == "LATEST"
+    @staticmethod
+    def _line(timeline, *backups, parent=0, fork=0):
+        return {
+            "id": timeline,
+            "parent_id": parent,
+            "switch_point_lsn": fork,
+            "status": "OK",
+            "backups": list(backups),
+        }
 
-    def test_picks_newest_base_at_or_before_target(self):
-        with patch.object(walg, "backup_list", return_value=list(self._BACKUPS)):
-            # 28th afternoon: newest base at or before it is base_002 (28th 03:30),
-            # never the LATEST base_003 (29th) that the old code always fetched.
-            name = walg._select_pitr_base_backup(
-                MagicMock(), MagicMock(), "2026-08-28 14:00:00+00"
+    def _choose(self, tmp_path, lines, target="", live=""):
+        client = MagicMock()
+        with (
+            patch.object(walg, "_live_timeline", return_value=live),
+            patch.object(walg, "_exec_walg", return_value=json.dumps(lines)) as show,
+        ):
+            result = walg._select_pitr_base_backup(
+                client, _settings(tmp_path, BACKUP), target
             )
-        assert name == "base_002"
+        assert show.call_args.args[2] == ["wal-show", "--detailed-json"]
+        if live:
+            client.containers.create.assert_not_called()
+        else:
+            client.containers.create.return_value.remove.assert_called_once_with(
+                force=True, v=True
+            )
+        return result
 
-    def test_target_before_all_bases_raises_before_destruction(self):
-        with patch.object(walg, "backup_list", return_value=list(self._BACKUPS)):
-            with pytest.raises(PrerequisiteNotMetError, match="No base backup"):
-                walg._select_pitr_base_backup(
-                    MagicMock(), MagicMock(), "2026-08-01 00:00:00+00"
+    @pytest.mark.parametrize(
+        "target,expected_day", [("", 29), ("2026-08-28 14:00:00+00", 28)]
+    )
+    def test_selects_specific_newest_eligible_base(
+        self, tmp_path, target, expected_day
+    ):
+        bases = [self._base(1, day, day * 10) for day in (27, 28, 29)]
+        assert self._choose(tmp_path, [self._line(1, *bases)], target) == (
+            self._base(1, expected_day, expected_day * 10)["backup_name"],
+            1,
+        )
+
+    def test_ancestor_must_have_finished_before_its_timelines_fork(self, tmp_path):
+        old = self._base(1, 25, 50)
+        late = self._base(1, 26, 101)
+        child = self._base(2, 27, 201)
+        lines = [
+            self._line(1, old, late),
+            self._line(2, child, parent=1, fork=100),
+            self._line(10, parent=2, fork=200),
+        ]
+        # A fresh host can identify the unique tip, even without any
+        # backup on it yet. The earlier parent fork also bounds recovery.
+        assert self._choose(tmp_path, lines) == (old["backup_name"], 10)
+        lines[0]["backups"].remove(old)
+        with pytest.raises(PrerequisiteNotMetError, match="No base backup"):
+            self._choose(tmp_path, lines, live="0000000A")
+
+    def test_live_cluster_disambiguates_branches_and_pins_replay(self, tmp_path):
+        selected = self._base(2, 27, 200)
+        lines = [
+            self._line(1),
+            self._line(2, selected, parent=1, fork=100),
+            self._line(3, self._base(3, 29, 300), parent=1, fork=150),
+        ]
+        assert self._choose(tmp_path, lines, live="00000002") == (
+            selected["backup_name"],
+            2,
+        )
+        with pytest.raises(PrerequisiteNotMetError, match="multiple branches"):
+            self._choose(tmp_path, lines)
+        with pytest.raises(PrerequisiteNotMetError, match="No base backup"):
+            self._choose(tmp_path, lines, live="00000004")
+
+    def test_newer_bases_and_invalid_times_are_never_selected(self, tmp_path):
+        bases = [
+            self._base(1, 27, 100),
+            dict(self._base(1, 28, 200), finish_time="bad"),
+        ]
+        with pytest.raises(PrerequisiteNotMetError, match="No base backup"):
+            self._choose(tmp_path, [self._line(1, *bases)], "2026-08-01 00:00:00+00")
+        with pytest.raises(PrerequisiteNotMetError, match="target_time"):
+            self._choose(tmp_path, [self._line(1, *bases)], "whenever")
+
+    def test_incomplete_or_ambiguous_inventories_are_refused(self, tmp_path):
+        base = self._base(1, 27, 100)
+        line = self._line(1, base)
+        for lines in (
+            [],
+            [{"foo": "bar"}],
+            [line, line],
+            [dict(line, parent_id=1)],
+            [dict(line, status="LOST_SEGMENTS")],
+            [
+                self._line(
+                    1, dict(base, system_identifier=1), dict(base, system_identifier=2)
                 )
-
-    def test_unparseable_target_raises_before_destruction(self):
-        # Falling back to LATEST here restores to the wrong point (or FATALs
-        # recovery) after PGDATA is already displaced — refuse up front.
-        with patch.object(walg, "backup_list", return_value=list(self._BACKUPS)):
-            with pytest.raises(PrerequisiteNotMetError, match="target_time"):
-                walg._select_pitr_base_backup(MagicMock(), MagicMock(), "whenever")
-
-    def test_unreadable_backup_times_raise_before_destruction(self):
-        with patch.object(walg, "backup_list", return_value=[{"foo": "bar"}]):
-            with pytest.raises(
-                PrerequisiteNotMetError, match="no base backup can be matched"
-            ):
-                walg._select_pitr_base_backup(
-                    MagicMock(), MagicMock(), "2026-08-28 14:00:00+00"
-                )
-
-    def test_empty_backup_inventory_raises_before_destruction(self):
-        with patch.object(walg, "backup_list", return_value=[]):
+            ],
+        ):
             with pytest.raises(PrerequisiteNotMetError):
-                walg._select_pitr_base_backup(
-                    MagicMock(), MagicMock(), "2026-08-28 14:00:00+00"
-                )
+                self._choose(tmp_path, lines)
 
 
 class TestPitrStopGuard:
@@ -463,6 +527,7 @@ class TestPitrStopGuard:
             patch.object(walg, "ensure_walg"),
             patch.object(walg, "write_walg_config"),
             patch.object(walg, "apply_walg_config_ownership"),
+            patch.object(walg, "_select_pitr_base_backup", return_value=("base_01", 1)),
         ):
             with pytest.raises(PrerequisiteNotMetError, match="left untouched"):
                 walg.pitr_restore_cluster(settings)
@@ -500,7 +565,9 @@ class TestPitrReplay:
             patch.object(walg, "write_walg_config"),
             patch.object(walg, "apply_walg_config_ownership"),
             patch.object(walg, "apply_archive_command"),
-            patch.object(walg, "_select_pitr_base_backup", return_value="LATEST"),
+            patch.object(
+                walg, "_select_pitr_base_backup", return_value=("base_01", 10)
+            ),
             patch.object(system_ops, "_ensure_prod_pg_conf", return_value=""),
             patch.object(system_ops, "_wait_pg_ready", side_effect=slow),
             patch.object(
@@ -511,6 +578,26 @@ class TestPitrReplay:
                 ),
             ),
         ):
-            assert walg.pitr_restore_cluster(settings)["status"] == "restored"
+            result = walg.pitr_restore_cluster(settings)
+            assert result["status"] == "restored"
+            assert result["displaced_data_dir"].startswith("pg_log/.pitr-old-")
+            resets = [
+                call.args[2]
+                for call in system_ops._exec_sql.call_args_list
+                if call.args[2].startswith("ALTER SYSTEM RESET")
+            ]
+            assert "ALTER SYSTEM RESET recovery_target_time;" in resets
+            assert "ALTER SYSTEM RESET recovery_target_timeline;" in resets
+            assert any(
+                "REVOKE ALL ON DATABASE template1, postgres" in call.args[2]
+                for call in system_ops._exec_sql.call_args_list
+            )
 
+        command = client.containers.run.call_args_list[0].kwargs["entrypoint"]
+        assert "recovery_target_time = ''" in command[-1]
+        assert "recovery_target_timeline = '10'" in command[-1]
+        assert command[2].index("backup-fetch") < command[2].index("mv -t /vol/")
+        helper.wait.assert_called_once_with(
+            timeout=settings.backup.pitr_timeout_seconds + 300
+        )
         pg.remove.assert_not_called()

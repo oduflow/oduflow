@@ -41,17 +41,26 @@ def _check_pg(client: Any, settings: Settings, container_name: str) -> dict[str,
         container = client.containers.get(container_name)
     except docker.errors.NotFound:
         return {"status": "off", "detail": "not provisioned"}
-    except Exception as exc:
-        return {"status": "error", "detail": str(exc)[:200]}
+    except Exception:
+        logger.debug("Database container unavailable", exc_info=True)
+        return {"status": "error", "detail": "Database container unavailable"}
     if container.status != "running":
         return {"status": "error", "detail": f"container {container.status}"}
     try:
-        exit_code, _ = container.exec_run(["pg_isready", "-U", settings.db_user])
+        from oduflow.docker_ops.bounded import execute
+
+        exit_code, _ = execute(
+            container,
+            ["pg_isready", "-t", "3", "-U", settings.db_user],
+            seconds=4,
+            limit=4096,
+        )
         if exit_code == 0:
             return {"status": "ok", "detail": ""}
         return {"status": "error", "detail": "pg_isready failed"}
-    except Exception as exc:
-        return {"status": "error", "detail": str(exc)[:200]}
+    except Exception:
+        logger.debug("Database readiness probe failed", exc_info=True)
+        return {"status": "error", "detail": "Database readiness probe failed"}
 
 
 def _check_traefik(client: Any, settings: Settings) -> dict[str, Any]:
@@ -63,8 +72,9 @@ def _check_traefik(client: Any, settings: Settings) -> dict[str, Any]:
         container = client.containers.get(settings.traefik_container)
     except docker.errors.NotFound:
         return {"status": "error", "detail": "container missing"}
-    except Exception as exc:
-        return {"status": "error", "detail": str(exc)[:200]}
+    except Exception:
+        logger.debug("Router container unavailable", exc_info=True)
+        return {"status": "error", "detail": "Router container unavailable"}
     if container.status != "running":
         return {"status": "error", "detail": f"container {container.status}"}
     return {"status": "ok", "detail": ""}
@@ -80,14 +90,15 @@ def _check_s3(settings: Settings) -> dict[str, Any]:
     probe = check_s3(settings.backup)
     if probe["ok"]:
         return {"status": "ok", "detail": ""}
-    return {"status": "error", "detail": probe["error"][:200]}
+    return {"status": "error", "detail": "Backup storage unavailable"}
 
 
 def _check_disk(settings: Settings) -> dict[str, Any]:
     try:
         usage = shutil.disk_usage(settings.base_data_dir or "/")
-    except OSError as exc:
-        return {"status": "error", "detail": str(exc)[:200], "percent": 0}
+    except OSError:
+        logger.debug("Disk probe failed", exc_info=True)
+        return {"status": "error", "detail": "Disk usage unavailable", "percent": 0}
     percent = round(usage.used / usage.total * 100)
     status = "warn" if percent >= DISK_WARN_PERCENT else "ok"
     return {
@@ -390,8 +401,13 @@ def _disabled_production_status(client: Any, settings: Settings) -> dict[str, An
                 ]
             },
         )
-    except Exception as exc:
-        return {"status": "error", "detail": str(exc)[:200], "running": []}
+    except Exception:
+        logger.debug("Cannot inspect production containers", exc_info=True)
+        return {
+            "status": "error",
+            "detail": "Production state unavailable",
+            "running": [],
+        }
     running = sorted(c.name for c in containers if c.status == "running")
     if running:
         return {
@@ -415,14 +431,46 @@ def collect_health(settings: Settings, *, force: bool = False) -> dict[str, Any]
         if not force and cached is not None and now - _cache["at"] < _CACHE_TTL_SECONDS:
             return cached  # type: ignore[no-any-return]
 
+        unavailable = {
+            "ok": False,
+            "checks": {"probe": {"status": "error", "detail": "Health check pending"}},
+        }
+        if _cache.get("running"):
+            # Never keep reporting a healthy result for a hung refresh.
+            if now - _cache["started"] >= 8:
+                return unavailable
+            return cached or unavailable
+        _cache.update(running=True, started=now)
+
+    done = threading.Event()
+
+    def refresh() -> None:
+        try:
+            result = _collect(settings)
+        except Exception:
+            logger.exception("Health check failed")
+            result = unavailable
+        with _cache_lock:
+            _cache.update(at=time.monotonic(), result=result, running=False)
+        done.set()
+
+    threading.Thread(target=refresh, name="health-probe", daemon=True).start()
+    if not done.wait(timeout=8):
+        return unavailable
+    with _cache_lock:
+        return dict(_cache["result"])
+
+
+def _collect(settings: Settings) -> dict[str, Any]:
     checks: dict[str, Any] = {}
     try:
         from oduflow.docker_ops.client import get_client
 
         client = get_client()
-    except Exception as exc:
+    except Exception:
+        logger.debug("Docker health check failed", exc_info=True)
         client = None
-        checks["docker"] = {"status": "error", "detail": str(exc)[:200]}
+        checks["docker"] = {"status": "error", "detail": "Docker unavailable"}
 
     if client is not None:
         checks["dev_pg"] = _check_pg(client, settings, settings.shared_db_container)
@@ -448,6 +496,10 @@ def collect_health(settings: Settings, *, force: bool = False) -> dict[str, Any]
                 "free_bytes": result.get("disk_free_bytes"),
             }
     checks["s3"] = _check_s3(settings)
+    if settings.prod_enabled and settings.backup:
+        from oduflow.backup_scheduler import scheduler_health
+
+        checks["backups"] = scheduler_health(settings)
     checks["disk"] = _check_disk(settings)
     checks["overlays"] = _check_overlays(settings)
 
@@ -473,6 +525,7 @@ def collect_health(settings: Settings, *, force: bool = False) -> dict[str, Any]
         "prod_pg",
         "traefik",
         "s3",
+        "backups",
         "walg",
         "prod_wal_disk",
         "productions",
@@ -483,8 +536,4 @@ def collect_health(settings: Settings, *, force: bool = False) -> dict[str, Any]
         checks.get(name, {}).get("status") in ("ok", "warn", "off", None)
         for name in critical
     )
-    result = {"ok": ok, "checks": checks}
-    with _cache_lock:
-        _cache["at"] = now
-        _cache["result"] = result
-    return result
+    return {"ok": ok, "checks": checks}

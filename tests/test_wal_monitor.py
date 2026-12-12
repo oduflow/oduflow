@@ -1311,6 +1311,11 @@ def test_missing_image_is_not_a_missing_cluster(settings):
 def test_archive_wrapper_never_acknowledges_failure(
     tmp_path, paused, command, expected
 ):
+    if not paused:
+        import shutil
+
+        if not shutil.which("timeout"):
+            pytest.skip("The WAL image provides GNU timeout")
     root = Path(__file__).parents[1] / "src/oduflow/templates/wal-archive.sh"
     script = (
         root.read_text()

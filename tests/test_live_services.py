@@ -47,7 +47,7 @@ def _route(path, status, body=None):
 
 def test_service_routes_and_volume_survive_restore(live_environment, monkeypatch):
     settings, team = live_environment
-    team = replace(team, hostname="qa.test")
+    team = replace(team, hostname="qa.test", allow_host_mode=True)
     settings = replace(
         settings, routing_mode="traefik", routing_tls=False, teams={team.team_id: team}
     )

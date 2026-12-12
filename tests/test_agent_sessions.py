@@ -526,8 +526,10 @@ def test_delete_environment_clears_chat_sessions(tmp_path, monkeypatch):
     monkeypatch.setattr(env_ops, "get_client", lambda: _FakeClient())
     monkeypatch.setattr(env_ops, "_agent_remove_env", lambda *a, **k: None)
     monkeypatch.setattr(env_ops, "release_port", lambda *a, **k: None)
-    monkeypatch.setattr(env_ops, "_exec_sql", lambda *a, **k: None)
-    monkeypatch.setattr(env_ops, "load_credentials", lambda *a, **k: {"pg_user": "x"})
+    monkeypatch.setattr(env_ops, "_exec_sql", lambda *a, **k: "")
+    monkeypatch.setattr(
+        env_ops, "load_credentials", lambda *a, **k: {"pg_user": "u_1_old"}
+    )
     monkeypatch.setattr(env_ops, "_drop_pg_role", lambda *a, **k: None)
     monkeypatch.setattr(env_ops, "_unmount_filestore", lambda *a, **k: None)
 

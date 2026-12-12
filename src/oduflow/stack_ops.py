@@ -22,6 +22,7 @@ from oduflow.docker_ops import (
     volume_file_ops,
     volume_ops,
 )
+from oduflow.docker_ops.client import get_client
 from oduflow.domains import service_hostname
 from oduflow.errors import (
     ConflictError,
@@ -29,7 +30,12 @@ from oduflow.errors import (
     FlowError,
     NotFoundError,
 )
-from oduflow.locking import prod_lock_key
+from oduflow.locking import (
+    prod_lock_key,
+    service_database_lock_key,
+    service_lock_key,
+    volume_lock_key,
+)
 from oduflow.naming import is_prod_env_name, sanitize_repo_url, validate_env_name
 from oduflow.service_runtime import normalize_runtime
 from oduflow.settings import Settings, TeamSettings
@@ -348,7 +354,7 @@ def _desired_hostname(
     container.
     """
     if settings.routing_mode != "traefik":
-        return hostname
+        return None
     return service_hostname(team, name, hostname)
 
 
@@ -484,7 +490,11 @@ def build_plan(
         actual = repos.get(name)
         if actual is None:
             actions.append(
-                PlanAction("create", f"extraRepositories.{name}", desired_repo.repo_url)
+                PlanAction(
+                    "create",
+                    f"extraRepositories.{name}",
+                    sanitize_repo_url(desired_repo.repo_url),
+                )
             )
         elif sanitize_repo_url(str(actual.get("repo_url", ""))) != sanitize_repo_url(
             desired_repo.repo_url
@@ -585,7 +595,14 @@ def build_plan(
                 )
             )
         elif actual_env is None:
-            actions.append(PlanAction("create", env_resource, desired_env.name))
+            try:
+                env_ops.assert_environment_storage_free(
+                    get_client(), settings, team, desired_env.name
+                )
+            except ConflictError as exc:
+                actions.append(PlanAction("conflict", env_resource, str(exc)))
+            else:
+                actions.append(PlanAction("create", env_resource, desired_env.name))
             if desired_env.template is not None:
                 templates = {
                     item["template_name"]: item
@@ -857,7 +874,14 @@ def build_plan(
             # the input and leave this container holding the superseded
             # credentials, while still reporting success.
             drift.append("env")
-        if drift or actual.get("stack_spec_hash") != _resource_hash(desired_service):
+        needs_update = drift or actual.get("stack_spec_hash") != _resource_hash(
+            desired_service
+        )
+        if actual.get("protected") and (
+            needs_update or actual.get("status") != "running"
+        ):
+            actions.append(PlanAction("conflict", resource, "service is protected"))
+        elif needs_update:
             actions.append(
                 PlanAction("update", resource, ", ".join(drift) or "metadata")
             )
@@ -968,15 +992,27 @@ def apply_stack(
         settings, team, manifest, manifest_path, environ, keep_tags
     )
     acquired = False
-    production_key = None
+    resource_keys: list[str] = []
     if lock_manager is not None:
         lock_manager.acquire_team(team.team_id, operation="stack_apply")
         acquired = True
     try:
-        if lock_manager is not None and manifest.spec.production is not None:
-            key = prod_lock_key(team.team_id, manifest.spec.production.name)
-            lock_manager.acquire_env(key, operation="stack_apply")
-            production_key = key
+        if lock_manager is not None:
+            keys = {
+                service_lock_key(team.team_id, name) for name in manifest.spec.services
+            }
+            keys.update(
+                volume_lock_key(team.team_id, name) for name in manifest.spec.volumes
+            )
+            keys.update(
+                service_database_lock_key(team.team_id, name)
+                for name in manifest.spec.databases
+            )
+            if manifest.spec.production is not None:
+                keys.add(prod_lock_key(team.team_id, manifest.spec.production.name))
+            for key in sorted(keys):
+                lock_manager.acquire_env(key, operation="stack_apply")
+                resource_keys.append(key)
         plan = build_plan(settings, team, manifest, manifest_path, environ=environ)
         _refuse_conflicts(plan)
         operations = {(item.operation, item.resource): item for item in plan.actions}
@@ -1128,7 +1164,7 @@ def apply_stack(
                     env_override=kwargs["env_vars"] or {},
                     image_override=kwargs["image"],
                     port_override=kwargs["port"],
-                    hostname_override=kwargs["hostname"] or "",
+                    hostname_override=kwargs["hostname"] or None,
                     host_mode_override=kwargs["host_mode"],
                     volume_override=kwargs["volumes"] or [],
                     cap_add_override=kwargs["cap_add"] or [],
@@ -1173,8 +1209,8 @@ def apply_stack(
         )
         return plan
     finally:
-        if production_key is not None:
-            lock_manager.release_env(production_key)
+        for key in reversed(resource_keys):
+            lock_manager.release_env(key)
         if acquired:
             lock_manager.release_team(team.team_id)
 

@@ -15,6 +15,7 @@
   var STATUS = {
     connecting: { label: 'Connecting…', cls: 'is-dim' },
     ready: { label: 'Ready', cls: 'is-green' },
+    stopping: { label: 'Stopping…', cls: 'is-yellow' },
     thinking: { label: 'Working…', cls: 'is-accent' },
     permission: { label: 'Needs approval', cls: 'is-yellow' },
     error: { label: 'Error', cls: 'is-red' },
@@ -72,9 +73,14 @@
     }
     _ensurePurifyHook();
     return window.DOMPurify.sanitize(html, {
-      USE_PROFILES: { html: true },   // HTML only — no SVG/MathML (kills xlink:href)
-      ADD_ATTR: ['target', 'rel'],
-      FORBID_TAGS: ['style', 'form']
+      // A minimized chat stays in the same document as the operator's forms.
+      // No DOM names, controls, layout attributes or external media.
+      ALLOWED_TAGS: ['p', 'br', 'strong', 'em', 'del', 'code', 'pre', 'blockquote',
+        'ul', 'ol', 'li', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'table', 'thead',
+        'tbody', 'tfoot', 'tr', 'th', 'td', 'hr', 'a'],
+      ALLOWED_ATTR: ['href', 'title', 'align', 'colspan', 'rowspan'],
+      ALLOW_DATA_ATTR: false,
+      ALLOW_ARIA_ATTR: false
     });
   }
 
@@ -716,6 +722,26 @@
   }
 
   // -- permission -------------------------------------------------------------
+  function cancelPermissions(inst) {
+    var pending = inst.permissions || [];
+    inst.permissions = [];
+    var area = q(inst, '.chat-permission');
+    if (area) { area.hidden = true; area.innerHTML = ''; }
+    if (inst.client.closed) return;
+    pending.forEach(function(p) { inst.client.respondPermission(p.requestId, null); });
+  }
+
+  function queuePermission(inst, p) {
+    if (!inst.activePrompt || inst.activePrompt.stopping ||
+        (p.params.sessionId && p.params.sessionId !== inst.sessionId)) {
+      inst.client.respondPermission(p.requestId, null);
+      return;
+    }
+    if (!inst.permissions) inst.permissions = [];
+    inst.permissions.push(p);
+    if (inst.permissions.length === 1) renderPermission(inst, p.requestId, p.params);
+  }
+
   function renderPermission(inst, requestId, params) {
     var area = q(inst, '.chat-permission');
     area.innerHTML = '';
@@ -729,10 +755,14 @@
         b.type = 'button';
         b.textContent = opt.name || opt.optionId;
         b.onclick = function () {
+          if (!inst.permissions.length || inst.permissions[0].requestId !== requestId) return;
+          inst.permissions.shift();
           inst.client.respondPermission(requestId, opt.optionId);
           area.hidden = true;
           area.innerHTML = '';
-          if (inst.busy) setStatus(inst, 'thinking');
+          var next = inst.permissions[0];
+          if (next) renderPermission(inst, next.requestId, next.params);
+          else if (inst.busy) setStatus(inst, 'thinking');
         };
         row.appendChild(b);
       })(opts[i]);
@@ -772,11 +802,21 @@
       sel.appendChild(opt);
     }
     sel.hidden = false;
+    sel.disabled = false;
+    var current = sel.value;
     sel.onchange = function () {
       if (inst.sessionId) {
-        inst.client.setModel(inst.sessionId, sel.value)
-          .then(function (res) { applySessionModels(inst, res); })
-          .catch(function () {});
+        var sid = inst.sessionId;
+        sel.disabled = true;
+        inst.client.setModel(sid, sel.value).then(function (res) {
+          if (inst.sessionId !== sid) return;
+          current = sel.value;
+          applySessionModels(inst, res);
+        }).catch(function (e) {
+          if (inst.sessionId !== sid) return;
+          sel.value = current;
+          addErrorLine(inst, 'Could not switch model. ' + (e.message || e));
+        }).finally(function () { sel.disabled = false; });
       }
     };
   }
@@ -879,7 +919,8 @@
         var size = formatBytes(attachment.size);
         if (size) details.push(size);
         details.push(attachmentStateText(attachment));
-        body.appendChild(el('span', 'chat-pending-meta', details.join(' · ')));
+        attachment.meta = el('span', 'chat-pending-meta', details.join(' · '));
+        body.appendChild(attachment.meta);
         row.appendChild(body);
         var remove = el('button', 'chat-attachment-remove', 'Remove');
         remove.type = 'button';
@@ -972,10 +1013,12 @@
     attachment.xhr = xhr;
     xhr.open('POST', apiBase(inst.branch) + '/attachments?name=' + encodeURIComponent(attachment.name));
     xhr.setRequestHeader('Content-Type', attachment.mimeType || 'application/octet-stream');
+    if (window.oduflowProof) xhr.setRequestHeader('x-oduflow-session', window.oduflowProof);
     xhr.upload.onprogress = function (event) {
       if (!event.lengthComputable || attachment.removed) return;
       attachment.progress = Math.min(99, Math.round(event.loaded * 100 / event.total));
-      renderPendingAttachments(inst);
+      var size = formatBytes(attachment.size);
+      if (attachment.meta) attachment.meta.textContent = (size ? size + ' · ' : '') + attachmentStateText(attachment);
     };
     xhr.onload = function () {
       var payload = null;
@@ -1215,6 +1258,7 @@
       if (files && files.length) addFiles(inst, files);
     });
     ta.addEventListener('keydown', function (e) {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendPrompt(inst); }
     });
     form.addEventListener('dragover', function (event) {
@@ -1283,8 +1327,16 @@
 
   function stopPrompt(inst) {
     var pending = inst.activePrompt;
+    if (!pending || pending.stopping) return;
+    pending.stopping = true;
+    cancelPermissions(inst);
+    if (pending.sent) {
+      // ACP cancel is a notification. Only the prompt response ends the turn.
+      setStatus(inst, 'stopping');
+      inst.client.cancel(pending.sessionId);
+      return;
+    }
     inst.activePrompt = null;
-    if (pending && pending.sent) inst.client.cancel(pending.sessionId);
     finalizeTurn(inst);
     setBusy(inst, false);
     if (inst.status !== 'closed') setStatus(inst, 'ready');
@@ -1340,6 +1392,7 @@
       .then(function () {
         if (inst.activePrompt !== pending) return;
         inst.activePrompt = null;
+        cancelPermissions(inst);
         finalizeTurn(inst);
         setBusy(inst, false);
         if (inst.status !== 'closed') setStatus(inst, 'ready');
@@ -1357,6 +1410,8 @@
       addSystemLine(inst, 'Stop the current response before starting a new conversation.');
       return;
     }
+    inst.sessionId = null;
+    cancelPermissions(inst);
     setStatus(inst, 'connecting');
     inst.client.newSession(inst.cwd).then(function (res) {
       inst.sessionId = res.sessionId;
@@ -1382,6 +1437,8 @@
     }
 
     var previousId = inst.sessionId;
+    inst.sessionId = null;
+    cancelPermissions(inst);
     setStatus(inst, 'connecting');
     resetTranscript(inst);
     inst.client.loadSession(sid, inst.cwd).then(function (res) {
@@ -1428,6 +1485,7 @@
   function bootstrap(inst) {
     setStatus(inst, 'connecting');
     fetchInfo(inst.branch, inst.type).then(function (info) {
+      if (inst.client.closed) return;
       if (!info || !info.ok) throw new Error((info && info.error) || 'Failed to load chat info');
       inst.cwd = info.cwd;
       var limits = info.attachment_limits || {};
@@ -1443,11 +1501,12 @@
       }
       renderHistoryMenu(inst);
       inst.client.on('update', function (p) { handleUpdate(inst, p); });
-      inst.client.on('permission', function (p) { renderPermission(inst, p.requestId, p.params); });
+      inst.client.on('permission', function (p) { queuePermission(inst, p); });
       inst.client.on('error', function (msg) { addErrorLine(inst, msg); });
       inst.client.on('notice', function (msg) { if (msg) addSystemLine(inst, msg); });
       inst.client.on('close', function () {
         inst.activePrompt = null;
+        cancelPermissions(inst);
         setStatus(inst, 'closed');
         setBusy(inst, false);
       });
@@ -1483,9 +1542,11 @@
         });
       });
     }).then(function () {
+      if (inst.client.closed) return;
       setStatus(inst, 'ready');
       q(inst, '.chat-input').focus();
     }).catch(function (e) {
+      if (inst.client.closed) return;
       addErrorLine(inst, e.message || String(e));
       setStatus(inst, 'error');
     });
@@ -1545,6 +1606,7 @@
     var inst = instances[key];
     if (!inst) return;
     inst.activePrompt = null;
+    cancelPermissions(inst);
     clearPendingAttachments(inst, true);
     try { inst.client.close(); } catch (e) { /* ignore */ }
     removePill(inst);

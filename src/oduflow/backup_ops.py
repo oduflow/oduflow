@@ -41,7 +41,11 @@ from contextlib import nullcontext
 from typing import Any, ContextManager
 
 from oduflow import chunkstore, production_registry, s3_client
-from oduflow.chunkstore.prune import parse_keep, select_revisions_to_keep
+from oduflow.chunkstore.prune import (
+    parse_keep,
+    purge_revisions,
+    select_revisions_to_keep,
+)
 from oduflow.docker_ops import production_ops
 from oduflow.docker_ops.client import chown_recursive, get_client, get_odoo_uid_gid
 from oduflow.docker_ops.system_ops import (
@@ -74,6 +78,7 @@ from oduflow.naming import (
     get_filestore_paths,
     get_restore_db_names,
     prod_env_name,
+    validate_prod_name,
 )
 from oduflow.settings import BackupSettings, Settings, TeamSettings
 
@@ -138,9 +143,20 @@ def _dump_stream(container: Any, db_user: str, db_name: str) -> Iterator[bytes]:
     snapshot is ever committed.
     """
     api = container.client.api
-    exec_id = api.exec_create(container.id, ["pg_dump", "-U", db_user, "-Fc", db_name])[
-        "Id"
-    ]
+    exec_id = api.exec_create(
+        container.id,
+        [
+            "timeout",
+            "--kill-after=60s",
+            "6h",
+            "pg_dump",
+            "--lock-wait-timeout=5min",
+            "-U",
+            db_user,
+            "-Fc",
+            db_name,
+        ],
+    )["Id"]
     errors = bytearray()
     for stdout, stderr in api.exec_start(exec_id, stream=True, demux=True):
         if stderr:
@@ -190,7 +206,7 @@ def snapshot_production(
 
     assert_writable(settings)
     backup = _require_backup(settings)
-    production_registry.get_production(team, name)
+    record = production_registry.get_production(team, name)
     client = get_client()
     env_name = prod_env_name(name)
     db_name = production_ops.prod_db_name(team, name)
@@ -282,6 +298,13 @@ def snapshot_production(
             "seconds": round(time.monotonic() - fs_started, 1),
         }
 
+    if not filestore_info["files"] and (record.get("backup") or {}).get(
+        "last_filestore_files"
+    ):
+        raise PrerequisiteNotMetError(
+            "Production filestore unexpectedly became empty. Verify the mount before retrying."
+        )
+
     # 3. Manifest (uploaded last — commits the snapshot).
     manifest = {
         "id": snapshot_id,
@@ -312,6 +335,7 @@ def snapshot_production(
         "backup",
         {
             "last_snapshot_id": snapshot_id,
+            "last_filestore_files": filestore_info["files"],
             "last_snapshot_at": manifest["finished_at"],
             "last_result": "success",
             "last_error": "",
@@ -354,25 +378,9 @@ def list_snapshots(
             try:
                 manifest = json.loads(storage.get(key).decode("utf-8"))
                 sid = manifest["id"]
-                if (
-                    not isinstance(sid, str)
-                    or not sid
-                    or "/" in sid
-                    or key != f"manifests/{sid}.json"
-                    or manifest.get("production", name) != name
-                    or manifest.get("team", team.team_id) != team.team_id
-                ):
+                if key != f"manifests/{sid}.json":
                     raise ValueError("Snapshot identity mismatch")
-                dump = manifest["db"]
-                if (
-                    dump["key"] != f"{prefix}/db/{sid}.pgdump"
-                    or type(dump["bytes"]) is not int
-                    or dump["bytes"] <= 0
-                    or not re.fullmatch(r"[a-f0-9]{64}", dump["sha256"])
-                ):
-                    raise ValueError("Invalid snapshot dump metadata")
-                datetime.datetime.fromisoformat(manifest["created_at"])
-                _filestore_revision_from_manifest(manifest)
+                _validate_manifest(manifest, team, name, prefix, sid)
                 _cache_manifest(team, name, manifest)
                 refreshed[f"{sid}.json"] = manifest
             except Exception as exc:
@@ -401,22 +409,56 @@ def list_snapshots(
 def _load_manifest(
     settings: Settings, team: TeamSettings, name: str, snapshot_id: str
 ) -> dict[str, Any]:
-    path = os.path.join(_manifest_cache_dir(team, name), f"{snapshot_id}.json")
-    if os.path.isfile(path):
-        with open(path) as f:
-            manifest: dict[str, Any] = json.load(f)
-            return manifest
+    if not re.fullmatch(r"[0-9]{8}T[0-9]{6}Z", snapshot_id):
+        raise PrerequisiteNotMetError("Invalid snapshot ID. Expected YYYYMMDDTHHMMSSZ.")
     backup = _require_backup(settings)
-    storage = s3_client.S3Storage(backup, _snapshot_prefix(backup, team, name))
-    key = f"manifests/{snapshot_id}.json"
-    if not storage.exists(key):
-        raise NotFoundError(
-            f"Snapshot '{snapshot_id}' not found for production '{name}' "
-            "(list_production_snapshots refresh=true to re-sync from S3)."
-        )
-    manifest = json.loads(storage.get(key).decode("utf-8"))
-    _cache_manifest(team, name, manifest)
-    return manifest
+    prefix = _snapshot_prefix(backup, team, name)
+    path = os.path.join(_manifest_cache_dir(team, name), f"{snapshot_id}.json")
+    cached = os.path.isfile(path)
+    if cached:
+        with open(path) as f:
+            manifest = json.load(f)
+    else:
+        storage = s3_client.S3Storage(backup, prefix)
+        key = f"manifests/{snapshot_id}.json"
+        if not storage.exists(key):
+            raise NotFoundError(
+                f"Snapshot '{snapshot_id}' not found for production '{name}' "
+                "(list_production_snapshots refresh=true to re-sync from S3)."
+            )
+        manifest = json.loads(storage.get(key).decode("utf-8"))
+    _validate_manifest(manifest, team, name, prefix, snapshot_id)
+    if not cached:
+        _cache_manifest(team, name, manifest)
+    return dict(manifest)
+
+
+def _validate_manifest(
+    manifest: dict[str, Any],
+    team: TeamSettings,
+    name: str,
+    prefix: str,
+    snapshot_id: str,
+) -> None:
+    try:
+        dump = manifest["db"]
+        if (
+            not re.fullmatch(r"[0-9]{8}T[0-9]{6}Z", snapshot_id)
+            or manifest["id"] != snapshot_id
+            or manifest["team"] != team.team_id
+            or manifest["production"] != name
+            or dump["key"] != f"{prefix}/db/{snapshot_id}.pgdump"
+            or type(dump["bytes"]) is not int
+            or dump["bytes"] <= 0
+            or not re.fullmatch(r"[a-f0-9]{64}", dump["sha256"])
+        ):
+            raise ValueError("Invalid snapshot identity or dump metadata")
+        datetime.datetime.fromisoformat(manifest["created_at"])
+        _filestore_revision_from_manifest(manifest)
+    except (TypeError, KeyError, ValueError) as exc:
+        raise PrerequisiteNotMetError(
+            "Invalid or mismatched snapshot manifest."
+        ) from exc
 
 
 def _filestore_revision_from_manifest(manifest: dict[str, Any]) -> int:
@@ -591,13 +633,16 @@ def _commit_restored_pair(
         if had_previous_filestore and os.path.isdir(old_dir):
             shutil.rmtree(old_dir, ignore_errors=True)
 
-        # Old database dropped only after everything else succeeded.
-        _exec_sql(
-            client,
-            settings,
-            f'DROP DATABASE IF EXISTS "{old_db}" WITH (FORCE);',
-            container_name=pg_container,
-        )
+        # Both halves are committed. A later cleanup error cannot undo them.
+        try:
+            _exec_sql(
+                client,
+                settings,
+                f'DROP DATABASE IF EXISTS "{old_db}" WITH (FORCE);',
+                container_name=pg_container,
+            )
+        except Exception:
+            logger.exception("Restore committed. Could not retire database %s", old_db)
     finally:
         if container is not None and container_stopped and live_state_safe:
             try:
@@ -666,6 +711,15 @@ def restore_production(
     committed = False
     try:
         os.makedirs(filestore_parent, exist_ok=True)
+        fs_bytes = int(manifest["filestore"].get("bytes", 0))
+        reserve = int(settings.wal_stop_free_gb * 1024**3)
+        same_volume = os.stat(filestore_parent).st_dev == os.stat(tmp_root).st_dev
+        if fs_bytes < 0 or shutil.disk_usage(filestore_parent).free < (
+            fs_bytes + reserve + (need if same_volume else 0)
+        ):
+            raise PrerequisiteNotMetError(
+                "Not enough free disk for the restored filestore and WAL reserve."
+            )
         restore_dir = tempfile.mkdtemp(
             dir=filestore_parent, prefix=f".restore-{snapshot_id}-"
         )
@@ -679,6 +733,7 @@ def restore_production(
             chunkstore.restore(
                 filestore_storage(settings, team), name, fs_revision, restore_dir
             )
+        os.chmod(restore_dir, 0o777)
         odoo_image = record.get("odoo_image", "")
         if odoo_image:
             uid_str, gid_str = get_odoo_uid_gid(client, odoo_image).split(":")
@@ -1069,6 +1124,42 @@ def backup_status(settings: Settings, team: TeamSettings) -> dict[str, Any]:
     return status
 
 
+def purge_production_backups(settings: Settings, team: TeamSettings, name: str) -> int:
+    """Purge one registered production under its lock and the team backup lock.
+
+    Keep the production registered until this finishes so a failed purge is
+    retryable. Delete references before their targets, including orphan dumps
+    left by earlier failed attempts. Never touch the cluster-wide WAL archive.
+    """
+    validate_prod_name(name)
+    backup = _require_backup(settings)
+    manifests = list_snapshots(settings, team, name, refresh=True)
+    storage = s3_client.S3Storage(backup, _snapshot_prefix(backup, team, name))
+    dumps = [
+        key
+        for key in storage.list("db/")
+        if re.fullmatch(r"db/[0-9]{8}T[0-9]{6}Z\.pgdump", key)
+    ]
+    try:
+        for manifest in manifests:
+            filename = manifest["id"] + ".json"
+            storage.delete(f"manifests/{filename}")
+            os.remove(os.path.join(_manifest_cache_dir(team, name), filename))
+        if storage.list("manifests/"):
+            raise RuntimeError("Snapshot manifests remain in storage")
+        for key in dumps:
+            storage.delete(key)
+        storage.abort_stale_dumps(_now_utc())
+        purge_revisions(filestore_storage(settings, team), name)
+    except Exception as exc:
+        logger.exception("Backup purge interrupted for %s/%s", team.team_id, name)
+        raise PrerequisiteNotMetError(
+            "Backup purge incomplete. Some snapshots may have been deleted. "
+            "The production remains registered. Check storage and retry."
+        ) from exc
+    return len(manifests)
+
+
 def prune_backups(settings: Settings, team: TeamSettings) -> dict[str, Any]:
     """Apply retention to snapshots (manifests + dumps) and the chunkstore.
 
@@ -1119,6 +1210,15 @@ def prune_backups(settings: Settings, team: TeamSettings) -> dict[str, Any]:
             if os.path.isfile(cache_path):
                 os.remove(cache_path)
             deleted_snapshots.append(f"{name}/{snapshot_id}")
+        # An interrupted snapshot can leave a complete dump without a
+        # manifest. The team lock excludes writers. Keep a day of grace and
+        # never infer orphanhood from a failed manifest read.
+        cutoff = _snapshot_id(now - datetime.timedelta(days=1))
+        for key in storage.list("db/"):
+            match = re.fullmatch(r"db/([0-9]{8}T[0-9]{6}Z)\.pgdump", key)
+            if match and match[1] < cutoff and match[1] not in by_id:
+                storage.delete(key)
+        storage.abort_stale_dumps(now - datetime.timedelta(days=1))
         keep_revisions[name] = revisions
 
     prune_result = chunkstore.prune(
@@ -1179,18 +1279,45 @@ def restore_cluster_pitr(
         client = get_client()
         # Stop every production Odoo container (all teams share the cluster).
         stopped: list[str] = []
+        restarted: list[str] = []
+        failed: list[str] = []
+        unhealthy: list[str] = []
 
         def _restart_stopped(suffix: str = "") -> None:
+            from concurrent.futures import ThreadPoolExecutor
+
+            flagged: list[tuple[TeamSettings, str]] = []
             for entry in stopped:
                 team_id, prod_name = entry.split("/", 1)
                 try:
-                    production_ops.start_production(
-                        settings, settings.teams[team_id], prod_name
+                    team = settings.teams[team_id]
+                    started = production_ops.start_production(
+                        settings, team, prod_name, defer_health=True
                     )
+                    restarted.append(entry)
+                    if started.get("needs_health_check"):
+                        flagged.append((team, prod_name))
                 except Exception as exc:
+                    failed.append(entry)
                     logger.warning(
                         "Could not restart production %s%s: %s", entry, suffix, exc
                     )
+
+            def check(target: tuple[TeamSettings, str]) -> None:
+                team, name = target
+                try:
+                    if not production_ops.recheck_production_health(
+                        client, settings, team, name
+                    ):
+                        unhealthy.append(f"{team.team_id}/{name}")
+                except Exception:
+                    unhealthy.append(f"{team.team_id}/{name}")
+                    logger.exception(
+                        "Could not check restarted production %s/%s", team.team_id, name
+                    )
+
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                list(pool.map(check, flagged))
 
         try:
             # The stop loop is inside the guarded block: a failure on the Nth
@@ -1214,13 +1341,20 @@ def restore_cluster_pitr(
             # that cannot serve just log a warning.)
             _restart_stopped(" after failed PITR")
             raise
-        _restart_stopped()
+        from oduflow.backup_scheduler import request_base_backup
+
+        try:
+            request_base_backup(settings)
+        finally:
+            _restart_stopped()
     finally:
         locks.release_system()
     return {
         "target_time": result["target_time"],
         "displaced_data_dir": result["displaced_data_dir"],
-        "restarted": stopped,
+        "restarted": restarted,
+        "failed": failed,
+        "unhealthy": sorted(unhealthy),
     }
 
 

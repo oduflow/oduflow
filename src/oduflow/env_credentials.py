@@ -5,7 +5,12 @@ import secrets
 
 from oduflow.errors import PrerequisiteNotMetError
 from oduflow.fsutil import atomic_write_private_json
-from oduflow.naming import PROD_ENV_PREFIX, get_workspace_path, slugify_branch
+from oduflow.naming import (
+    PROD_ENV_PREFIX,
+    get_workspace_path,
+    pg_identifier,
+    slugify_branch,
+)
 
 logger = logging.getLogger("oduflow")
 
@@ -15,7 +20,7 @@ _CREDENTIALS_FILE = "env_credentials.json"
 def generate_pg_username(env_name: str, team_id: str) -> str:
     slug = slugify_branch(env_name)
     username = f"u_{team_id}_{slug}"
-    return username[:63]
+    return pg_identifier(username)
 
 
 def generate_pg_password() -> str:

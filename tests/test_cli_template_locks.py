@@ -36,11 +36,11 @@ def test_new_template_import_needs_only_its_key(cli):
 
 def test_replacing_import_waits_for_the_team(cli):
     settings, team, importer, _ = cli
-    with pytest.raises(BusyError):
-        server._run_import_template(
-            settings, team, source="/backup", template_name="prod", overwrite=True
-        )
-    importer.assert_not_called()
+    server._run_import_template(
+        settings, team, source="/backup", template_name="prod", overwrite=True
+    )
+    with pytest.raises(BusyError), importer.call_args.kwargs["lock"]():
+        pass
 
 
 def test_template_key_still_excludes_the_server(cli):

@@ -93,7 +93,9 @@ def host_addons_dirs(addons_path: list[str], mounts: dict[str, str]) -> list[str
     return dirs
 
 
-def checkout_module_versions(addons_dirs: list[str]) -> dict[str, str]:
+def checkout_module_versions(
+    addons_dirs: list[str], *, roots: list[str] | None = None
+) -> dict[str, str]:
     """Manifest version of each installable module across *addons_dirs*.
 
     The first directory holding a module wins, as in Odoo's addons_path
@@ -103,6 +105,20 @@ def checkout_module_versions(addons_dirs: list[str]) -> dict[str, str]:
     versions: dict[str, str] = {}
     seen: set[str] = set()
     for addons_dir in addons_dirs:
+        # Keep the trust boundary at the mount, never at a symlink inside it.
+        root = next(
+            (
+                r
+                for r in sorted(roots or [addons_dir], key=len, reverse=True)
+                if os.path.commonpath([os.path.abspath(r), os.path.abspath(addons_dir)])
+                == os.path.abspath(r)
+            ),
+            None,
+        )
+        if not root or os.path.commonpath(
+            [os.path.realpath(root), os.path.realpath(addons_dir)]
+        ) != os.path.realpath(root):
+            continue
         try:
             names = sorted(os.listdir(addons_dir))
         except OSError:
@@ -115,7 +131,7 @@ def checkout_module_versions(addons_dirs: list[str]) -> dict[str, str]:
                 continue
             seen.add(name)
             try:
-                manifest = parse_manifest(manifest_path)
+                manifest = parse_manifest(manifest_path, root=root)
             except (OSError, SyntaxError, TypeError, ValueError) as exc:
                 logger.warning(
                     "Skipping unreadable manifest %s: %s", manifest_path, exc

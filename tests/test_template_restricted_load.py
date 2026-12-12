@@ -221,7 +221,7 @@ def _loader(docker):
     match = re.fullmatch(
         r'CREATE ROLE "(oduflow_load_[0-9a-f]{16})" WITH LOGIN NOSUPERUSER '
         r"NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS "
-        r"PASSWORD '([A-Za-z0-9_-]{32})';",
+        r"PASSWORD '([A-Za-z0-9_-]{32})' CONNECTION LIMIT 16;",
         created[0],
     )
     assert match, created[0]
@@ -573,7 +573,7 @@ def test_an_unreadable_archive_is_converted_and_loaded_by_the_same_loader(tmp_pa
         if sql.startswith(f'CREATE DATABASE "{TPL_DB}"')
     ]
     assert created == [
-        f'CREATE DATABASE "{TPL_DB}" OWNER "{SUPERUSER}" TABLESPACE "{TABLESPACE}";'
+        f'CREATE DATABASE "{TPL_DB}" OWNER "{SUPERUSER}" TABLESPACE "{TABLESPACE}" TEMPLATE template0;'
     ]
     assert not [step for step in docker.steps if step[0] == "db-exec"]
 
@@ -667,7 +667,9 @@ def test_sql_that_fails_to_load_is_not_kept(tmp_path):
         system_ops.reload_template(settings, team, "prod")
 
     assert failure.value.cmd == "psql"
-    assert os.listdir(os.path.dirname(archive)) == ["dump.pgdump"]
+    assert set(os.listdir(os.path.dirname(archive))) == {"dump.pgdump", ".incomplete"}
+    with pytest.raises(PrerequisiteNotMetError, match="incomplete"):
+        system_ops.require_template_ready(team, "prod")
     assert os.listdir(tmp_path / "team_7" / ".dump_convert") == []
     # The loader of the failed load is retired all the same.
     loader, _password = _loader(docker)

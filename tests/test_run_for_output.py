@@ -10,6 +10,7 @@ import docker
 from oduflow import postgres_migration
 from oduflow.docker_ops import client as client_module
 from oduflow.docker_ops.client import get_odoo_uid_gid, run_for_output
+from oduflow.docker_ops.stats import default_env_limits
 
 
 def _fake_client(output: bytes) -> MagicMock:
@@ -29,12 +30,16 @@ def test_run_for_output_pins_json_file_and_removes_container():
         image="alpine",
         command=["echo", "out"],
         user="root",
-        log_config={"type": "json-file"},
+        log_config={
+            "type": "json-file",
+            "config": {"max-size": "12m", "max-file": "2"},
+        },
+        **default_env_limits(),
     )
     assert client.containers.create.return_value.method_calls == [
         call.start(),
-        call.wait(),
-        call.logs(stdout=True, stderr=False),
+        call.wait(timeout=300),
+        call.logs(stream=True, follow=False, stdout=True, stderr=False),
         call.remove(force=True, v=True),
     ]
 
@@ -46,7 +51,9 @@ def test_run_for_output_propagates_container_error():
     with pytest.raises(docker.errors.ContainerError) as exc:
         run_for_output(client, "alpine", "grep x /nowhere")
     assert (exc.value.exit_status, exc.value.stderr) == (2, b"bad pattern")
-    helper.logs.assert_called_once_with(stdout=False, stderr=True)
+    helper.logs.assert_called_once_with(
+        stream=True, follow=False, stdout=False, stderr=True
+    )
     helper.remove.assert_called_once_with(force=True, v=True)
 
 

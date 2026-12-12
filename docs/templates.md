@@ -170,7 +170,9 @@ oduflow attach-filestore prod odoo@example.com:/srv/odoo/.local/share/Odoo/files
 oduflow attach-filestore prod rsync://backup.example.com/odoo/filestore/odoo19-mirage
 ```
 
-Archives may be `.zip`, `.tar`, `.tar.gz`, `.tgz`, `.tar.bz2`, `.tbz2`, `.tar.xz`, or `.txz`. Local directories and remote sources are copied with `rsync -a --delete`, so `rsync` must be installed on the Oduflow host and reachable over SSH for `user@host:/path` sources.
+Run this command on the Oduflow host. The equivalent MCP tool requires stdio transport because it accesses host files and SSH credentials.
+
+Archives may be `.zip`, `.tar`, `.tar.gz`, `.tgz`, `.tar.bz2`, `.tbz2`, `.tar.xz`, or `.txz`. Local directories and remote sources are copied with `rsync -rt --delete` (regular files and directories only), so `rsync` must be installed on the Oduflow host and reachable over SSH for `user@host:/path` sources.
 
 Oduflow detects the wrapper prefix automatically by looking for Odoo filestore paths shaped like `XX/<40-character sha1>`. For example, an archive containing `odoo19-mirage/60/609e7ca59cc05bf0de7233c6781a381b742a2931` is installed as `filestore/60/609e7ca59cc05bf0de7233c6781a381b742a2931`. If a source has multiple possible wrappers, pass the prefix explicitly:
 
@@ -242,7 +244,7 @@ How it behaves, in the order it matters at scale:
 - **Credentials, remembered.** `--s3-access-key`/`--s3-secret-key` (with
   `--s3-endpoint` for MinIO or other S3-compatible stores, and `--s3-region`
   when required) win; otherwise the secret remembered for this template is
-  reused; otherwise the `[backup]` settings when the bucket matches;
+  reused; otherwise the `[backup]` settings on a single-team server when the bucket matches;
   otherwise the bucket is read anonymously (public bucket).
 
     **The secret key is never written into template metadata.** A raw value is
@@ -487,7 +489,8 @@ socket and mount namespace. The container must run as root to write
 root-owned cron files. The host needs cron and the Docker CLI at that path;
 no cron daemon is started inside the Oduflow server/container. **Do not run a
 separate worker container**: overlay mounts must be created in the same mount
-namespace as the server. The native installation uses the configured Python
+namespace as the server. Native installations also require root to publish
+files in the system cron directory. Their worker uses the configured Python
 executable directly.
 
 ## How a dump is loaded

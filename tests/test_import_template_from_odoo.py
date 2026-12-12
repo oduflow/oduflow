@@ -124,7 +124,7 @@ def _patch_import_dependencies(monkeypatch, backup_requests, *, patch_url_safety
             return _Response(_zip_backup(), "application/zip")
         raise AssertionError(f"Unexpected request: {req.full_url}")
 
-    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    monkeypatch.setattr("oduflow.url_safety.safe_urlopen", fake_urlopen)
 
 
 def test_import_from_odoo_default_zip_omits_filestore_field(monkeypatch, tmp_path):
@@ -208,7 +208,7 @@ def test_import_from_odoo_existing_template_dir_fails_before_network(
     os.makedirs(team.get_template_dir("existing"))
     urlopen = MagicMock()
     monkeypatch.setattr("oduflow.url_safety.assert_allowed_url", lambda *a, **k: None)
-    monkeypatch.setattr("urllib.request.urlopen", urlopen)
+    monkeypatch.setattr("oduflow.url_safety.safe_urlopen", urlopen)
     get_client = MagicMock()
     monkeypatch.setattr(system_ops, "get_client", get_client)
 
@@ -233,7 +233,7 @@ def test_import_from_odoo_existing_template_db_fails_before_network(
     urlopen = MagicMock()
     quota = MagicMock()
     monkeypatch.setattr("oduflow.url_safety.assert_allowed_url", lambda *a, **k: None)
-    monkeypatch.setattr("urllib.request.urlopen", urlopen)
+    monkeypatch.setattr("oduflow.url_safety.safe_urlopen", urlopen)
     monkeypatch.setattr(system_ops, "get_client", lambda: MagicMock())
     monkeypatch.setattr(system_ops, "_db_exists", lambda *a, **k: True)
     monkeypatch.setattr(system_ops, "prepare_template_import", MagicMock())
@@ -297,7 +297,7 @@ def test_a_failed_download_leaves_no_orphan(monkeypatch, tmp_path):
             raise OSError("connection reset mid-download")
 
     monkeypatch.setattr(
-        "urllib.request.urlopen",
+        "oduflow.url_safety.safe_urlopen",
         lambda req, timeout=0: _DyingResponse(b"", "application/zip"),
     )
 

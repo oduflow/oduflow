@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 import pytest
 from starlette.applications import Starlette
-from starlette.testclient import TestClient
+from ui_client import SessionClient as TestClient
 
 from oduflow import production_registry
 from oduflow.errors import BusyError, ConflictError

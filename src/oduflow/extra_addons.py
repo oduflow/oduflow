@@ -193,9 +193,15 @@ def list_remote_branches(
     Used by the add-repo wizard to offer a branch selection before anything is
     downloaded; doubles as an early URL/credentials check.
     """
-    from oduflow.git_ops import inject_credential_user
+    from oduflow.git_ops import (
+        extract_and_store_inline_credentials,
+        inject_credential_user,
+    )
 
-    remote_url = inject_credential_user(repo_url, git_user)
+    repo_url, inline_user = extract_and_store_inline_credentials(
+        repo_url, team.git_credentials_file()
+    )
+    remote_url = inject_credential_user(repo_url, git_user or inline_user)
     return _ls_remote_heads(team, ["git", "ls-remote", "--heads", remote_url], repo_url)
 
 
@@ -397,9 +403,15 @@ def register_extra_repo(
     for branch in branches:
         validate_branch_name(branch)
 
-    from oduflow.git_ops import inject_credential_user
+    from oduflow.git_ops import (
+        extract_and_store_inline_credentials,
+        inject_credential_user,
+    )
 
-    remote_url = inject_credential_user(repo_url, git_user)
+    repo_url, inline_user = extract_and_store_inline_credentials(
+        repo_url, team.git_credentials_file()
+    )
+    remote_url = inject_credential_user(repo_url, git_user or inline_user)
     target = os.path.join(team.shared_repos_dir, name)
     with _repo_operation_lock(team, name):
         if os.path.exists(target):
@@ -1631,7 +1643,7 @@ def _create_worktree_unlocked(
                 "add",
                 "--detach",
                 target_path,
-                branch,
+                f"refs/heads/{branch}",
             ],
             check=True,
             capture_output=True,
@@ -1689,6 +1701,31 @@ def _remove_worktree_unlocked(
         logger.debug(
             "Ignoring worktree removal error for %s (may already be cleaned up)",
             target_path,
+        )
+
+
+def move_worktree(
+    team: TeamSettings, repo_name: str, source: str, destination: str
+) -> None:
+    """Preserve both ends of a mutable Git worktree during production swaps."""
+    with _repo_operation_lock(team, repo_name):
+        if not os.path.isfile(os.path.join(source, ".git")):
+            os.rename(source, destination)
+            return
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                os.path.join(team.shared_repos_dir, repo_name),
+                "worktree",
+                "move",
+                source,
+                destination,
+            ],
+            env=GIT_ENV,
+            capture_output=True,
+            check=True,
+            timeout=_CHECKOUT_TIMEOUT,
         )
 
 
@@ -1768,12 +1805,14 @@ def _changed_files_between(
                 bare_path,
                 "diff",
                 "--name-only",
+                "-z",
                 f"{old_revision}..{new_revision}",
                 "--",
             ],
             check=True,
             capture_output=True,
             text=True,
+            errors="surrogateescape",
             timeout=30,
             env=GIT_ENV,
         )
@@ -1783,7 +1822,7 @@ def _changed_files_between(
         raise ExternalCommandError(
             "git diff --name-only", -1, "Command timed out (30s)."
         )
-    return [path for path in result.stdout.splitlines() if path]
+    return [path for path in result.stdout.split("\0") if path]
 
 
 def ensure_shared_checkout(
@@ -1915,7 +1954,7 @@ def _pull_extra_worktree_unlocked(
 
     try:
         subprocess.run(
-            ["git", "-C", worktree_path, "reset", "--hard", branch],
+            ["git", "-C", worktree_path, "reset", "--hard", f"refs/heads/{branch}"],
             check=True,
             capture_output=True,
             text=True,
@@ -1936,13 +1975,22 @@ def _pull_extra_worktree_unlocked(
         return "", []
 
     result = subprocess.run(
-        ["git", "-C", worktree_path, "diff", "--name-only", f"{old_head}..{new_head}"],
+        [
+            "git",
+            "-C",
+            worktree_path,
+            "diff",
+            "--name-only",
+            "-z",
+            f"{old_head}..{new_head}",
+        ],
         check=True,
         capture_output=True,
         text=True,
+        errors="surrogateescape",
         env=GIT_ENV,
     )
-    changed = [f for f in result.stdout.strip().splitlines() if f]
+    changed = [f for f in result.stdout.split("\0") if f]
     logger.info(
         "Updated worktree %s/%s: %d files changed",
         repo_name,
@@ -2106,10 +2154,19 @@ def generate_odoo_conf(
         if key.lower() in DB_CONN_CONF_KEYS:
             parser.remove_option("options", key)
 
-    with open(output_path, "w") as f:
-        parser.write(f)
-    if mode is not None:
-        os.chmod(output_path, mode)
+    if mode == 0o600:
+        from io import StringIO
+
+        from oduflow.fsutil import atomic_write_private_text
+
+        content = StringIO()
+        parser.write(content)
+        atomic_write_private_text(output_path, content.getvalue())
+    else:
+        with open(output_path, "w") as f:
+            parser.write(f)
+        if mode is not None:
+            os.chmod(output_path, mode)
 
     logger.info(
         "Generated Odoo config at %s with extra paths: %s", output_path, extra_paths

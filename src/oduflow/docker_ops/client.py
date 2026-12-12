@@ -2,7 +2,7 @@ import logging
 import os
 import re
 import time
-from typing import Any, cast
+from typing import Any
 
 import docker
 from docker import DockerClient
@@ -96,7 +96,16 @@ def run_for_output(
     # run(remove=True) removes the container but not anonymous volumes
     # declared by its image. Daemon-side auto_remove races log collection.
     # Keep the handle from create through start/wait/logs, even on failure.
-    kwargs["log_config"] = {"type": "json-file"}
+    from oduflow.docker_ops.stats import default_env_limits
+
+    for key, value in default_env_limits().items():
+        kwargs.setdefault(key, value)
+    from oduflow.docker_ops.bounded import logs
+
+    kwargs["log_config"] = {
+        "type": "json-file",
+        "config": {"max-size": "12m", "max-file": "2"},
+    }
     try:
         container = client.containers.create(image=image, command=command, **kwargs)
     except docker.errors.ImageNotFound:
@@ -106,15 +115,15 @@ def run_for_output(
     completed = False
     try:
         container.start()
-        status = container.wait()["StatusCode"]
+        status = container.wait(timeout=300)["StatusCode"]
         if status != 0:
-            error_output = container.logs(stdout=False, stderr=True)
+            error_output = logs(container, stdout=False, stderr=True)
             raise docker.errors.ContainerError(
                 container, status, command, image, error_output
             )
-        output = container.logs(stdout=stdout, stderr=stderr)
+        output = logs(container, stdout=stdout, stderr=stderr)
         completed = True
-        return cast(bytes, output)
+        return output
     finally:
         try:
             container.remove(force=True, v=True)

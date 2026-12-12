@@ -24,6 +24,9 @@ runtime is 3.12 or newer:
 
 ## Models / ORM
 
+- Declare SQL constraints with `models.Constraint`. The [19.0 registry](https://github.com/odoo/odoo/blob/19.0/odoo/orm/model_classes.py#L155-L157) warns and ignores `_sql_constraints`.
+- Use `self.env.cr`, `self.env.uid` and `self.env.context`. Their [recordset aliases](https://github.com/odoo/odoo/blob/19.0/odoo/orm/models.py#L5384-L5396) `self._cr`, `self._uid` and `self._context` are deprecated.
+
 - **`@api.model_create_multi` is the only accepted `create()` override.** A
   single-dict `@api.model def create(self, vals)` is deprecated and warns.
 

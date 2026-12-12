@@ -681,25 +681,24 @@ class TestPruneKeepRevisions:
             dst = tmp_path / f"erp-dst{rev}"
             chunkstore.restore(storage, "erp", rev, str(dst))
 
+    @pytest.mark.parametrize("error", [FileNotFoundError, NotADirectoryError])
     def test_vanished_file_is_skipped_not_fatal(
-        self, small_config_storage, tmp_path, monkeypatch
+        self, small_config_storage, tmp_path, monkeypatch, error
     ):
         """P-M15: a file deleted between the scan's lstat and the read used to
         abort the whole snapshot of a live filestore."""
-        import builtins
-
         storage = small_config_storage
         src = tmp_path / "src"
         _make_tree(str(src), {"a.bin": b"keep me" * 100, "gone.bin": b"racy" * 100})
 
-        real_open = builtins.open
+        real_open = os.open
 
         def fake_open(path, *args, **kwargs):
             if str(path).endswith("gone.bin"):
-                raise FileNotFoundError(path)
+                raise error(path)
             return real_open(path, *args, **kwargs)
 
-        monkeypatch.setattr(builtins, "open", fake_open)
+        monkeypatch.setattr(os, "open", fake_open)
         result = chunkstore.backup(str(src), storage, "erp")
         monkeypatch.undo()
 
@@ -707,30 +706,81 @@ class TestPruneKeepRevisions:
         chunkstore.restore(storage, "erp", result.revision, str(dst))
         assert _read_tree(str(dst)) == {"a.bin": b"keep me" * 100}
 
+    @pytest.mark.parametrize("swap", ["symlink", "fifo", "directory"])
+    def test_file_swapped_after_scan_is_never_followed(
+        self, small_config_storage, tmp_path, monkeypatch, swap
+    ):
+        """A tenant may replace a scanned file before it is read. The backup
+        runs as root on the host, so it must not follow a link to a host
+        file, block on a FIFO, or read a directory."""
+        backup_module = importlib.import_module("oduflow.chunkstore.backup")
+
+        storage = small_config_storage
+        secret = tmp_path / "host-secret"
+        secret.write_bytes(b"host only")
+        src = tmp_path / "src"
+        _make_tree(str(src), {"a.bin": b"keep me" * 100, "swap.bin": b"tenant" * 100})
+        real_scan = backup_module._scan_tree
+
+        def scan_then_swap(*args, **kwargs):
+            result = real_scan(*args, **kwargs)
+            target = src / "swap.bin"
+            target.unlink()
+            if swap == "symlink":
+                target.symlink_to(secret)
+            elif swap == "fifo":
+                os.mkfifo(target)
+            else:
+                target.mkdir()
+            return result
+
+        monkeypatch.setattr(backup_module, "_scan_tree", scan_then_swap)
+        result = chunkstore.backup(str(src), storage, "erp")
+        monkeypatch.undo()
+
+        dst = tmp_path / "dst"
+        chunkstore.restore(storage, "erp", result.revision, str(dst))
+        assert _read_tree(str(dst)) == {"a.bin": b"keep me" * 100}
+
+    def test_unreadable_file_aborts_revision(
+        self, small_config_storage, tmp_path, monkeypatch
+    ):
+        source = tmp_path / "filestore"
+        _make_tree(str(source), {"attachment": b"content"})
+        original = os.open
+
+        def open_file(path, *args, **kwargs):
+            if path == "attachment" and kwargs.get("dir_fd") is not None:
+                raise PermissionError(f"Cannot read {path}")
+            return original(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, "open", open_file)
+        with pytest.raises(PermissionError, match="attachment"):
+            chunkstore.backup(str(source), small_config_storage, "erp")
+        assert list_revisions(small_config_storage, "erp") == []
+
     def test_file_grown_mid_backup_still_restores(
         self, small_config_storage, tmp_path, monkeypatch
     ):
         """P-M15: entry["size"] came from the scan's lstat, so a file that grew
         between scan and read produced a revision whose restore always failed
         the size check. The actually-chunked byte count must be recorded."""
-        import builtins
-
         storage = small_config_storage
         src = tmp_path / "src"
         base = b"x" * 5000
         _make_tree(str(src), {"grow.bin": base})
 
-        real_open = builtins.open
+        real_open = os.open
         grown = []
 
         def fake_open(path, *args, **kwargs):
-            if str(path).endswith("grow.bin") and "b" in str(args[:1]) and not grown:
+            if str(path).endswith("grow.bin") and not grown:
                 grown.append(True)
-                with real_open(path, "ab") as f:
+                with open(src / "grow.bin", "ab") as f:
                     f.write(b"EXTRA")
             return real_open(path, *args, **kwargs)
 
-        monkeypatch.setattr(builtins, "open", fake_open)
+        monkeypatch.setattr(os, "open", fake_open)
         result = chunkstore.backup(str(src), storage, "erp")
         monkeypatch.undo()
 
@@ -1669,9 +1719,8 @@ def test_exclusive_sweep_keeps_idle_data_without_waiting_for_new_backup(
     assert first.fossilized_chunks > 0
     later = now + datetime.timedelta(hours=2)
     assert not chunkstore.prune(store, keep_revisions=keep, now=later).deleted_chunks
-    with patch(
-        "oduflow.chunkstore.prune._revision_chunk_hashes", side_effect=TimeoutError()
-    ):
+    prune_mod = importlib.import_module("oduflow.chunkstore.prune")
+    with patch.object(prune_mod, "_revision_chunk_hashes", side_effect=TimeoutError()):
         assert not chunkstore.prune(
             store, keep_revisions=keep, now=later, exclusive=True
         ).deleted_chunks

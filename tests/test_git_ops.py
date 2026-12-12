@@ -235,7 +235,7 @@ class TestValidateCredential:
 
 
 class TestPullRepo:
-    def _runner(self, heads, changed="a.py\nb.xml\n"):
+    def _runner(self, heads, changed="a.py\0b.xml\0"):
         """Fake subprocess.run: rev-parse yields heads in order."""
         calls = []
         pending = list(heads)
@@ -299,7 +299,7 @@ class TestPullRepo:
         assert "old..new" in diff
 
     def test_blank_diff_lines_are_dropped(self):
-        run, _ = self._runner(["old", "new"], changed="a.py\n\n\nb.py\n")
+        run, _ = self._runner(["old", "new"], changed="a.py\0\0\0b.py\0")
 
         with patch("subprocess.run", side_effect=run):
             _, changed = git_ops.pull_repo("/repo", "main")

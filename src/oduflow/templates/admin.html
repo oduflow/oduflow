@@ -377,7 +377,7 @@
     <a class="header-link" href="/">Dashboard</a>
     <!--IF-STOCK--><a class="header-link" href="https://docs.oduflow.dev/admin/" target="_blank" rel="noopener">Docs &#8599;</a><!--/IF-STOCK-->
     <button id="theme-toggle" type="button" onclick="cycleTheme()" aria-label="Theme"></button>
-    <form method="post" action="/admin/logout"><button class="btn" type="submit">Sign out</button></form>
+    <form method="post" action="/admin/logout" onsubmit="localStorage.removeItem('oduflow-admin')"><button class="btn" type="submit">Sign out</button></form>
   </div>
 </header>
 
@@ -532,8 +532,20 @@ async function api(path, body) {
   var opts = body === undefined ? {} : {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
   };
-  var r = await fetch(API + path, opts);
-  if (r.status === 401) { window.location.href = '/admin/login'; return { ok: false, error: 'Signed out' }; }
+  try {
+    if (__PORT_AUTH__) {
+      opts.headers = Object.assign({}, opts.headers, {'x-oduflow-session': localStorage.getItem('oduflow-admin') || ''});
+      opts.redirect = 'error';
+    }
+    var r = await fetch(API + path, opts);
+  } catch (e) {
+    return {ok:false, error: body === undefined ? 'Network error. Check your connection.' :
+      'Connection lost. The outcome is unknown. Check the server state before retrying.'};
+  }
+  if ([502, 504, 524].includes(r.status)) {
+    return {ok:false, _status:r.status, error:'Gateway error. The outcome is unknown. Check the server state before retrying.'};
+  }
+  if (r.status === 401) { window.location.href = '/admin/login?again=1'; return { ok: false, error: 'Signed out' }; }
   var data = await readResult(r);
   data._status = r.status;
   return data;
@@ -617,6 +629,7 @@ async function loadState() {
   try { data = await api('/state'); }
   catch (e) { showToast('Connection error: ' + e.message, true); return false; }
   if (!data.ok) { showToast(data.error || 'Cannot load the config', true); return false; }
+  REVEALED = {};
   STATE = data;
   document.getElementById('config-path').textContent = data.path + ' · v__ODUFLOW_VERSION__';
   renderBanners();
@@ -1439,8 +1452,9 @@ async function runPitr() {
   CLUSTER.pitrBusy = true;
   CLUSTER.result = null;
   if (SECTION === 'cluster') drawCluster(document.getElementById('panel'));
-  var data = await api('/pitr', { target_time: target, confirm: 'RESTORE-CLUSTER' });
-  CLUSTER.pitrBusy = false;
+  try {
+    var data = await api('/pitr', { target_time: target, confirm: 'RESTORE-CLUSTER' });
+  } finally { CLUSTER.pitrBusy = false; }
   if (!data.ok) {
     showToast(data.error || 'Cluster restore failed', true);
     if (SECTION === 'cluster') drawCluster(document.getElementById('panel'));
@@ -1495,6 +1509,10 @@ async function startReview(body, source) {
 }
 async function saveReviewed() {
   if (!REVIEW || !REVIEW.data.ok) return;
+  if (RAW.dirty && REVIEW.source !== 'raw' &&
+      !(await confirmDialog({title:'Discard unsaved Raw TOML changes',
+        message:'Saving these changes will discard your unsaved edits in Raw TOML.',
+        confirmLabel:'Discard edits and save', danger:true}))) return;
   var btn = document.getElementById('review-save');
   btn.disabled = true; btn.textContent = 'Saving…';
   var data = await api('/apply', REVIEW.body);
@@ -1508,8 +1526,9 @@ async function saveReviewed() {
   var source = REVIEW.source;
   closeModal('review-modal');
   REVIEW = null;
-  if (source === 'form') { DRAFT.clear(); OPEN_OPTIONAL = {}; REVEALED = {}; }
-  if (source === 'raw') RAW.dirty = false;
+  if (source === 'form') { DRAFT.clear(); OPEN_OPTIONAL = {}; }
+  REVEALED = {};
+  RAW.dirty = false;
   RAW.loaded = false;
   updateSaveBar();
   var msg = 'Saved.';
@@ -1569,9 +1588,8 @@ async function restartServer() {
       return;
     }
     try {
-      var r = await fetch(API + '/state');
-      if (r.status === 401) { clearInterval(timer); window.location.href = '/admin/login'; return; }
-      var d = await r.json();
+      var d = await api('/state');
+      if (d._status === 401) { clearInterval(timer); return; }
       if (d.ok && d.boot_id && d.boot_id !== before) {
         clearInterval(timer);
         closeModal('restart-modal');

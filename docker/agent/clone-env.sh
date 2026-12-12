@@ -42,27 +42,27 @@ fi
 
 DEST="/workspace/$SLUG"
 
+git check-ref-format --branch "$BRANCH" >/dev/null
 if [ ! -d "$DEST/.git" ]; then
     log "cloning $BRANCH into $DEST"
-    git clone --branch "$BRANCH" "$REPO_URL" "$DEST"
+    git clone --branch "$BRANCH" -- "$REPO_URL" "$DEST"
 else
-    # Refresh an existing checkout to the target branch at origin's tip. Fetch
-    # failures are NOT suppressed (set -e aborts) so a broken refresh surfaces to
-    # the caller instead of silently opening a console on stale code.
     log "checkout exists; refreshing $BRANCH in $DEST"
-    git -C "$DEST" fetch origin "$BRANCH"
-    # Only *tracked* modifications count as work to protect: `checkout -B` cannot
-    # clobber untracked files (e.g. the generated .mcp.json), so ignoring them
-    # keeps the refresh from being permanently blocked by our own artifacts.
+    remote="refs/remotes/origin/$BRANCH"
+    git -C "$DEST" fetch origin "+refs/heads/$BRANCH:$remote"
+    # Preserve both uncommitted changes and commits absent upstream. A
+    # detached HEAD is not anchored by any branch and must not be discarded.
     if [ -n "$(git -C "$DEST" status --porcelain --untracked-files=no)" ]; then
-        # The agent has uncommitted work here. Never clobber it — but be loud so a
-        # "refresh" is not mistaken for a clean sync to origin.
-        log "WARNING: uncommitted changes to tracked files in $DEST; leaving the working tree as-is (NOT synced to origin/$BRANCH)"
-    else
-        # Clean tree: nothing to lose. Pin it exactly on the target branch at
-        # origin's tip (fixes both a wrong branch and a stale commit).
-        git -C "$DEST" checkout -B "$BRANCH" "origin/$BRANCH"
+        log "WARNING: uncommitted changes in $DEST (NOT synced to origin/$BRANCH)"
+    elif ! git -C "$DEST" symbolic-ref -q HEAD >/dev/null; then
+        log "WARNING: detached HEAD in $DEST (NOT synced to origin/$BRANCH)"
+    elif git -C "$DEST" show-ref --verify --quiet "refs/heads/$BRANCH" &&
+         ! git -C "$DEST" merge-base --is-ancestor "refs/heads/$BRANCH" "$remote"; then
+        log "WARNING: local commits in $DEST (NOT synced to origin/$BRANCH)"
+    elif git -C "$DEST" checkout --no-overwrite-ignore -B "$BRANCH" "$remote"; then
         log "synced $DEST to origin/$BRANCH"
+    else
+        log "WARNING: checkout blocked in $DEST (NOT synced to origin/$BRANCH)"
     fi
 fi
 
@@ -76,10 +76,25 @@ fi
 # always available as a local stdio MCP. When present, the scoped `development`
 # server's Authorization value is a ${VAR} placeholder — Claude expands it from the scoped token in the
 # session's exec env, so no secret is written to the checkout.
-jq -n \
-    --arg url "$MCP_URL" \
-    '{mcpServers: ({agent_browser: {type: "stdio", command: "agent-browser", args: ["mcp", "--tools", "all"]}} + (if $url == "" then {} else {development: {type: "http", url: $url, headers: {Authorization: "Bearer ${ODUFLOW_MCP_TOKEN}"}}} end))}' \
-    > "$DEST/.mcp.json"
+config="$DEST/.mcp.json"
+if git -C "$DEST" ls-files --error-unmatch -- .mcp.json >/dev/null 2>&1 || [[ -L "$config" ]]; then
+    log "WARNING: preserving repository MCP configuration in $DEST"
+    exit 0
+fi
+tmp="$(mktemp "$config.tmp.XXXXXX")"
+trap 'rm -f -- "$tmp"' EXIT
+if [[ -f "$config" ]]; then
+    cat "$config"
+else
+    printf '{}'
+fi | jq --arg url "$MCP_URL" '
+    .mcpServers = ((.mcpServers // {}) | del(.oduflow, .development)
+        | .agent_browser = {type: "stdio", command: "agent-browser", args: ["mcp", "--tools", "all"]}
+        | if $url == "" then . else
+            .development = {type: "http", url: $url, headers: {Authorization: "Bearer ${ODUFLOW_MCP_TOKEN}"}} end)
+    ' > "$tmp"
+test -s "$tmp"
+mv -- "$tmp" "$config"
 # Not secret (the Oduflow value is a placeholder, not a token), but still a
 # generated artifact a `git add -A` by the agent should never push. Local
 # exclude, so the repo's own .gitignore stays untouched.

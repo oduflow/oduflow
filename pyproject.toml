@@ -12,7 +12,12 @@ requires-python = ">=3.10"
 keywords = ["odoo", "mcp", "docker", "development", "ci"]
 dependencies = [
     "fastmcp==2.14.3",
-    "docker>=3.3.0",
+    "docker>=7.1,<8",
+    "mcp>=1.24,<2",
+    "starlette>=0.49,<2",
+    "uvicorn>=0.34,<1",
+    "authlib>=1.6,<2",
+    "anyio>=4.8,<5",
     "httpx>=0.28,<1",
     # Declarative Oduflow Stack manifests: typed validation + YAML input.
     "pydantic>=2.10,<3",
@@ -37,6 +42,7 @@ dependencies = [
 [project.optional-dependencies]
 # Pinned tools for local checks. Install with: pip install -e ".[dev]"
 dev = [
+    "pytest==9.1.1",
     "mypy==2.3.0",
     "ruff==0.16.2",
 ]
@@ -54,6 +60,9 @@ oduflow = "oduflow.server:main"
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.sdist]
+include = ["/src/oduflow", "/README.md", "/LICENSE", "/NOTICE", "/*-LICENSE.md", "/pyproject.toml"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/oduflow"]

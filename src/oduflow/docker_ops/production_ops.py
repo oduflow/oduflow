@@ -35,21 +35,23 @@ import re
 import shutil
 import tempfile
 import time
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from dataclasses import replace
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import Any, Callable, ContextManager, overload
 
 import docker
 from docker import DockerClient
 from oduflow import secret_store
 from oduflow.docker_ops import image_cleanup
+from oduflow.docker_ops.bounded import execute
 from oduflow.docker_ops.client import (
     chown_recursive,
     container_env,
     get_client,
     get_odoo_uid_gid,
 )
+from oduflow.docker_ops.image_policy import inspected_image_id, resolve_image
 from oduflow.docker_ops.stats import default_env_limits
 from oduflow.docker_ops.system_ops import (
     _CONTAINER_CONF_MODE,
@@ -116,6 +118,7 @@ from oduflow.naming import (
     get_workspace_path,
     is_prod_env_name,
     normalize_env_vars,
+    odoo_filestore_path,
     prod_env_name,
     sanitize_repo_url,
     validate_prod_name,
@@ -517,6 +520,7 @@ def _build_prod_odoo_conf(
     plan: ResourcePlan | None = None,
     output_path: str | None = None,
     odoo_image: str = "",
+    candidate: dict[str, Any] | None = None,
 ) -> str:
     """Generate the merged production odoo.conf; return the host path."""
     from oduflow.extra_addons import generate_odoo_conf, resolve_main_addons_path
@@ -533,7 +537,7 @@ def _build_prod_odoo_conf(
         )
     from oduflow import production_registry
 
-    record = production_registry.get_production(team, name)
+    record = candidate or production_registry.get_production(team, name)
     overrides = compute_odoo_worker_settings(
         plan.host_cpu_count,
         plan.host_ram_mb,
@@ -860,7 +864,8 @@ def _probe_odoo_health(container: Any) -> bool:
     Every port in _HEALTH_PORTS must answer 200, whatever the server mode:
     a dead gevent process breaks the bus even when the workers serve pages.
     """
-    code, _ = container.exec_run(
+    code, _ = execute(
+        container,
         [
             "python3",
             "-c",
@@ -870,7 +875,9 @@ def _probe_odoo_health(container: Any) -> bool:
             "f'http://localhost:{p}/web/health',timeout=5).status==200"
             " for p in ports);"
             "sys.exit(0 if ok else 1)",
-        ]
+        ],
+        seconds=15,
+        limit=64 * 1024,
     )
     return bool(code == 0)
 
@@ -1164,18 +1171,6 @@ def _copy_db_into_prod_cluster(
         if source_role == settings.db_user
         else {}
     )
-    exit_code, output = dev.exec_run(
-        ["pg_dump", "-U", source_role, "-Fc", "-f", dump_in_container, source_db],
-        environment=environment,
-    )
-    if exit_code != 0:
-        text = output.decode("utf-8", errors="replace") if output else ""
-        # A failed dump can leave part of itself in the container's layer.
-        dev.exec_run(["rm", "-f", dump_in_container])
-        raise ExternalCommandError(
-            f"pg_dump ({label})", exit_code, explain_dump_failure(text, tail=2000)
-        )
-
     # Under the data directory: the restore client mounts the dump, and the
     # Docker daemon resolves that path, not this process.
     tmp_root = os.path.join(team.data_dir, "tmp")
@@ -1183,9 +1178,31 @@ def _copy_db_into_prod_cluster(
     with tempfile.TemporaryDirectory(dir=tmp_root) as tmpdir:
         host_dump = os.path.join(tmpdir, "seed.pgdump")
         try:
+            exit_code, output = execute(
+                dev,
+                [
+                    "pg_dump",
+                    "-U",
+                    source_role,
+                    "-Fc",
+                    "-f",
+                    dump_in_container,
+                    source_db,
+                ],
+                environment=environment,
+                seconds=6 * 3600,
+            )
+            if exit_code != 0:
+                text = output.decode("utf-8", errors="replace") if output else ""
+                raise ExternalCommandError(
+                    f"pg_dump ({label})",
+                    exit_code,
+                    explain_dump_failure(text, tail=2000),
+                )
             _copy_file_from_container(dev, dump_in_container, host_dump)
         finally:
-            dev.exec_run(["rm", "-f", dump_in_container])
+            # Even a timeout or output-limit failure may leave a partial dump.
+            execute(dev, ["rm", "-f", dump_in_container], seconds=30)
         restore_archive_as_role(
             client,
             settings,
@@ -1582,7 +1599,7 @@ def _container_spec(
     for host_path, container_path in extra_mount_paths:
         odoo_volumes[host_path] = {"bind": container_path, "mode": "ro"}
     odoo_volumes[prod_filestore_dir(team, name)] = {
-        "bind": f"/var/lib/odoo/.local/share/Odoo/filestore/{env_db}",
+        "bind": odoo_filestore_path(env_db),
         "mode": "rw",
     }
     odoo_volumes[os.path.join(_workspace(team, name), "sessions")] = {
@@ -1654,7 +1671,11 @@ def _run_odoo_container(
         container, generated_conf, "/etc/odoo", mode=_CONTAINER_CONF_MODE
     )
     dep_paths = [(repo_path, "/mnt/extra-addons")] + list(extra_mount_paths or [])
-    _, _, setup_logs = _install_repo_dependencies(container, dep_paths)
+    dep_status, _, setup_logs = _install_repo_dependencies(container, dep_paths)
+    if dep_status:
+        raise PrerequisiteNotMetError(
+            f"Production '{name}' dependency installation failed (exit {dep_status})."
+        )
     # One restart picks up both the copied odoo.conf and pip packages.
     from oduflow.wal_monitor import assert_writable
 
@@ -1857,13 +1878,7 @@ def create_production(
         # is asked for its Odoo version, and a stale local copy of a moving tag
         # would pick the wrong addon series.
         image_cleanup.note_image_requested(odoo_image)
-        try:
-            logger.info("Pulling image %s", odoo_image)
-            client.images.pull(odoo_image)
-        except Exception as exc:
-            logger.warning(
-                "Could not pull image %s, using local copy: %s", odoo_image, exc
-            )
+        image_id = resolve_image(client, odoo_image, team)
 
         from oduflow import production_mcp
 
@@ -1900,7 +1915,7 @@ def create_production(
         _exec_sql(
             client,
             settings,
-            f'CREATE DATABASE "{env_db}";',
+            f'CREATE DATABASE "{env_db}" TEMPLATE template0;',
             container_name=settings.prod_db_container,
         )
         restrict_database_access(
@@ -1995,13 +2010,13 @@ def create_production(
                 container_name=settings.prod_db_container,
             )
 
-        uid_str, gid_str = get_odoo_uid_gid(client, odoo_image).split(":")
-        chown_recursive(filestore_path, int(uid_str), int(gid_str), client, odoo_image)
+        uid_str, gid_str = get_odoo_uid_gid(client, image_id).split(":")
+        chown_recursive(filestore_path, int(uid_str), int(gid_str), client, image_id)
 
         sessions_path = os.path.join(workspace, "sessions")
         os.makedirs(sessions_path, mode=0o777, exist_ok=True)
         os.chmod(sessions_path, 0o777)
-        chown_recursive(sessions_path, int(uid_str), int(gid_str), client, odoo_image)
+        chown_recursive(sessions_path, int(uid_str), int(gid_str), client, image_id)
 
         odoo_env, odoo_volumes, labels = _container_spec(
             settings, team, name, record, env_creds, extra_mount_paths
@@ -2023,7 +2038,7 @@ def create_production(
                     client,
                     settings,
                     team,
-                    odoo_image,
+                    image_id,
                     env_db,
                     odoo_env,
                     odoo_volumes,
@@ -2049,7 +2064,7 @@ def create_production(
             settings,
             team,
             name,
-            odoo_image,
+            image_id,
             odoo_env,
             odoo_volumes,
             labels,
@@ -2328,9 +2343,9 @@ def reconfigure_production(
 
     The database and filestore live outside the container and are
     preserved; expect a brief downtime while the container is replaced.
-    The registry record (intent) is updated first, then the workspace and
-    container are converged to it — on a mid-way failure re-running the
-    same call resumes the convergence: a request that changes nothing
+    Candidate images and repositories are staged before stopping the
+    serving container. Registry intent changes only after the replacement
+    starts. A request that changes nothing
     still repairs a missing container or repo checkout, a container
     whose Traefik routing no longer matches the record (e.g. one created
     before the bus route existed), or a checkout/container still on a
@@ -2490,8 +2505,14 @@ def reconfigure_production(
     env_creds, provision_role = _credentials_for_recreate(
         settings, team, name, container
     )
+    extra_dir = os.path.join(workspace, "extra")
+    extra_drift = any(
+        not os.path.isdir(os.path.join(extra_dir, repo))
+        for repo in record.get("extra_addons") or {}
+    )
     drift = (
-        force_recreate
+        extra_drift
+        or force_recreate
         or container is None
         or not repo_ok
         or routing_drift(settings, team, name, record, container.labels or {})
@@ -2526,185 +2547,233 @@ def reconfigure_production(
         pass
 
     old_extras_record: dict[str, str] = dict(record.get("extra_addons") or {})
-    # Registry first: the record is the authoritative intent, and the
-    # convergence below is idempotent against it.
-    if updates:
-        record = production_registry.update_production(team, name, updates)
-
-    # --- Converge the workspace (repo checkout + extra addon worktrees). ---
-    staged_clone_path: str | None = None
-    if "repo_url" in updates or "git_user" in updates or not repo_ok:
-        # A changed remote (or credential identity) invalidates the clone, and
-        # a missing or corrupt checkout (not a Git working tree) cannot be
-        # fetched into — re-clone instead of handing git a broken tree.
-        # Clone beside the live checkout — the running container bind-mounts
-        # repo_path, so the old tree must keep serving until the container
-        # swap below; the directories are switched inside that window.
-        staged_clone_path = repo_path + ".new"
-        if os.path.isdir(staged_clone_path):
-            shutil.rmtree(staged_clone_path)
-        _clone_repo(
-            record["repo_url"],
-            record["branch"],
-            staged_clone_path,
-            team,
-            git_user=record.get("git_user", ""),
-            depth=0,
-            timeout=300,
-        )
-    elif "branch" in updates or (branch_drift and checked_out != target_branch):
-        # Label-only drift (the checkout already sits on the record's branch)
-        # is repaired by the container recreate below; fetch+checkout here
-        # would silently move the production to the origin tip — a deploy
-        # nobody asked for.
-        fetch_branch(repo_path, record["branch"], team.git_credentials_file())
-        checkout_branch(repo_path, record["branch"])
-
-    def _remove_extra_worktree(repo_name: str, wt_path: str) -> None:
-        try:
-            remove_worktree(team, repo_name, wt_path)
-        except Exception as exc:
-            logger.warning("Could not remove worktree %s: %s", wt_path, exc)
-        shutil.rmtree(wt_path, ignore_errors=True)
-
-    new_extras: dict[str, str] = record.get("extra_addons") or {}
-    extra_dir = os.path.join(workspace, "extra")
-    if os.path.isdir(extra_dir):
-        for entry in os.listdir(extra_dir):
-            if entry not in new_extras:
-                _remove_extra_worktree(entry, os.path.join(extra_dir, entry))
-    extra_mount_paths: list[tuple[str, str]] = []
-    extra_conf_paths: list[str] = []
-    for repo_name, addon_branch in new_extras.items():
-        wt_path = os.path.join(extra_dir, repo_name)
-        os.makedirs(extra_dir, exist_ok=True)
-        # A branch change needs a fresh worktree; recreate rather than
-        # switch — but leave worktrees whose branch did not change alone.
-        if os.path.isdir(wt_path) and old_extras_record.get(repo_name) != addon_branch:
-            _remove_extra_worktree(repo_name, wt_path)
-        if not os.path.isdir(wt_path):
-            create_worktree(team, repo_name, addon_branch, wt_path)
-        extra_mount_paths.append((wt_path, f"/mnt/extra-addons-{repo_name}"))
-        extra_conf_paths.append(resolve_extra_addons_path(wt_path, repo_name))
-
-    # --- Prepare everything, then swap the container (minimal downtime). ---
+    record = {**record, **updates}
     odoo_image_new = record["odoo_image"]
     image_cleanup.note_image_requested(odoo_image_new)
-    # Pull only when the image actually changed (or is absent locally) — an
-    # unrelated reconfigure must not silently move the production onto a
-    # newer build of the same tag, nor pay a registry round-trip.
-    need_pull = "odoo_image" in updates
-    if not need_pull:
+    if "odoo_image" in updates or container is None:
+        image_id = resolve_image(client, odoo_image_new, team)
+    else:
+        # Keep the exact image already serving this production, even offline.
+        image_id = inspected_image_id(container.image)
+
+    from oduflow.extra_addons import move_worktree
+    from oduflow.git_ops import restore_checkout
+
+    new_extras: dict[str, str] = record.get("extra_addons") or {}
+    extra_mount_paths: list[tuple[str, str]] = []
+    extra_conf_paths: list[str] = []
+    os.makedirs(workspace, exist_ok=True)
+    stage = tempfile.mkdtemp(dir=workspace, prefix=".reconfigure-")
+    staged_clone = os.path.join(stage, "repo.new")
+    reclone = "repo_url" in updates or "git_user" in updates or not repo_ok
+    switch = not reclone and (
+        "branch" in updates or (branch_drift and checked_out != target_branch)
+    )
+    previous = container
+    was_running = previous is not None and previous.status == "running"
+    container_name = _odoo_container_name(settings, team, name)
+    staged: dict[str, str] = {}
+    retired: dict[str, str] = {}
+    rollback_incomplete = False
+
+    def undo(action: Any, *args: Any, **kwargs: Any) -> None:
+        nonlocal rollback_incomplete
         try:
-            client.images.get(odoo_image_new)
+            action(*args, **kwargs)
         except Exception:
-            need_pull = True
-    if need_pull:
-        try:
-            logger.info("Pulling image %s", odoo_image_new)
-            client.images.pull(odoo_image_new)
-        except Exception as exc:
-            logger.warning(
-                "Could not pull image %s, using local copy: %s", odoo_image_new, exc
+            rollback_incomplete = True
+            logger.exception(
+                "Production %s needs manual recovery, retaining %s", name, stage
             )
-    if "odoo_image" in updates:
-        # Re-establish the create-time invariant: data dirs owned by the
-        # image's odoo uid/gid (a different image may use a different uid).
-        uid_str, gid_str = get_odoo_uid_gid(client, odoo_image_new).split(":")
-        filestore_path = prod_filestore_dir(team, name)
-        if os.path.isdir(filestore_path):
-            chown_recursive(
-                filestore_path, int(uid_str), int(gid_str), client, odoo_image_new
-            )
-        sessions_path = os.path.join(workspace, "sessions")
-        if os.path.isdir(sessions_path):
-            chown_recursive(
-                sessions_path, int(uid_str), int(gid_str), client, odoo_image_new
-            )
-        _refresh_odumcp_for_image(
-            settings, team, name, extra_mount_paths, odoo_image_new
-        )
 
-    # Built after the addon refresh above: both mount the managed checkout.
-    generated_conf = _build_prod_odoo_conf(
-        settings,
-        team,
-        name,
-        repo_path,
-        extra_conf_paths,
-        odoo_image=odoo_image_new,
-    )
-    odoo_env, odoo_volumes, labels = _container_spec(
-        settings, team, name, record, env_creds, extra_mount_paths
-    )
+    def discard_candidate() -> None:
+        candidate = _get_container(client, settings, team, name)
+        if candidate is not None and candidate is not previous:
+            candidate.remove(force=True, v=True)
 
-    container = _get_container(client, settings, team, name)
-    was_running = container is not None and container.status == "running"
-    if provision_role:
-        # Checked again right before the downtime starts: the role is written
-        # to the production cluster.
-        assert_writable(settings)
-    if container is not None:
-        try:
-            container.stop(timeout=30)
-        except Exception as exc:
-            logger.warning("Stopping old container failed (removing anyway): %s", exc)
-    if provision_role:
-        # With Odoo stopped and its container still there: the ownership
-        # transfer wants no session in the database, and a failure can still
-        # put the production back the way it was.
-        try:
-            env_creds = provision_scoped_role(
+    try:
+        # Resolve all network-dependent inputs with the original trees serving.
+        if reclone:
+            _clone_repo(
+                record["repo_url"],
+                record["branch"],
+                staged_clone,
+                team,
+                git_user=record.get("git_user", ""),
+                depth=0,
+                timeout=300,
+            )
+        elif switch:
+            fetch_branch(repo_path, record["branch"], team.git_credentials_file())
+        for repo, ref in new_extras.items():
+            validate_extra_repo_name(repo)
+            live = os.path.join(extra_dir, repo)
+            if old_extras_record.get(repo) != ref or not os.path.isdir(live):
+                staged[repo] = os.path.join(stage, "new-" + repo)
+                create_worktree(team, repo, ref, staged[repo])
+            extra_mount_paths.append((live, f"/mnt/extra-addons-{repo}"))
+            extra_conf_paths.append(
+                resolve_extra_addons_path(staged.get(repo, live), repo)
+            )
+
+        with ExitStack() as rollback:
+            if provision_role:
+                assert_writable(settings)
+            if previous is not None:
+                previous.stop(timeout=30)
+                if was_running:
+                    rollback.callback(undo, previous.start)
+                previous.rename(container_name + "-previous-" + os.path.basename(stage))
+                rollback.callback(undo, previous.rename, container_name)
+            if reclone:
+                if os.path.isdir(repo_path):
+                    old_clone = os.path.join(stage, "old-repo")
+                    os.rename(repo_path, old_clone)
+                    rollback.callback(undo, os.rename, old_clone, repo_path)
+                os.rename(staged_clone, repo_path)
+                rollback.callback(undo, os.rename, repo_path, staged_clone)
+            elif switch:
+                if old_head:
+                    rollback.callback(
+                        undo, restore_checkout, repo_path, checked_out, old_head
+                    )
+                checkout_branch(repo_path, record["branch"])
+
+            if staged:
+                os.makedirs(extra_dir, exist_ok=True)
+            for repo in set(old_extras_record) | set(staged):
+                validate_extra_repo_name(repo)
+                live = os.path.join(extra_dir, repo)
+                if repo in new_extras and repo not in staged:
+                    continue
+                if os.path.isdir(live):
+                    retired[repo] = os.path.join(stage, "old-" + repo)
+                    move_worktree(team, repo, live, retired[repo])
+                    rollback.callback(
+                        undo, move_worktree, team, repo, retired[repo], live
+                    )
+                if repo in staged:
+                    move_worktree(team, repo, staged[repo], live)
+                    rollback.callback(
+                        undo, move_worktree, team, repo, live, staged[repo]
+                    )
+            if "odoo_image" in updates and previous is not None:
+                old_image = previous.image.id
+                old_uid, old_gid = get_odoo_uid_gid(client, old_image).split(":")
+                for path in (
+                    prod_filestore_dir(team, name),
+                    os.path.join(workspace, "sessions"),
+                ):
+                    if os.path.isdir(path):
+                        rollback.callback(
+                            undo,
+                            chown_recursive,
+                            path,
+                            int(old_uid),
+                            int(old_gid),
+                            client,
+                            old_image,
+                        )
+
+            if "odoo_image" in updates:
+                # Re-establish the create-time invariant: data dirs owned by the
+                # image's odoo uid/gid (a different image may use a different uid).
+                uid_str, gid_str = get_odoo_uid_gid(client, image_id).split(":")
+                filestore_path = prod_filestore_dir(team, name)
+                if os.path.isdir(filestore_path):
+                    chown_recursive(
+                        filestore_path, int(uid_str), int(gid_str), client, image_id
+                    )
+                sessions_path = os.path.join(workspace, "sessions")
+                if os.path.isdir(sessions_path):
+                    chown_recursive(
+                        sessions_path, int(uid_str), int(gid_str), client, image_id
+                    )
+                _refresh_odumcp_for_image(
+                    settings, team, name, extra_mount_paths, odoo_image_new
+                )
+
+            # Restore the generated host config as well as the running copy
+            # when a failed candidate used a different Odoo configuration.
+            conf_path = os.path.join(workspace, "odoo.conf")
+            if os.path.isfile(conf_path):
+                saved_conf = os.path.join(stage, "old-odoo.conf")
+                os.rename(conf_path, saved_conf)
+                rollback.callback(undo, os.replace, saved_conf, conf_path)
+            else:
+                rollback.callback(undo, Path(conf_path).unlink, missing_ok=True)
+            # Built after the addon refresh above: both mount the managed checkout.
+            generated_conf = _build_prod_odoo_conf(
+                settings,
+                team,
+                name,
+                repo_path,
+                extra_conf_paths,
+                odoo_image=odoo_image_new,
+                candidate=record,
+            )
+            odoo_env, odoo_volumes, labels = _container_spec(
+                settings, team, name, record, env_creds, extra_mount_paths
+            )
+
+            if provision_role:
+                # With Odoo stopped and its container still there: the ownership
+                # transfer wants no session in the database, and a failure can still
+                # put the production back the way it was.
+                try:
+                    env_creds = provision_scoped_role(
+                        client,
+                        settings,
+                        team,
+                        env_name,
+                        creds=env_creds,
+                        container_name=settings.prod_db_container,
+                    )
+                except Exception as exc:
+                    raise PrerequisiteNotMetError(
+                        f"Production '{name}' has no PostgreSQL role of its own on "
+                        f"record, and one could not be provisioned: {exc} The "
+                        "container was left as it was, and is not recreated with the "
+                        "cluster superuser's credentials. Fix the cause and run "
+                        "reconfigure_production again."
+                    ) from exc
+            rollback.callback(undo, discard_candidate)
+            container, setup_logs = _run_odoo_container(
                 client,
                 settings,
                 team,
-                env_name,
-                creds=env_creds,
-                container_name=settings.prod_db_container,
+                name,
+                image_id,
+                odoo_env,
+                odoo_volumes,
+                labels,
+                generated_conf,
+                repo_path,
+                extra_mount_paths,
             )
-        except Exception as exc:
-            if container is not None and was_running:
-                try:
-                    assert_writable(settings)
-                    container.start()
-                except Exception as restart_exc:
-                    logger.warning(
-                        "Could not restart production container after a "
-                        "failed role provisioning: %s",
-                        restart_exc,
-                    )
-            raise PrerequisiteNotMetError(
-                f"Production '{name}' has no PostgreSQL role of its own on "
-                f"record, and one could not be provisioned: {exc} The "
-                "container was left as it was, and is not recreated with the "
-                "cluster superuser's credentials. Fix the cause and run "
-                "reconfigure_production again."
-            ) from exc
-    if container is not None:
-        container.remove(force=True)
-
-    if staged_clone_path is not None:
-        # The old container is gone; swap the staged clone in. The gap is a
-        # rename, not a multi-minute clone.
-        if os.path.isdir(repo_path):
-            shutil.rmtree(repo_path)
-        os.rename(staged_clone_path, repo_path)
-
-    container, setup_logs = _run_odoo_container(
-        client,
-        settings,
-        team,
-        name,
-        odoo_image_new,
-        odoo_env,
-        odoo_volumes,
-        labels,
-        generated_conf,
-        repo_path,
-        extra_mount_paths,
-    )
-    healthy = wait_production_healthy(client, settings, team, name)
-    production_registry.update_production(team, name, {"unhealthy": not healthy})
+            healthy = wait_production_healthy(client, settings, team, name)
+            if not healthy and was_running:
+                raise PrerequisiteNotMetError(
+                    f"Production '{name}' did not become healthy. Restoring the previous container."
+                )
+            production_registry.update_production(
+                team, name, {**updates, "unhealthy": not healthy}
+            )
+            rollback.pop_all()
+        if previous is not None:
+            try:
+                previous.remove(force=True)
+            except Exception:
+                logger.exception("Could not remove previous container for %s", name)
+    finally:
+        if not rollback_incomplete:
+            for repo, tree in [*staged.items(), *retired.items()]:
+                if os.path.isdir(tree):
+                    try:
+                        remove_worktree(team, repo, tree)
+                    except Exception:
+                        logger.exception("Could not unregister worktree %s", tree)
+            shutil.rmtree(stage, ignore_errors=True)
 
     new_head = ""
     try:
@@ -2833,12 +2902,14 @@ def delete_production(
             warnings.append(f"Container removal: {exc}")
 
     if drop_database:
-        _, destroy_warnings = _destroy_leftovers(client, settings, team, name)
+        drop_database, destroy_warnings = _destroy_leftovers(
+            client, settings, team, name, require_db_drop=True
+        )
         warnings.extend(destroy_warnings)
-    else:
-        _write_tombstone(team, name, env_db)
 
     production_registry.delete_production(team, name)
+    if not drop_database:
+        _write_tombstone(team, name, env_db)
     logger.info("Production deleted", extra={"env_name": env_name})
     return {
         "name": name,
@@ -2961,7 +3032,6 @@ def purge_deleted_productions(
     from oduflow.locking import prod_lock_key
     from oduflow.naming import PROD_ENV_PREFIX
 
-    registered = production_registry.list_productions(team)
     purged: list[str] = []
     pending: list[str] = []
     warnings: list[str] = []
@@ -2978,33 +3048,6 @@ def purge_deleted_productions(
         ts_path = os.path.join(team.workspaces_dir, entry, TOMBSTONE_FILENAME)
         if not os.path.isfile(ts_path):
             continue
-        if name in registered:
-            warnings.append(
-                f"Stale tombstone on registered production '{name}' — removed."
-            )
-            if not dry_run:
-                clear_tombstone(team, name)
-            continue
-        try:
-            with open(ts_path, encoding="utf-8") as f:
-                deleted_at = datetime.datetime.fromisoformat(
-                    json.load(f)["deleted_at"]
-                ).timestamp()
-        except Exception:
-            # Unreadable tombstone: restart its clock instead of guessing an
-            # age (a purge must never fire off a corrupt timestamp).
-            warnings.append(
-                f"Unreadable tombstone for '{name}' — deletion clock restarted."
-            )
-            if not dry_run:
-                _write_tombstone(team, name, prod_db_name(team, name))
-            continue
-        if older_than_hours > 0 and now - deleted_at < older_than_hours * 3600:
-            pending.append(name)
-            continue
-        if dry_run:
-            purged.append(name)
-            continue
         if locks is not None:
             try:
                 locks.acquire_env(
@@ -3014,6 +3057,35 @@ def purge_deleted_productions(
                 pending.append(name)
                 continue
         try:
+            if not os.path.isfile(ts_path):
+                continue
+            if name in production_registry.list_productions(team):
+                warnings.append(
+                    f"Stale tombstone on registered production '{name}' — removed."
+                )
+                if not dry_run:
+                    clear_tombstone(team, name)
+                continue
+            try:
+                with open(ts_path, encoding="utf-8") as f:
+                    deleted_at = datetime.datetime.fromisoformat(
+                        json.load(f)["deleted_at"]
+                    ).timestamp()
+            except Exception:
+                # Unreadable tombstone: restart its clock instead of guessing an
+                # age (a purge must never fire off a corrupt timestamp).
+                warnings.append(
+                    f"Unreadable tombstone for '{name}' — deletion clock restarted."
+                )
+                if not dry_run:
+                    _write_tombstone(team, name, prod_db_name(team, name))
+                continue
+            if older_than_hours > 0 and now - deleted_at < older_than_hours * 3600:
+                pending.append(name)
+                continue
+            if dry_run:
+                purged.append(name)
+                continue
             client = client or get_client()
             db_dropped, destroy_warnings = _destroy_leftovers(
                 client, settings, team, name, require_db_drop=True
@@ -3045,6 +3117,16 @@ def purge_deleted_productions(
 # ---------------------------------------------------------------------------
 
 
+def recheck_production_health(
+    client: DockerClient, settings: Settings, team: TeamSettings, name: str
+) -> bool:
+    from oduflow import production_registry
+
+    healthy = wait_production_healthy(client, settings, team, name)
+    production_registry.update_production(team, name, {"unhealthy": not healthy})
+    return healthy
+
+
 def _rejudge_unhealthy(
     client: DockerClient,
     settings: Settings,
@@ -3063,15 +3145,12 @@ def _rejudge_unhealthy(
     """
     if not record.get("unhealthy"):
         return result
-    from oduflow import production_registry
-
-    healthy = wait_production_healthy(client, settings, team, name)
-    production_registry.update_production(team, name, {"unhealthy": not healthy})
+    healthy = recheck_production_health(client, settings, team, name)
     return {**result, "healthy": healthy}
 
 
 def start_production(
-    settings: Settings, team: TeamSettings, name: str
+    settings: Settings, team: TeamSettings, name: str, *, defer_health: bool = False
 ) -> dict[str, Any]:
     from oduflow.wal_monitor import assert_writable
 
@@ -3086,6 +3165,8 @@ def start_production(
     container.start()
     logger.info("Production started", extra={"env_name": prod_env_name(name)})
     result = {"name": name, "odoo_container": container.name, "status": "running"}
+    if defer_health:
+        return {**result, "needs_health_check": bool(record.get("unhealthy"))}
     return _rejudge_unhealthy(client, settings, team, name, record, result)
 
 
@@ -3430,6 +3511,19 @@ def _update_production(
             f"Production '{name}' has no repository checkout at {repo_path}."
         )
     container = _require_container(client, settings, team, name)
+    if container.status in (
+        "exited",
+        "created",
+        "paused",
+        "dead",
+        "removing",
+        "restarting",
+    ):
+        return {
+            "action": "none",
+            "name": name,
+            "message": "Production is stopped. Start it before deploying.",
+        }
 
     ts_start = _now_iso()
     old_head = rev_parse(repo_path)
@@ -3450,7 +3544,11 @@ def _update_production(
         "changed_files_count": 0,
     }
 
+    applying = False
+
     def _before_apply() -> None:
+        nonlocal applying
+        applying = True
         # The snapshot reports its own progress under the same key.
         _run_pre_update_hooks(settings, team, name, repo_path, old_head, old_worktrees)
         report_progress(progress_key, "applying changes")
@@ -3476,6 +3574,7 @@ def _update_production(
             # Production runs without --dev=xml: a "refresh" outcome (XML/JS
             # only) still requires a restart to serve the new code.
             if result.get("action") == "refresh":
+                applying = True
                 from oduflow.wal_monitor import assert_writable
 
                 assert_writable(settings)
@@ -3486,6 +3585,13 @@ def _update_production(
                     "without --dev=xml)."
                 )
         except Exception as exc:
+            if (
+                not applying
+                and rev_parse(repo_path) == old_head
+                and _worktree_heads(team, name) == old_worktrees
+            ):
+                # A failed fetch has not changed what is serving.
+                raise
             # A preflight SQL error can happen after Git advanced. Route it
             # through the same code rollback as a nonzero module exit code.
             result = {

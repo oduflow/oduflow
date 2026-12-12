@@ -206,7 +206,10 @@ def _attachment(env, code):
     return result["output"].splitlines()
 
 
-def test_attach_rename_and_scheduled_ssh_refresh(remote):
+def test_attach_rename_and_scheduled_ssh_refresh(remote, monkeypatch):
+    # The fixture renders into a private directory, not /etc/cron.d.
+    monkeypatch.setattr(template_sync, "geteuid", lambda: 0)
+    monkeypatch.setattr(template_sync, "_cron_installed", lambda path: path.is_file())
     settings, team, checkout, exports, address = remote
     source = (settings, team, "seed")
     target = (settings, team, "receiver")

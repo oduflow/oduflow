@@ -12,7 +12,8 @@
 #      readable-but-not-writable for the environment uids that run it. They are
 #      proprietary (Anthropic Commercial Terms), so the published image must
 #      not redistribute them; the container downloads them directly, once, and
-#      refreshes them in the background on every later start (the environment
+#      refreshes in a separate release directory on later starts. Only a
+#      verified pair is published by switching the current symlink (environment
 #      uids cannot self-update a shared install).
 #   2. Stay alive. Per-environment identities, checkouts and agent processes
 #      are created on demand by Oduflow (`docker exec`).
@@ -40,43 +41,50 @@ log() { printf '[agent-entrypoint] %s\n' "$*" >&2; }
 
 CLAUDE_PACKAGES=(@anthropic-ai/claude-code @agentclientprotocol/claude-agent-acp)
 
-# Environment uids run Claude Code from here but must never write to it: a
-# binary one environment could replace would run in every other's session.
-share_npm_prefix() {
-    chmod -R go+rX,go-w -- "$NPM_CONFIG_PREFIX" 2>/dev/null || true
-}
-
-# --- 1. Claude Code: runtime install onto the home volume --------------------
-# Not baked into the published image (proprietary; see the Dockerfile header).
-# NPM_CONFIG_PREFIX points at $HOME/.npm-global (persistent volume), so this
-# downloads once per volume, not once per container. Failure is non-fatal:
-# Codex still works; Claude consoles/chats will report the missing binary.
+# New sessions resolve current/bin first. On an existing volume the legacy
+# bin directory continues serving until a complete release is available.
 umask 022
-if command -v claude >/dev/null 2>&1 && command -v claude-agent-acp >/dev/null 2>&1; then
-    log "Claude Code present ($(command -v claude)); refreshing in the background"
-    # Detached with a double fork: the script ends in `exec sleep`, which never
-    # wait()s, so a plain `&` job would stay a zombie under it once the refresh
-    # finishes. Orphaned at once, the job is adopted and reaped by the
-    # container's init (PID 1) instead.
-    ( ( npm install -g "${CLAUDE_PACKAGES[@]/%/@latest}" >/dev/null 2>&1 \
-        && share_npm_prefix \
-        && log "Claude Code refreshed" ) & )
+prefix="$NPM_CONFIG_PREFIX"
+mkdir -p -- "$prefix/releases"
+# Older installs may have been created under a private umask.
+chmod go+rX,go-w "$prefix" "$prefix/releases" || log "WARNING: could not adjust Claude prefix permissions"
+# Other global tools may also live in the legacy prefix. Leave those
+# directories intact, including their permissions.
+refresh_claude() (
+    set -e
+    local stage
+    stage="$(mktemp -d "$prefix/releases/claude.XXXXXXXX")"
+    trap 'rm -rf -- "$stage"' EXIT
+    npm install -g --prefix "$stage" "${CLAUDE_PACKAGES[@]}"
+    chmod -R go+rX,go-w "$stage"
+    "$stage/bin/claude" --version >/dev/null
+    "$stage/bin/claude-agent-acp" --version >/dev/null
+    ln -s -- "$stage" "$stage/link"
+    node -e 'require("node:fs").renameSync(process.argv[1], process.argv[2])' "$stage/link" "$prefix/current"
+    trap - EXIT
+    log "Claude Code and its ACP adapter are ready"
+)
+
+# A previous container's sessions have exited. Only the currently published
+# generation may have been opened since this container started.
+current="$(readlink "$prefix/current" || true)"
+for release in "$prefix"/releases/claude.*; do
+    [[ -d "$release" && "$release" != "$current" ]] || continue
+    rm -rf -- "$release"
+done
+if command -v claude >/dev/null && command -v claude-agent-acp >/dev/null; then
+    # Orphan the installer to the container init, which reaps it on exit.
+    ( ( refresh_claude ) & )
 else
-    log "installing Claude Code + ACP adapter from npm (first start; persists on the home volume)"
-    # The ACP adapter moved orgs: @zed-industries/claude-code-acp is deprecated
-    # and frozen; @agentclientprotocol/claude-agent-acp (bin: claude-agent-acp)
-    # is the maintained successor. The presence check above looks for the new
-    # bin, so a home volume seeded with the old adapter reinstalls onto the new
-    # one on its next start. Drop the deprecated package so its stale
-    # claude-code-acp bin doesn't linger on PATH (best-effort).
-    npm uninstall -g @zed-industries/claude-code-acp >/dev/null 2>&1 || true
-    if npm install -g "${CLAUDE_PACKAGES[@]}" >/dev/null 2>&1; then
-        log "Claude Code installed"
-    else
-        log "WARNING: Claude Code install failed (no network?); Claude consoles/chats will not work until it succeeds on a restart"
+    # Keep Codex and OpenCode available if the first download fails.
+    set +e
+    refresh_claude
+    status=$?
+    set -e
+    if (( status != 0 )); then
+        log "WARNING: Claude installation failed; retry on the next restart"
     fi
 fi
-share_npm_prefix
 
 # --- 2. stay alive -----------------------------------------------------------
 log "ready; per-environment identities, checkouts and agent processes are created on demand"

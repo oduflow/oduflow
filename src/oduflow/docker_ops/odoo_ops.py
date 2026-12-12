@@ -13,6 +13,8 @@ from typing import Any
 
 import docker
 from oduflow import po_tools
+from oduflow.docker_ops.bounded import execute
+from oduflow.docker_ops.bounded import logs as bounded_logs
 from oduflow.docker_ops.client import get_client
 from oduflow.env_credentials import load_credentials
 from oduflow.errors import (
@@ -189,7 +191,7 @@ def run_environment_tests(
     # Odoo 16.0 renamed --longpolling-port to --gevent-port, so pick the flag the
     # environment's Odoo version actually understands.
     port_flag = _longpoll_port_flag(container, settings.image_label)
-    upgrade_flag = f"-u {modules} " if upgrade else ""
+    upgrade_flag = f"-u {','.join(module_list)} " if upgrade else ""
     # --test-tags=VALUE (not a separate argv token): a leading '-' in an
     # exclusion expression like '-slow' would otherwise parse as a CLI flag.
     tags_flag = f"--test-tags={test_tags} " if test_tags else ""
@@ -209,12 +211,12 @@ def run_environment_tests(
             "upgrade": upgrade,
         },
     )
-    exit_code, output = container.exec_run(
-        cmd, environment={"PGPASSWORD": creds["pg_password"]}
+    exit_code, output = execute(
+        container, cmd, seconds=3610, environment={"PGPASSWORD": creds["pg_password"]}
     )
 
     if isinstance(output, bytes):
-        return output.decode("utf-8")
+        return output.decode("utf-8", errors="replace")
     return str(output)
 
 
@@ -243,7 +245,12 @@ def get_environment_logs(
             env_name, "odoo", settings.prefix, team.team_id
         )
 
+    n_lines = max(1, min(10000, n_lines))
     # Fetch more lines when filtering to have meaningful results
+    if level:
+        level = level.strip().upper()
+        if level not in {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}:
+            raise ValueError(f"Unknown Odoo log level '{level}'.")
     fetch_lines = min(n_lines * 10, 10_000) if (grep or level) else n_lines
 
     try:
@@ -257,12 +264,20 @@ def get_environment_logs(
     # Defence in depth on top of team-scoped names: never expose another
     # team's logs even if a name resolves unexpectedly (issue #39).
     label = container.labels.get(settings.team_label)
+    if container_name and (
+        label != team.team_id or container.labels.get(settings.branch_label) != env_name
+    ):
+        raise NotFoundError(
+            f"Container '{container_name}' does not belong to environment '{env_name}'."
+        )
     if label is not None and label != team.team_id:
         raise NotFoundError(
             f"Environment '{env_name}' does not exist. Use create_environment first."
         )
-    logs = container.logs(tail=fetch_lines, stdout=True, stderr=True)
-    logs_str = logs.decode("utf-8") if isinstance(logs, bytes) else str(logs)
+    logs = bounded_logs(container, tail=fetch_lines, stdout=True, stderr=True)
+    logs_str = (
+        logs.decode("utf-8", errors="replace") if isinstance(logs, bytes) else str(logs)
+    )
 
     if grep or level:
         lines = logs_str.splitlines()
@@ -327,8 +342,12 @@ def _run_odoo_module_command(
         action,
         extra={"env_name": env_name, "modules": modules_str},
     )
-    exit_code, output = container.exec_run(cmd)
-    output_str = output.decode("utf-8") if isinstance(output, bytes) else str(output)
+    exit_code, output = execute(container, cmd, seconds=3610)
+    output_str = (
+        output.decode("utf-8", errors="replace")
+        if isinstance(output, bytes)
+        else str(output)
+    )
 
     if flag == "-i" and exit_code == 0:
         _require_installed_modules(settings, team, env_name, modules)
@@ -492,9 +511,9 @@ def read_file_in_environment(
 
     # Check if path exists and determine its type. Use argv-form `test` calls so
     # `path` is never concatenated into a shell string (no `sh -c` injection).
-    if container.exec_run(["test", "-d", path])[0] == 0:
+    if execute(container, ["test", "-d", path])[0] == 0:
         path_type = "DIR"
-    elif container.exec_run(["test", "-f", path])[0] == 0:
+    elif execute(container, ["test", "-f", path])[0] == 0:
         path_type = "FILE"
     else:
         path_type = "NOTFOUND"
@@ -503,16 +522,20 @@ def read_file_in_environment(
         return {"error": f"Path not found: {path}"}
 
     if path_type == "DIR":
-        exit_code, output = container.exec_run(["ls", "-la", path])
+        exit_code, output = execute(container, ["ls", "-la", path])
         output_str = (
-            output.decode("utf-8") if isinstance(output, bytes) else str(output)
+            output.decode("utf-8", errors="replace")
+            if isinstance(output, bytes)
+            else str(output)
         )
         return {"type": "directory", "output": output_str}
 
     # It's a file — check if binary
-    exit_code, output = container.exec_run(["file", "--mime", path])
+    exit_code, output = execute(container, ["file", "--mime", path])
     mime_str = (
-        output.decode("utf-8") if isinstance(output, bytes) else str(output)
+        output.decode("utf-8", errors="replace")
+        if isinstance(output, bytes)
+        else str(output)
     ).strip()
     if "charset=binary" in mime_str:
         return {
@@ -520,9 +543,11 @@ def read_file_in_environment(
         }
 
     # Check file size
-    exit_code, output = container.exec_run(["stat", "-c", "%s", path])
+    exit_code, output = execute(container, ["stat", "-c", "%s", path])
     size_str = (
-        output.decode("utf-8") if isinstance(output, bytes) else str(output)
+        output.decode("utf-8", errors="replace")
+        if isinstance(output, bytes)
+        else str(output)
     ).strip()
     try:
         file_size = int(size_str)
@@ -542,9 +567,17 @@ def read_file_in_environment(
             return {
                 "error": f"Invalid read_range format: '{read_range}'. START and END must be integers."
             }
-        exit_code, output = container.exec_run(["sed", "-n", f"{start},{end}p", path])
+        exit_code, output = execute(
+            container, ["sed", "-n", f"{start},{end}p", path], limit=_FILE_SIZE_LIMIT
+        )
+        if len(output) > _FILE_SIZE_LIMIT:
+            return {
+                "error": f"Requested range exceeds {_FILE_SIZE_LIMIT} bytes. Select fewer lines."
+            }
         output_str = (
-            output.decode("utf-8") if isinstance(output, bytes) else str(output)
+            output.decode("utf-8", errors="replace")
+            if isinstance(output, bytes)
+            else str(output)
         )
         return {
             "type": "file",
@@ -564,8 +597,12 @@ def read_file_in_environment(
             )
         }
 
-    exit_code, output = container.exec_run(["cat", path])
-    output_str = output.decode("utf-8") if isinstance(output, bytes) else str(output)
+    exit_code, output = execute(container, ["cat", path], limit=_FILE_SIZE_LIMIT)
+    output_str = (
+        output.decode("utf-8", errors="replace")
+        if isinstance(output, bytes)
+        else str(output)
+    )
     return {"type": "file", "output": output_str, "size": file_size}
 
 
@@ -611,10 +648,17 @@ def run_command_in_environment(
     argv = ["sh", "-c", command] if shell else shlex.split(command)
     # Bound the exec itself, not just the time Docker spends waiting for it.
     # The default timeout process group also covers ordinary pipeline children.
-    exit_code, output = container.exec_run(
-        ["timeout", "--verbose", "--kill-after=5s", "60m", *argv], user=user
+    exit_code, output = execute(
+        container,
+        ["timeout", "--verbose", "--kill-after=5s", "60m", *argv],
+        seconds=3610,
+        user=user,
     )
-    output_str = output.decode("utf-8") if isinstance(output, bytes) else str(output)
+    output_str = (
+        output.decode("utf-8", errors="replace")
+        if isinstance(output, bytes)
+        else str(output)
+    )
 
     return {
         "exit_code": exit_code,
@@ -848,8 +892,8 @@ def require_psql_client(target: ScopedPsql, env_name: str) -> None:
     For the interactive console, whose PTY would otherwise just show the
     shell's ``psql: not found`` and close.
     """
-    exit_code, output = target.container.exec_run(
-        ["sh", "-c", "command -v psql"], user=target.user
+    exit_code, output = execute(
+        target.container, ["sh", "-c", "command -v psql"], user=target.user
     )
     if exit_code != 0:
         raise psql_client_missing(env_name, _decode(output))
@@ -909,8 +953,12 @@ def run_internal_db_query(
         "Running DB query",
         extra={"env_name": env_name, "format": output_format},
     )
-    exit_code, output = db_container.exec_run(cmd)
-    output_str = output.decode("utf-8") if isinstance(output, bytes) else str(output)
+    exit_code, output = execute(db_container, cmd)
+    output_str = (
+        output.decode("utf-8", errors="replace")
+        if isinstance(output, bytes)
+        else str(output)
+    )
 
     if exit_code != 0:
         raise ExternalCommandError("psql", exit_code, output_str)
@@ -946,8 +994,12 @@ def run_db_query(
         "Running DB query",
         extra={"env_name": env_name, "format": output_format},
     )
-    exit_code, (stdout, stderr) = target.container.exec_run(
-        cmd, user=target.user, environment=target.environment, demux=True
+    exit_code, (stdout, stderr) = execute(
+        target.container,
+        cmd,
+        user=target.user,
+        environment=target.environment,
+        demux=True,
     )
 
     # psql itself exits with 0-3; 126/127 is the runtime failing to start it.
@@ -963,7 +1015,7 @@ def run_db_query(
         output += stderr
     return {
         "exit_code": exit_code,
-        "output": output.decode("utf-8"),
+        "output": output.decode("utf-8", errors="replace"),
     }
 
 
@@ -1031,7 +1083,7 @@ def write_file_in_environment(
         )
 
     parent = path.rsplit("/", 1)[0] if "/" in path else "/"
-    mkdir_code, mkdir_output = container.exec_run(["mkdir", "-p", parent], user=user)
+    mkdir_code, mkdir_output = execute(container, ["mkdir", "-p", parent], user=user)
     if mkdir_code != 0:
         # Source checkouts are mounted root-owned, so the requested user may be
         # unable to create the first missing directory (commonly ``i18n``).
@@ -1040,7 +1092,7 @@ def write_file_in_environment(
         missing_root: str | None = None
         candidate = parent
         while candidate and candidate != "/":
-            exists_code, _ = container.exec_run(["test", "-d", candidate], user="root")
+            exists_code, _ = execute(container, ["test", "-d", candidate], user="root")
             if exists_code == 0:
                 break
             missing_root = candidate
@@ -1051,8 +1103,8 @@ def write_file_in_environment(
         if missing_root is None:
             raise ExternalCommandError("mkdir -p", mkdir_code, _decode(mkdir_output))
 
-        root_mkdir_code, root_mkdir_output = container.exec_run(
-            ["mkdir", "-p", parent], user="root"
+        root_mkdir_code, root_mkdir_output = execute(
+            container, ["mkdir", "-p", parent], user="root"
         )
         if root_mkdir_code != 0:
             raise ExternalCommandError(
@@ -1060,8 +1112,8 @@ def write_file_in_environment(
             )
 
         if user != "root":
-            chown_code, chown_output = container.exec_run(
-                ["chown", "-R", user, missing_root], user="root"
+            chown_code, chown_output = execute(
+                container, ["chown", "-R", user, missing_root], user="root"
             )
             if chown_code != 0:
                 raise ExternalCommandError(
@@ -1087,8 +1139,8 @@ def write_file_in_environment(
         ) from exc
 
     if user != "root":
-        chown_code, chown_output = container.exec_run(
-            ["chown", user, path], user="root"
+        chown_code, chown_output = execute(
+            container, ["chown", user, path], user="root"
         )
         if chown_code != 0:
             raise ExternalCommandError(
@@ -1182,15 +1234,20 @@ def run_odoo_shell(
     )
     # Pass the per-env DB password via PGPASSWORD (libpq reads it) rather than
     # `-w` on the odoo CLI, keeping it out of the container's process argv (`ps`).
-    exit_code, output = container.exec_run(
+    exit_code, output = execute(
+        container,
         ["sh", "-c", cmd],
         user="odoo",
         environment={"PGPASSWORD": creds["pg_password"]},
     )
-    output_str = output.decode("utf-8") if isinstance(output, bytes) else str(output)
+    output_str = (
+        output.decode("utf-8", errors="replace")
+        if isinstance(output, bytes)
+        else str(output)
+    )
 
     # Cleanup temp file
-    container.exec_run(["rm", "-f", script_path])
+    execute(container, ["rm", "-f", script_path])
 
     return {
         "exit_code": exit_code,
@@ -1360,13 +1417,16 @@ def connect_as_user(
         # Password via PGPASSWORD (libpq reads it), never `-w` on the odoo CLI:
         # that would expose it in the container's process argv. Minting is a hot
         # path now that the odoo_* RPC tools re-mint per environment and user.
-        exit_code, output = container.exec_run(
+        exit_code, output = execute(
+            container,
             ["sh", "-c", cmd],
             user="odoo",
             environment={"PGPASSWORD": creds["pg_password"]},
         )
         output_str = (
-            output.decode("utf-8") if isinstance(output, bytes) else str(output)
+            output.decode("utf-8", errors="replace")
+            if isinstance(output, bytes)
+            else str(output)
         )
 
         err = _extract_sentinel(output_str, "ERR")
@@ -1412,7 +1472,7 @@ def connect_as_user(
             "expires_at": expires_at,
         }
     finally:
-        container.exec_run(["rm", "-f", script_path])
+        execute(container, ["rm", "-f", script_path])
 
 
 def resolve_env_user(
@@ -1571,6 +1631,7 @@ def search_in_environment(
         "-F",
         "--include",
         glob,
+        "--",
         pattern,
         path,
     ]
@@ -1579,8 +1640,12 @@ def search_in_environment(
         "Searching in environment",
         extra={"env_name": env_name, "pattern": pattern, "path": path},
     )
-    exit_code, output = container.exec_run(cmd)
-    output_str = output.decode("utf-8") if isinstance(output, bytes) else str(output)
+    exit_code, output = execute(container, cmd)
+    output_str = (
+        output.decode("utf-8", errors="replace")
+        if isinstance(output, bytes)
+        else str(output)
+    )
 
     lines = output_str.strip().splitlines()[:max_results] if output_str.strip() else []
 
@@ -1626,7 +1691,23 @@ def http_request_to_odoo(
     base_url, _cookie_domain = get_env_base_url(settings, team, env_name)
 
     url = f"{base_url}{path}"
+    from oduflow.docker_ops.bounded import with_deadline
+    from oduflow.url_safety import safe_urlopen
+
     req_headers = dict(headers) if headers else {}
+    if any(
+        k.lower()
+        in {
+            "host",
+            "proxy-authorization",
+            "transfer-encoding",
+            "content-length",
+            "connection",
+            "upgrade",
+        }
+        for k in req_headers
+    ):
+        raise ValueError("The HTTP transport controls routing and framing headers.")
     if session_id:
         req_headers["Cookie"] = f"session_id={session_id}"
 
@@ -1638,29 +1719,30 @@ def http_request_to_odoo(
         extra={"env_name": env_name, "method": method, "path": path},
     )
 
-    try:
-        with urllib.request.urlopen(
-            req, timeout=30, context=public_url_ssl_context(settings)
-        ) as resp:
-            response_body = resp.read().decode("utf-8", errors="replace")
+    def request() -> dict[str, Any]:
+        response: Any
+        try:
+            response = safe_urlopen(
+                req,
+                timeout=30,
+                context=public_url_ssl_context(settings),
+                trusted_origin=True,
+            )
+        except urllib.error.HTTPError as error:
+            response = error
+        with response:
             return {
-                "status_code": resp.status,
-                "headers": dict(resp.headers),
-                "body": response_body[:100_000],
+                "status_code": response.status,
+                "headers": dict(response.headers),
+                "body": response.read(400_000).decode("utf-8", errors="replace")[
+                    :100_000
+                ],
             }
-    except urllib.error.HTTPError as e:
-        response_body = e.read().decode("utf-8", errors="replace")
-        return {
-            "status_code": e.code,
-            "headers": dict(e.headers),
-            "body": response_body[:100_000],
-        }
-    except urllib.error.URLError as e:
-        return {
-            "status_code": 0,
-            "headers": {},
-            "body": f"Connection failed: {e.reason}",
-        }
+
+    try:
+        return with_deadline(request, 30)
+    except (OSError, urllib.error.URLError) as exc:
+        return {"status_code": 0, "headers": {}, "body": f"Connection failed: {exc}"}
 
 
 # -- Translations (i18n) --
@@ -1850,11 +1932,11 @@ def _export_po(
         "Exporting translations",
         extra={"module_name": module, "lang": lang or "template"},
     )
-    export_code, export_output = container.exec_run(cmd, **kwargs)
+    export_code, export_output = execute(container, cmd, **kwargs)
     try:
         if export_code != 0:
             raise ExternalCommandError(label, export_code, _decode(export_output))
-        size_code, size_out = container.exec_run(["stat", "-c", "%s", path])
+        size_code, size_out = execute(container, ["stat", "-c", "%s", path])
         if size_code != 0:
             raise ExternalCommandError(
                 "stat exported catalogue", size_code, _decode(size_out)
@@ -1867,14 +1949,14 @@ def _export_po(
                 f"Exported catalogue is {size} bytes, above the "
                 f"{_PO_EXPORT_LIMIT} byte limit.",
             )
-        read_code, blob = container.exec_run(["cat", path])
+        read_code, blob = execute(container, ["cat", path])
         if read_code != 0:
             raise ExternalCommandError(
                 "read exported catalogue", read_code, _decode(blob)
             )
         return _decode(blob)
     finally:
-        container.exec_run(["rm", "-f", *artifacts])
+        execute(container, ["rm", "-f", *artifacts])
 
 
 def _find_module_dir(container: Any, module: str) -> str:
@@ -1883,7 +1965,8 @@ def _find_module_dir(container: Any, module: str) -> str:
     Only the ``/mnt`` addons mounts are searched: core Odoo modules live in the
     image and have nothing we could usefully write back to.
     """
-    _code, output = container.exec_run(
+    _code, output = execute(
+        container,
         [
             "find",
             "/mnt",
@@ -1895,7 +1978,7 @@ def _find_module_dir(container: Any, module: str) -> str:
             "__manifest__.py",
             "-path",
             f"*/{module}/__manifest__.py",
-        ]
+        ],
     )
     marker = f"/{module}/__manifest__.py"
     for line in _decode(output).splitlines():
@@ -1907,11 +1990,11 @@ def _find_module_dir(container: Any, module: str) -> str:
 
 def _read_translation_catalog(container: Any, path: str) -> str | None:
     """Read one bounded PO/POT file, returning ``None`` only when absent."""
-    exists_code, _ = container.exec_run(["test", "-f", path])
+    exists_code, _ = execute(container, ["test", "-f", path])
     if exists_code != 0:
         return None
 
-    size_code, size_out = container.exec_run(["stat", "-c", "%s", path])
+    size_code, size_out = execute(container, ["stat", "-c", "%s", path])
     if size_code != 0:
         raise ExternalCommandError(
             "stat translation catalogue", size_code, _decode(size_out)
@@ -1929,7 +2012,7 @@ def _read_translation_catalog(container: Any, path: str) -> str | None:
             f"Catalogue is {size} bytes, above the {_PO_EXPORT_LIMIT} byte limit.",
         )
 
-    read_code, output = container.exec_run(["cat", path])
+    read_code, output = execute(container, ["cat", path])
     if read_code != 0:
         raise ExternalCommandError(
             "read translation catalogue", read_code, _decode(output)

@@ -377,10 +377,12 @@ class TestResourceLevelRefusal:
             container.stop.assert_not_called()
             container.remove.assert_not_called()
         db_name = get_db_name(env_name, team.team_id)
-        sql.assert_called_once_with(
+        sql.assert_called_with(
             client, settings, f'DROP DATABASE IF EXISTS "{db_name}" WITH (FORCE);'
         )
-        drop_role.assert_called_once()
+        if operation == "delete":
+            assert "pg_tablespace" in sql.call_args_list[0].args[2]
+        drop_role.assert_not_called()  # No scoped role on record.
         unmount.assert_called_once_with(env_name, team)
         assert not os.path.exists(workspace)
 

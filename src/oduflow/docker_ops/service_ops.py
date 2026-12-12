@@ -6,18 +6,21 @@ import logging
 import os
 import posixpath
 import re
+import uuid
 from typing import Any
 
 import docker
 from oduflow import secret_store
 from oduflow.docker_ops import service_presets, volume_ops
-from oduflow.docker_ops.build_ops import STAGING_REPOSITORY_PREFIX, staging_repository
+from oduflow.docker_ops.build_ops import STAGING_REPOSITORY_PREFIX
 from oduflow.docker_ops.client import (
     container_env,
     docker_error_detail,
     docker_operation_error,
     get_client,
 )
+from oduflow.docker_ops.image_policy import resolve_image
+from oduflow.docker_ops.stats import default_env_limits
 from oduflow.domains import (
     assert_public_hostname_free,
     service_hostname,
@@ -118,49 +121,6 @@ def _raise_service_start_error(
     raise docker_operation_error(f"start service '{name}'", exc) from exc
 
 
-def _pull_service_image(client: Any, image: str, team: TeamSettings) -> Any:
-    """Resolve a service image and expose only safe, actionable failures.
-
-    Registry images are pulled. A staging image produced by
-    ``start_image_build`` (``oduflow-build/team-<id>:<build-id>``) exists only
-    in the local daemon, so it is looked up there instead — but only the
-    calling team's own staging repository: the local daemon is shared, and the
-    prefix check is what keeps one team from running another team's build.
-    """
-    if image.startswith(STAGING_REPOSITORY_PREFIX):
-        repository = image.rsplit(":", 1)[0] if ":" in image else image
-        if repository != staging_repository(team.team_id):
-            raise NotFoundError(
-                f"Docker image '{image}' was not found or is not accessible. "
-                "Staging builds can only be used by the team that built them; "
-                "pass a build's local tag as reported by get_image_build."
-            )
-        try:
-            return client.images.get(image)
-        except docker.errors.ImageNotFound as exc:
-            raise NotFoundError(
-                f"Staging image '{image}' is not in the local Docker daemon: the "
-                "build may have failed, been cancelled, or been pruned. Check "
-                "get_image_build and run start_image_build again if needed."
-            ) from exc
-        except docker.errors.DockerException as exc:
-            raise PrerequisiteNotMetError(
-                f"Could not inspect staging image '{image}'. Check Docker connectivity."
-            ) from exc
-    try:
-        return client.images.pull(image)
-    except docker.errors.NotFound as exc:
-        raise NotFoundError(
-            f"Docker image '{image}' was not found or is not accessible. "
-            "Check the image name, tag, and registry permissions."
-        ) from exc
-    except docker.errors.DockerException as exc:
-        raise PrerequisiteNotMetError(
-            f"Could not pull Docker image '{image}'. Check Docker connectivity, "
-            "registry availability, and registry credentials."
-        ) from exc
-
-
 def normalize_http_routes(
     routes: list[dict[str, object]] | None,
 ) -> list[dict[str, object]] | None:
@@ -223,6 +183,29 @@ def normalize_http_routes(
             raise ValueError(f"Route '{path}' strip_prefix must be true or false.")
         normalized.append({"path": path, "port": port, "strip_prefix": raw_strip})
     return normalized
+
+
+def _check_service_permissions(
+    settings: Settings,
+    team: TeamSettings,
+    port: int | None,
+    host_mode: bool,
+    privileged: bool,
+    cap_add: list[str] | None,
+) -> None:
+    if (privileged or cap_add) and not team.allow_privileged_services:
+        raise PrerequisiteNotMetError(
+            "Privileged services and added capabilities require allow_privileged_services for this team."
+        )
+    if host_mode and not team.allow_host_mode:
+        raise PrerequisiteNotMetError(
+            "Host networking requires allow_host_mode for this team."
+        )
+    if settings.routing_mode == "port" and len(settings.teams) > 1 and port is not None:
+        if not team.port_range_start <= port < team.port_range_end:
+            raise ConflictError(
+                f"Service port must be in the team's range {team.port_range_start}–{team.port_range_end - 1}."
+            )
 
 
 def _validate_service_exposure(
@@ -293,7 +276,7 @@ def _resolve_service_volume_binds(
     absence.
     """
     volume_binds: dict[str, dict[str, str]] = volume_ops.resolve_volume_binds(
-        team, volumes or []
+        team, volumes or [], settings
     )
 
     if not settings.acme_enabled:
@@ -430,6 +413,7 @@ def create_service(
     container_name = get_service_container_name(name, settings.prefix, team.team_id)
     routes = normalize_http_routes(routes)
     _validate_service_exposure(settings, port, routes)
+    _check_service_permissions(settings, team, port, host_mode, privileged, cap_add)
     # A dangling secret reference must abort before any Docker resource is
     # touched. Only the container environment receives the resolved values;
     # the preset and the label below keep the references. update_service
@@ -504,15 +488,10 @@ def create_service(
         labels.update(stack_labels)
 
     is_staging = image.startswith(STAGING_REPOSITORY_PREFIX)
-    # Staging tags are local, immutable build references. Retention uses
-    # Config.Image and is excluded by the registry mutex during replacement.
-    # Registry tags can move, so pin the pull and remember its original name.
-    run_image = image
-    if _replacement_image_id and not is_staging:
-        run_image = _replacement_image_id
-        labels["oduflow.service_image"] = image
+    labels["oduflow.service_image"] = image
     run_kwargs: dict[str, Any] = {
-        "image": run_image,
+        **default_env_limits(),
+        "image": _replacement_image_id,
         "name": container_name,
         "detach": True,
         "labels": labels,
@@ -624,7 +603,7 @@ def create_service(
 
     if is_new_service and not is_staging:
         logger.info("Pulling image %s for service %s", image, name)
-        _pull_service_image(client, image, team)
+        run_kwargs["image"] = resolve_image(client, image, team)
 
     # Registry section: slot admission and the volume binds are both read here
     # and consumed by the `run` below with nothing in between. Concurrent
@@ -637,7 +616,7 @@ def create_service(
     with keyed_mutex(service_registry_key(team.team_id)):
         if is_new_service:
             if is_staging:
-                _pull_service_image(client, image, team)
+                run_kwargs["image"] = resolve_image(client, image, team)
             _assert_free_service_slot(settings, team, client)
         vol_binds = _resolve_service_volume_binds(
             settings, team, volumes, client=client
@@ -652,7 +631,12 @@ def create_service(
             # otherwise the retry this error recommends hits a name conflict.
             _remove_stale_service_container(client, settings, team, name)
             _raise_service_start_error(
-                name, port, exc, retry_with="create_service again"
+                name,
+                port,
+                exc,
+                retry_with="create_service again"
+                if is_new_service
+                else "update_service with a new port",
             )
     logger.info("Created service container %s from image %s", container_name, image)
 
@@ -1521,6 +1505,7 @@ def update_service(
 
     _validate_service_exposure(settings, port, routes)
 
+    _check_service_permissions(settings, team, port, is_host_mode, privileged, cap_add)
     # Validate the candidate hostname before any destructive action.
     # Resolve it again under the registry lock after the image pull, then
     # hand the checked name to create_service with the reserved slot.
@@ -1559,8 +1544,7 @@ def update_service(
 
     # Pull the latest image
     logger.info("Pulling latest image %s for service %s", target_image, name)
-    new_image_obj = _pull_service_image(client, target_image, team)
-    new_digest = new_image_obj.id
+    new_digest = resolve_image(client, target_image, team)
     image_updated = old_digest != new_digest
 
     needs_recreate = image_updated or config_changed
@@ -1609,7 +1593,7 @@ def update_service(
             # Retention may have run since the initial lookup. Fail before
             # removing the old container if the target is already gone, then
             # hold off pruning until create_service has installed its user.
-            _pull_service_image(client, target_image, team)
+            new_digest = resolve_image(client, target_image, team)
         # A long pull may have let a new route or volume deletion race us.
         if settings.routing_mode == "traefik":
             hostname = _validated_service_hostname(
@@ -1618,31 +1602,46 @@ def update_service(
         _resolve_service_volume_binds(
             settings, team, old_volumes or None, client=client
         )
-        # Stop and remove the old container
+        # Keep the original container and anonymous volumes until its
+        # replacement starts. A failed Docker create can then be undone.
+        was_running = container.status == "running"
         container.stop(**stop_kwargs(container))
-        container.remove(v=True)
-        logger.info("Removed old container %s for update", container_name)
+        renamed = False
+        try:
+            container.rename(container_name + "-previous-" + uuid.uuid4().hex)
+            renamed = True
+            result = create_service(
+                settings,
+                team,
+                name=name,
+                image=target_image,
+                port=port,
+                hostname=hostname,
+                env_vars=env_vars or None,
+                host_mode=is_host_mode,
+                volumes=old_volumes or None,
+                cap_add=cap_add,
+                privileged=privileged,
+                routes=routes,
+                command=command or None,
+                runtime=runtime,
+                stack_labels=effective_stack_labels,
+                _resolved_env=resolved_env,
+                _replacement_image_id=new_digest,
+            )
 
-        # Re-create with the (possibly overridden) settings
-        result = create_service(
-            settings,
-            team,
-            name=name,
-            image=target_image,
-            port=port,
-            hostname=hostname,
-            env_vars=env_vars or None,
-            host_mode=is_host_mode,
-            volumes=old_volumes or None,
-            cap_add=cap_add,
-            privileged=privileged,
-            routes=routes,
-            command=command or None,
-            runtime=runtime,
-            stack_labels=effective_stack_labels,
-            _resolved_env=resolved_env,
-            _replacement_image_id=new_digest,
-        )
+        except Exception:
+            if renamed:
+                container.rename(container_name)
+            if was_running:
+                container.start()
+            raise
+        try:
+            container.remove(v=True)
+        except docker.errors.APIError:
+            logger.exception(
+                "Could not remove the previous container for service %s", name
+            )
 
     result["image_updated"] = image_updated
     result["config_updated"] = config_changed
@@ -1658,8 +1657,10 @@ def get_service_logs(
 ) -> str:
     container = find_service_container(get_client(), settings, team, name)
 
-    output = container.logs(tail=lines, timestamps=True)
-    text: str = output.decode("utf-8")
+    from oduflow.docker_ops.bounded import logs
+
+    output = logs(container, tail=max(1, min(lines, 10000)), timestamps=True)
+    text: str = output.decode("utf-8", errors="replace")
     return text
 
 
@@ -1675,9 +1676,8 @@ def run_command_in_service(
 
     Same shell semantics as :func:`odoo_ops.run_command_in_environment`: by
     default the command runs through ``sh -c`` so pipes and redirections work;
-    ``shell=False`` execs the argv directly. Service images are minimal but all
-    ship a POSIX ``sh``; on one that genuinely has none (scratch/distroless),
-    use ``shell=False``.
+    ``shell=False`` passes argv directly. Both modes use the image's
+    ``timeout -k`` to terminate the process after the one-hour limit.
     """
     container = find_service_container(get_client(), settings, team, name)
 
@@ -1685,10 +1685,19 @@ def run_command_in_service(
         "Executing command in service",
         extra={"service": name, "command": command, "user": user, "shell": shell},
     )
-    exit_code, output = container.exec_run(
-        ["sh", "-c", command] if shell else command, user=user
+    import shlex
+
+    from oduflow.docker_ops.bounded import execute
+
+    argv = ["sh", "-c", command] if shell else shlex.split(command)
+    exit_code, output = execute(
+        container, ["timeout", "-k", "5", "3600", *argv], user=user, seconds=3610
     )
-    output_str = output.decode("utf-8") if isinstance(output, bytes) else str(output)
+    output_str = (
+        output.decode("utf-8", errors="replace")
+        if isinstance(output, bytes)
+        else str(output)
+    )
 
     return {
         "exit_code": exit_code,

@@ -3,7 +3,7 @@
 **Status:** Adopted
 **Type:** Architecture / MCP capability
 **First introduced:** scoped single-environment MCP access (this change)
-**Key code today:** `scoped_access.py` (`ScopedEnvASGI`, `ScopedAccessMiddleware`, `OduflowTokenVerifier`, allowlist), `env_tokens.py` (per-env token generation + resolution), `oauth_provider.py` (team OAuth clients plus env-token Bearer verification), `server.py` (`_build_auth`, `_start_http` wiring), `docker_ops/env_ops.py` (`oduflow.mcp_token` label, `get_env_token`), `web_ui.py` + `templates/dashboard.html` (MCP Access modal)
+**Key code today:** `scoped_access.py` (`ScopedEnvASGI`, `ScopedAccessMiddleware`, `OduflowTokenVerifier`, allowlist), `env_tokens.py` (per-env token generation + resolution), `oauth_provider.py` (team OAuth clients plus env-token Bearer verification), `server.py` (`_build_auth`, `_start_http` wiring), `docker_ops/env_ops.py` (`get_env_token`), `web_ui.py` + `templates/dashboard.html` (MCP Access modal)
 
 ## Context
 
@@ -94,6 +94,8 @@ not merely pointed at a narrower endpoint.
   container label into the per-team `mcp_tokens.json` registry, keyed by
   environment name, so it survives recreate and rename; resolution reads the
   registries instead of scanning Docker ([[0080-stable-environment-identity-across-recreate]]).
+
+Only migration 0012 reads the legacy label. Runtime resolution uses the registry.
 
 ## History
 

@@ -112,19 +112,29 @@ def _save_file(path: str, data: StoreData) -> None:
         raise
 
 
-def _prune_expired(data: StoreData, now: float) -> bool:
-    """Drop expired access records, preserving their refresh-token partners.
+# A rotation mints a fresh pair, so the timestamp is the last use of the
+# refresh grant. Upgrade existing records with one full grace period.
+_REFRESH_IDLE = 90 * 24 * 60 * 60
 
-    Refresh tokens do not expire with their access partners: they remain valid
-    so they can rotate an expired (or otherwise missing) access token into a new
-    pair. Pair deletion is reserved for explicit revocation and rotation.
-    Returns whether anything was removed.
+
+def _prune_expired(data: StoreData, now: float) -> bool:
+    """Expire access and refresh records on their independent schedules.
+
+    A refresh token may still rotate a pair after its access partner expired.
+    Returns whether the durable file needs an update, including migrations.
     """
     removed = False
     for token, rec in list(data["access"].items()):
         expires_at = rec.get("expires_at")
         if expires_at is not None and expires_at < now:
             del data["access"][token]
+            removed = True
+    for token, rec in list(data["refresh"].items()):
+        if "expires_at" not in rec:
+            rec["expires_at"] = now + _REFRESH_IDLE
+            removed = True
+        elif rec["expires_at"] <= now:
+            del data["refresh"][token]
             removed = True
     return removed
 
@@ -150,7 +160,7 @@ class OAuthTokenStore:
     # -- cache management --
 
     def _reload(self) -> None:
-        """Refresh the cache from disk, pruning expired access tokens."""
+        """Refresh the cache from disk, pruning expired tokens."""
         with _file_lock(self._path):
             data = _load_file(self._path)
             if _prune_expired(data, time.time()):
@@ -201,7 +211,12 @@ class OAuthTokenStore:
             self._maybe_reload()
             with self._cache_lock:
                 rec = self._refresh.get(token)
-        return dict(rec) if rec is not None else None
+        if rec is None:
+            return None
+        if rec["expires_at"] <= time.time():
+            self._reload()
+            return None
+        return dict(rec)
 
     # -- writes --
 
@@ -224,6 +239,7 @@ class OAuthTokenStore:
                 "client_id": client_id,
                 "scopes": list(scopes),
                 "access": access,
+                "expires_at": time.time() + _REFRESH_IDLE,
             }
             _save_file(self._path, data)
             self._set_cache(data)
@@ -239,6 +255,8 @@ class OAuthTokenStore:
         expires_at = int(time.time()) + self._access_ttl
         with _file_lock(self._path):
             data = _load_file(self._path)
+            if _prune_expired(data, time.time()):
+                _save_file(self._path, data)
             old = data["refresh"].get(old_refresh)
             if old is None:
                 self._set_cache(data)
@@ -250,7 +268,6 @@ class OAuthTokenStore:
             old_access = old.get("access")
             if old_access:
                 data["access"].pop(old_access, None)
-            _prune_expired(data, time.time())
             data["access"][access] = {
                 "client_id": client_id,
                 "scopes": scopes,
@@ -261,6 +278,7 @@ class OAuthTokenStore:
                 "client_id": client_id,
                 "scopes": scopes,
                 "access": access,
+                "expires_at": time.time() + _REFRESH_IDLE,
             }
             _save_file(self._path, data)
             self._set_cache(data)

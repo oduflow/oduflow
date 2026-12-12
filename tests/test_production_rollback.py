@@ -101,6 +101,67 @@ def _run_update(settings, team, pull_result, healthy_sequence, container):
     return result, health
 
 
+def test_extra_checkout_prefers_branch_to_tag_and_keeps_non_ascii_names(
+    team, prod_repo, tmp_path
+):
+    from pathlib import Path
+
+    from oduflow import extra_addons, git_ops
+
+    repo, old_head, new_head = prod_repo
+    _git(repo, "tag", "main", old_head)
+    bare = Path(team.shared_repos_dir, "common")
+    bare.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        ["git", "clone", "--bare", repo, str(bare)], check=True, capture_output=True
+    )
+    worktree = str(tmp_path / "worktree")
+    with patch.object(extra_addons, "fetch_extra_repo"):
+        extra_addons.create_worktree(team, "common", "main", worktree)
+        assert rev_parse(worktree) == new_head
+        path = "документы\nреестр.csv"
+        Path(repo, path).write_text("v3")
+        _git(repo, "add", ".")
+        _git(repo, "commit", "-qm", "c3")
+        _git(str(bare), "fetch", "origin", "refs/heads/main:refs/heads/main")
+        base, names = extra_addons.pull_extra_worktree(team, "common", "main", worktree)
+    assert base == new_head
+    assert names == [path]
+    assert git_ops.diff_names(repo, new_head) == [path]
+    moved = str(tmp_path / "moved")
+    extra_addons.move_worktree(team, "common", worktree, moved)
+    assert rev_parse(moved) == rev_parse(repo)
+
+
+def test_stopped_production_does_not_deploy(settings, team, prod_repo):
+    container = _container()
+    container.status = "exited"
+    result, health = _run_update(settings, team, {}, [], container)
+    assert result["action"] == "none"
+    health.assert_not_called()
+    container.restart.assert_not_called()
+    container.start.assert_not_called()
+
+
+def test_fetch_failure_keeps_running_production(settings, team, prod_repo):
+    container = _container()
+    with (
+        patch.object(production_ops, "get_client"),
+        patch.object(production_ops, "_require_container", return_value=container),
+        patch(
+            "oduflow.docker_ops.env_ops.pull_environment",
+            side_effect=RuntimeError("fetch failed"),
+        ),
+        patch.object(production_ops, "wait_production_healthy", return_value=True),
+        pytest.raises(RuntimeError, match="fetch failed"),
+    ):
+        production_ops.update_production(settings, team, "erp")
+    container.restart.assert_not_called()
+    container.stop.assert_not_called()
+    assert production_ops.read_deploys(team, "erp")[-1]["status"] == "error"
+    assert not production_registry.get_production(team, "erp")["unhealthy"]
+
+
 class TestUpdateSuccess:
     def test_successful_deploy_recorded(self, settings, team, prod_repo):
         repo_path, old_head, new_head = prod_repo
@@ -356,10 +417,12 @@ class TestFailureDiagnostics:
             patch.object(production_ops, "wait_production_healthy", return_value=True),
             patch.object(production_ops, "reapply_prod_odoo_conf", return_value=True),
         ):
-            production_ops.update_production(settings, team, "erp")
+            with pytest.raises(RuntimeError, match="preflight query failed"):
+                production_ops.update_production(settings, team, "erp")
         deploy = production_ops.read_deploys(team, "erp")[-1]
         assert deploy["failed_step"] == "exception"
-        assert deploy["error"].endswith("Cause: RuntimeError: preflight query failed")
+        assert deploy["status"] == "error"
+        assert deploy["error"] == "preflight query failed"
 
     def test_unexpected_exception_records_diagnostics(self, settings, team, prod_repo):
         # The outer BaseException handler: the record is the only evidence

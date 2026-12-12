@@ -400,6 +400,23 @@ class TestSourceClient:
 
         assert calls["kwargs"]["aws_access_key_id"] == "bk"
 
+    def test_matching_bucket_uses_no_backup_credentials_in_multi_team_mode(
+        self, monkeypatch, tmp_path
+    ):
+        from botocore import UNSIGNED
+
+        backup = BackupSettings(bucket="bucket", access_key="bk", secret_key="bs")
+        _team, settings = _team_and_settings(tmp_path, backup=backup)
+        settings.teams["2"] = TeamSettings(
+            team_id="2", data_dir=str(tmp_path / "team_2")
+        )
+        calls = self._capture_boto3(monkeypatch)
+        template_import._make_source_client(
+            settings, "bucket", endpoint="", access_key="", secret_key="", region=""
+        )
+        assert "aws_access_key_id" not in calls["kwargs"]
+        assert calls["kwargs"]["config"].signature_version is UNSIGNED
+
     def test_anonymous_for_foreign_bucket(self, monkeypatch, tmp_path):
         from botocore import UNSIGNED
 

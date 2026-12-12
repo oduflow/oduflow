@@ -21,7 +21,7 @@ class TestStore:
     def test_returns_an_entry_describing_the_output(self):
         entry = OutputCache().store("a\nb\nc", "run_odoo_tests", "-m sale")
 
-        assert entry.lines == ["a", "b", "c"]
+        assert list(entry.lines) == ["a", "b", "c"]
         assert entry.total_lines == 3
         assert entry.total_chars == 5
         assert entry.source_tool == "run_odoo_tests"
@@ -68,7 +68,7 @@ class TestStore:
     def test_empty_output_is_storable(self):
         entry = OutputCache().store("", "t", "")
 
-        assert entry.lines == []
+        assert list(entry.lines) == []
         assert entry.total_lines == 0
 
 
@@ -208,3 +208,12 @@ def test_cli_cache_expires_and_evicts_across_invocations(monkeypatch, tmp_path):
     assert reader.get(second.output_id) == second
     now += 1
     assert reader.get(third.output_id) is None
+
+
+def test_compact_line_index_matches_splitlines():
+    text = "one\r\n\n\v\t\x1e\r\x85second\u2028third\u2029last\n\n"
+    entry = OutputCache().store(text, "logs", "")
+    assert list(entry.lines) == text.splitlines()
+    assert entry.lines[-1] == ""
+    assert entry.lines[::-2] == text.splitlines()[::-2]
+    assert entry.lines.text is text

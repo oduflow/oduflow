@@ -77,7 +77,7 @@ def _still_eligible(
         return False
     # A user may have finished an operation between the sweep and this lock.
     # The unchanged record already passed the threshold at sweep start.
-    return activity.get_all(team).get(name) == record
+    return activity.get_all(team).get(name.replace("/", "-")) == record
 
 
 def _auto_stop(
@@ -94,10 +94,13 @@ def _auto_stop(
     except BusyError:
         return  # an operation is in flight; it counts as activity anyway
     try:
-        if not _still_eligible(settings, team, env, record, running=True):
-            return
-        env_ops.stop_environment(settings, team, env_name)
-        activity.mark_stopped(team, env_name, by="auto")
+        from oduflow.locking import env_wake_key, keyed_mutex
+
+        with keyed_mutex(env_wake_key(team.team_id, env_name)):
+            if not _still_eligible(settings, team, env, record, running=True):
+                return
+            env_ops.stop_environment(settings, team, env_name)
+            activity.mark_stopped(team, env_name, by="auto")
         logger.info(
             "Auto-stopped environment '%s' of team %s (idle longer than %dh)",
             env_name,
@@ -109,7 +112,7 @@ def _auto_stop(
     except Exception:
         logger.warning("Auto-stop of '%s' failed", env_name, exc_info=True)
     finally:
-        locks.release_env(env_name)
+        locks.release_env(env_name, team.team_id)
 
 
 def _auto_delete(
@@ -125,9 +128,12 @@ def _auto_delete(
     except BusyError:
         return
     try:
-        if not _still_eligible(settings, team, env, record, running=False):
-            return
-        env_ops.delete_environment(settings, team, env_name)
+        from oduflow.locking import env_wake_key, keyed_mutex
+
+        with keyed_mutex(env_wake_key(team.team_id, env_name)):
+            if not _still_eligible(settings, team, env, record, running=False):
+                return
+            env_ops.delete_environment(settings, team, env_name)
         logger.info(
             "Auto-deleted environment '%s' (stopped longer than %dh)",
             env_name,
@@ -138,7 +144,7 @@ def _auto_delete(
     except Exception:
         logger.warning("Auto-delete of '%s' failed", env_name, exc_info=True)
     finally:
-        locks.release_env(env_name)
+        locks.release_env(env_name, team.team_id)
 
 
 def _purge_deleted_productions(
@@ -189,7 +195,7 @@ def sweep(settings: Settings, locks: LockManager) -> None:
 
         for env in envs:
             env_name = env["env_name"]
-            rec = records.get(env_name, {})
+            rec = records.get(env_name.replace("/", "-"), {})
 
             if _is_running(env):
                 if rec.get("stopped_at"):

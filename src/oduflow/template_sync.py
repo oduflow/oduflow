@@ -7,6 +7,7 @@ lower layer. A successful import may reset explicitly opted-in environments.
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import logging
@@ -14,10 +15,12 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 from datetime import datetime, timezone
 from logging.handlers import RotatingFileHandler
+from os import geteuid
 from pathlib import Path
 from typing import Any
 
@@ -193,6 +196,18 @@ def cron_text(
     return header + "\n".join(lines) + "\n"
 
 
+def _cron_installed(path: Path) -> bool:
+    try:
+        info = path.lstat()
+        return (
+            stat.S_ISREG(info.st_mode)
+            and info.st_uid == 0
+            and not (info.st_mode & 0o022)
+        )
+    except FileNotFoundError:
+        return False
+
+
 def save_config(
     settings: Settings, team: TeamSettings, name: str, data: dict[str, Any]
 ) -> dict[str, Any]:
@@ -205,6 +220,8 @@ def save_config(
         raise PrerequisiteNotMetError(
             f"Cron directory does not exist: {cron.parent}. Install/enable system cron first."
         )
+    if geteuid() != 0:
+        raise PrerequisiteNotMetError("System cron requires a root-owned job file")
     # Save configuration before publishing the job; restore it if installation fails.
     previous = _read(directory / "config.json")
     atomic_write_private_json(str(directory / "config.json"), config)
@@ -245,6 +262,18 @@ def request_run(team: TeamSettings, name: str) -> None:
     atomic_write_private_text(str(directory / "pending"), _now())
 
 
+def _worker_active(directory: Path) -> bool:
+    try:
+        with (directory / "worker.lock").open("rb") as handle:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+    except FileNotFoundError:
+        pass
+    return False
+
+
 def inspect_job(settings: Settings, team: TeamSettings, name: str) -> dict[str, Any]:
     directory = job_dir(team, name)
     path = directory / "run.log"
@@ -254,24 +283,27 @@ def inspect_job(settings: Settings, team: TeamSettings, name: str) -> dict[str, 
             handle.seek(max(0, path.stat().st_size - 64000))
             log = handle.read(64000).decode("utf-8", errors="replace")
     state = _read(directory / "status.json")
-    if state.get("status") == "running":
-        probe = LockManager(os.path.join(settings.base_data_dir, ".locks"))
-        try:
-            probe.acquire_env(template_lock_key(team.team_id, name))
-        except BusyError:
-            pass
-        else:
-            probe.release_env(template_lock_key(team.team_id, name))
+    if state.get("status") == "running" and not _worker_active(directory):
+        # Re-read: the worker may have completed after our first read.
+        state = _read(directory / "status.json")
+        if state.get("status") == "running" and not _worker_active(directory):
             state = {
                 **state,
                 "status": "interrupted",
                 "error": "Worker exited without recording completion; inspect the log before retrying.",
             }
+    cron = _cron_path(settings, team, name)
+    installed = _cron_installed(cron)
     return {
         "config": _read(directory / "config.json"),
         "state": state,
         "pending": (directory / "pending").exists(),
-        "cron_installed": _cron_path(settings, team, name).exists(),
+        "cron_installed": installed,
+        "cron_error": (
+            "Cron requires a root-owned regular file without group or public write permission"
+            if not installed and os.path.lexists(cron)
+            else ""
+        ),
         "log": log,
     }
 
@@ -381,7 +413,11 @@ def run(
         logger.warning("Template '%s' is busy; queued its scheduled sync", name)
         return {"status": "deferred"}
     try:
-        return _run_locked(settings, team, name, locks, pending=pending)
+        if not directory.exists():
+            return {"status": "unconfigured"}
+        with (directory / "worker.lock").open("ab") as worker:
+            fcntl.flock(worker, fcntl.LOCK_EX)
+            return _run_locked(settings, team, name, locks, pending=pending)
     finally:
         locks.release_env(key)
 
@@ -454,6 +490,7 @@ def _publish(
     from oduflow.docker_ops.client import get_client
 
     client = get_client()
+    template_generations.retry_refresh_cleanup(client, settings, team)
     template_generations.pin_existing(client, settings, team, name)
     result = system_ops.import_template(
         settings,
@@ -503,8 +540,12 @@ def _publish(
             except Exception as exc:
                 logger.exception("Environment %s was not updated", env_name)
                 failed[env_name] = str(exc)
-    template_generations.collect(team)
+    template_generations.collect_best_effort(team)
+    pending_cleanup = [
+        p.stem for p in template_generations._cleanup_dir(team).glob("*.json")
+    ]
     return {
+        **({"cleanup_warnings": pending_cleanup} if pending_cleanup else {}),
         "status": "partial" if failed or skipped else "success",
         "snapshot": snapshot,
         "updated_envs": updated,
