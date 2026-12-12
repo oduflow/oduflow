@@ -123,6 +123,11 @@ def _target(record: dict[str, Any]) -> _Target | None:
     )
 
 
+def _current_target(team: TeamSettings, name: str) -> _Target | None:
+    record = production_registry.list_productions(team).get(name)
+    return _target(record) if record else None
+
+
 def _matching_targets(
     team: TeamSettings, payload: dict[str, Any]
 ) -> dict[str, _Target]:
@@ -189,8 +194,7 @@ def _deploy_in_background(
             expected = _pending.pop(pending_key, None)
             owns_slot = False
         try:
-            current = production_registry.list_productions(team).get(name)
-            if expected is None or not current or _target(current) != expected:
+            if expected is None or _current_target(team, name) != expected:
                 logger.info("Skipping stale webhook deploy of production '%s'", name)
                 return
             result = production_ops.update_production(
@@ -224,24 +228,26 @@ def dispatch_push(
     for name, target in sorted(_matching_targets(team, payload).items()):
         pending_key = f"{team.team_id}/{name}"
         with _guard:
-            if pending_key in _pending:
-                # A reconfiguration can change the branch while waiting.
-                # Preserve the new push even if the original one is stale.
-                _pending[pending_key] = target
+            pending = _pending.get(pending_key)
+            if pending is not None:
+                # Matching preceded the guard. On a conflict, verify which
+                # push still matches before replacing another request's work.
+                if pending != target and _current_target(team, name) == target:
+                    _pending[pending_key] = target
                 continue
+            thread = threading.Thread(
+                target=_deploy_in_background,
+                args=(settings, team, locks, name),
+                name=f"oduflow-webhook-{team.team_id}-{name}",
+                daemon=True,
+            )
+            # Other pushes can only coalesce onto a successfully started worker.
             _pending[pending_key] = target
-        thread = threading.Thread(
-            target=_deploy_in_background,
-            args=(settings, team, locks, name),
-            name=f"oduflow-webhook-{team.team_id}-{name}",
-            daemon=True,
-        )
-        try:
-            thread.start()
-        except Exception:
-            with _guard:
+            try:
+                thread.start()
+            except Exception:
                 _pending.pop(pending_key, None)
-            raise
+                raise
         queued.append(name)
     return queued
 

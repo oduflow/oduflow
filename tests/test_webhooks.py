@@ -422,6 +422,35 @@ class TestDispatchPush:
         update.assert_called_once_with(settings, team, "erp", trigger="webhook")
         assert not webhooks._pending
 
+    def test_delayed_match_cannot_overwrite_newer_target(self, settings, team):
+        locks = LockManager()
+        _prod(team, "erp")
+        old = json.loads(_push_body("https://github.com/org/erp.git", "production"))
+        old_targets = webhooks._matching_targets(team, old)
+        production_registry.update_production(team, "erp", {"branch": "new"})
+        new = json.loads(_push_body("https://github.com/org/erp.git", "new"))
+        with patch.object(webhooks.threading, "Thread") as thread:
+            assert webhooks.dispatch_push(settings, team, locks, new) == ["erp"]
+            # The older request resumes after matching but before enqueueing.
+            with patch.object(webhooks, "_matching_targets", return_value=old_targets):
+                assert webhooks.dispatch_push(settings, team, locks, old) == []
+            thread.assert_called_once()
+        with patch("oduflow.docker_ops.production_ops.update_production") as update:
+            webhooks._deploy_in_background(settings, team, locks, "erp")
+        update.assert_called_once_with(settings, team, "erp", trigger="webhook")
+        assert not webhooks._pending
+
+    def test_failed_worker_start_releases_slot_for_retry(self, settings, team):
+        locks = LockManager()
+        _prod(team, "erp")
+        push = json.loads(_push_body("https://github.com/org/erp.git", "production"))
+        with patch.object(webhooks.threading, "Thread") as thread:
+            thread.return_value.start.side_effect = [RuntimeError("busy"), None]
+            with pytest.raises(RuntimeError, match="busy"):
+                webhooks.dispatch_push(settings, team, locks, push)
+            assert not webhooks._pending
+            assert webhooks.dispatch_push(settings, team, locks, push) == ["erp"]
+
     def test_nothing_matching_queues_nothing(self, settings, team):
         with patch.object(webhooks, "_deploy_in_background") as worker:
             queued = webhooks.dispatch_push(

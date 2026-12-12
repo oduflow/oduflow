@@ -626,8 +626,35 @@ marker = ".oduflow-tracked-ignored"
 if os.path.lexists(os.path.join(root, marker)):
     sys.exit("Reserved import filename already exists: " + marker)
 
+tracked = bytearray()
+
+def add_checkout(archive, directory, git, prefix=""):
+    def files(*flags):
+        names = subprocess.check_output(git + ["ls-files", "-z", "--exclude-standard", *flags])
+        return {os.fsdecode(name).rstrip("/") for name in names.split(b"\0") if name}
+
+    include = files("--cached", "--others")
+    # A submodule becomes an ordinary directory in the seeded repository.
+    # Parent ignore rules can then match any of its previously tracked files.
+    restore = files("--cached") if prefix else files("--cached", "--ignored")
+    for name in sorted(include):
+        path = os.path.join(directory, name)
+        if ".git" in name.split("/") or os.path.realpath(path) != path:
+            continue
+        relative = prefix + name
+        if os.path.isdir(path):
+            # Git lists an initialized submodule as one directory entry.
+            # Let its own index and excludes select its working copy files.
+            metadata = os.path.join(path, ".git")
+            if os.path.lexists(metadata) and not os.path.islink(metadata):
+                add_checkout(archive, path, ["git", "-C", path], relative + "/")
+        elif os.path.isfile(path):
+            archive.add(path, arcname=base + "/" + relative, recursive=False)
+            if name in restore:
+                tracked.extend(os.fsencode(relative) + b"\0")
+
 git = ["git", "-C", root]
-with tempfile.TemporaryDirectory() as empty:
+with tempfile.TemporaryDirectory() as empty, tarfile.open(sys.argv[2], "w") as archive:
     probe = subprocess.run(git + ["rev-parse", "--show-toplevel"], capture_output=True,
                            env=dict(os.environ, LC_ALL="C"))
     if probe.returncode:
@@ -638,22 +665,8 @@ with tempfile.TemporaryDirectory() as empty:
         # A plain directory has no tracked files, but still honor .gitignore.
         subprocess.run(["git", "init", "-q", "--bare", empty], check=True)
         git += ["--git-dir=" + empty, "--work-tree=" + root]
-    def files(*flags):
-        names = subprocess.check_output(git + ["ls-files", "-z", "--exclude-standard", *flags])
-        return {os.fsdecode(name) for name in names.split(b"\0") if name}
-    include = files("--cached", "--others")
-    ignored = files("--cached", "--ignored")
-
-tracked = bytearray()
-with tarfile.open(sys.argv[2], "w") as archive:
     archive.add(root, arcname=base, recursive=False)
-    for name in sorted(include):
-        path = os.path.join(root, name)
-        if ".git" in name.split("/") or os.path.realpath(path) != path or not os.path.isfile(path):
-            continue
-        archive.add(path, arcname=base + "/" + name, recursive=False)
-        if name in ignored:
-            tracked.extend(os.fsencode(name) + b"\0")
+    add_checkout(archive, root, git)
     if tracked:
         info = tarfile.TarInfo(base + "/" + marker)
         info.size = len(tracked)

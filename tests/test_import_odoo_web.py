@@ -16,9 +16,11 @@ import pytest
 from starlette.applications import Starlette
 from starlette.testclient import TestClient
 from test_import_odoo_script import (
+    _add_submodule,
     _addons_path,
     _calls,
     _git,
+    _git_repo,
     _home,
     _pinned_https_submodule,
     _run,
@@ -83,6 +85,44 @@ def _stage_shell_uploads(client, hdr, run_dir):
 
 def _addon_progress(client, hdr):
     return client.get("/api/templates/import/status", headers=hdr).json()["progress"]
+
+
+def test_local_upload_preserves_nested_submodules_and_their_ignores(tmp_path):
+    client, settings, team = _client(tmp_path)
+    token, _ = _mint(client)
+    hdr = {"Authorization": f"Bearer {token}"}
+    staging = _stage_database(team)
+    home = _home(tmp_path, with_filestore=False)
+    checkout = _git_repo(home / "src/enterprise", {"app/__manifest__.py": "{}"})
+    source = _git_repo(tmp_path / "lib", {"lib.py": "original"})
+    lib = _add_submodule(checkout, source, "app/vendor/lib")
+    dependency = _git_repo(tmp_path / "dependency", {"data.txt": "nested"})
+    child = _add_submodule(lib, dependency, "dep")
+    (checkout / ".gitignore").write_text("app/vendor/\n")
+    (lib / "lib.py").write_text("local edits")
+    (lib / ".gitignore").write_text(".env\n")
+    (lib / ".env").write_text("private")
+    (lib / "link").symlink_to(".env")
+    (child / ".gitignore").write_text("*.txt\n")
+    (child / "private.txt").write_text("private")
+
+    proc, urls = _run(tmp_path, home, "--without-filestore", "--with-enterprise")
+    assert proc.returncode == 0, proc.stderr
+    assert len(_uploaded(urls)) == 1
+    body = next(body for url, _, body in _calls(tmp_path) if "/addon?" in url)
+    with tarfile.open(fileobj=io.BytesIO(body)) as archive:
+        for member in archive:
+            assert ".git" not in Path(member.name).parts
+            assert Path(member.name).name not in {".env", "private.txt", "link"}
+            assert not member.issym()
+
+    _stage_shell_uploads(client, hdr, tmp_path)
+    _finalize_with_mocks(
+        settings, team, staging, addon_error_policy="strict", without_filestore=True
+    )
+    repo = Path(team.shared_repos_dir) / "enterprise"
+    assert _git(repo, "show", "18.0:app/vendor/lib/lib.py") == "local edits"
+    assert _git(repo, "show", "18.0:app/vendor/lib/dep/data.txt") == "nested"
 
 
 @pytest.mark.parametrize("old_remote", [False, True])
