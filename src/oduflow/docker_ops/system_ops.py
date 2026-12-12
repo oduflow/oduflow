@@ -1213,7 +1213,11 @@ def disable_event_triggers(
 
 
 def get_team_db_usage_bytes(
-    client: DockerClient, settings: Settings, team: TeamSettings
+    client: DockerClient,
+    settings: Settings,
+    team: TeamSettings,
+    *,
+    excluding_database: str | None = None,
 ) -> int:
     """Combined on-disk size of the team's PostgreSQL databases (environments,
     templates, and auxiliary-service databases).
@@ -1250,6 +1254,8 @@ def get_team_db_usage_bytes(
     total = 0
     for line in rows.splitlines():
         name, _, rest = line.partition("|")
+        if name == excluding_database:
+            continue
         size, _, placement = rest.partition("|")
         if not size.strip().isdigit():
             continue
@@ -1266,6 +1272,8 @@ def check_db_quota(
     settings: Settings,
     team: TeamSettings,
     estimated_new_db_bytes: int = 0,
+    *,
+    replacing_database: str | None = None,
 ) -> None:
     """Raise if the team's PostgreSQL usage is at or over its ``db_quota_gb``.
 
@@ -1275,11 +1283,14 @@ def check_db_quota(
     the quota. ``estimated_new_db_bytes`` (the predicted size of the database
     about to be created) makes the check predictive: a clone that would land
     over the quota is refused before CREATE DATABASE starts, not after it
-    fails halfway.
+    fails halfway. For a destructive recreate, omit only the exact database
+    that teardown will drop, matching the subsequent create-time check.
     """
     if team.db_quota_gb <= 0:
         return
-    used = get_team_db_usage_bytes(client, settings, team)
+    used = get_team_db_usage_bytes(
+        client, settings, team, excluding_database=replacing_database
+    )
     quota = team.db_quota_gb * 1024**3
     projected = used + max(estimated_new_db_bytes, 0)
     if projected >= quota:

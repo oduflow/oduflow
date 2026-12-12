@@ -295,6 +295,7 @@ def test_recreate_builds_a_legacy_environment_from_its_labels_alone(tmp_path):
         patch("oduflow.docker_ops.client.get_client", return_value=client),
         patch.object(system_ops, "estimate_new_db_bytes", return_value=0),
         patch.object(system_ops, "check_disk_space"),
+        patch.object(system_ops, "check_db_quota"),
         patch.object(env_ops, "_ensure_system_ready"),
         patch.object(env_ops, "delete_environment") as delete,
         patch.object(env_ops, "create_environment", return_value={}) as create,

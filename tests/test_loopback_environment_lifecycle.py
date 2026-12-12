@@ -42,6 +42,7 @@ def lifecycle(tmp_path, monkeypatch):
     for module, name in (
         (system_ops, "estimate_new_db_bytes"),
         (system_ops, "check_disk_space"),
+        (system_ops, "check_db_quota"),
         (env_ops, "_ensure_system_ready"),
         (env_ops, "_create_pg_role"),
         (env_ops, "_reapply_odoo_conf"),
@@ -79,6 +80,22 @@ def assert_untouched(old):
     old.stop.assert_not_called()
     old.remove.assert_not_called()
     env_ops.delete_environment.assert_not_called()
+
+
+def test_switch_to_port_routing_refreshes_only_managed_links(lifecycle):
+    from dataclasses import replace
+
+    settings, team, old, client = lifecycle
+    old.labels.update(env_ops.build_env_traefik_labels(settings, team, "main"))
+    old.attrs["HostConfig"]["PortBindings"] = {
+        "8069/tcp": [{"HostIp": "127.0.0.1", "HostPort": str(FIRST)}]
+    }
+    settings = replace(settings, routing_mode="port")
+    result = run_lifecycle((settings, team, old, client), "update")
+    assert result["url"] == f"http://dev.example.com:{FIRST}"
+    env_ops._set_canonical_web_url.assert_called_once_with(
+        client, settings, "oduflow_1_main", "scope", result["url"], managed_only=True
+    )
 
 
 @pytest.mark.parametrize("operation", ["update", "recreate"])
@@ -267,4 +284,18 @@ def test_startup_bind_race_restores_public_route_and_rolls_back_reservation(life
     assert result["url"] == "https://main.dev.example.com"
     assert "local_url" not in result
     assert "became unavailable during startup" in result["output"]
+    assert port_registry.get_port(team.port_registry_path, "main") is None
+
+
+def test_failed_removal_prevents_rename(lifecycle, monkeypatch):
+    _, team, old, client = lifecycle
+    monkeypatch.setattr(env_ops, "check_rename_target", Mock())
+    move = Mock()
+    monkeypatch.setattr(env_ops, "_relocate_environment_state", move)
+    old.remove.side_effect = docker.errors.APIError("busy")
+    with pytest.raises(FlowError, match="Could not remove the old container"):
+        run_lifecycle(lifecycle, "update", rename_to="next")
+    assert old.remove.call_count == 2
+    move.assert_not_called()
+    client.containers.run.assert_not_called()
     assert port_registry.get_port(team.port_registry_path, "main") is None

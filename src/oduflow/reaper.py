@@ -32,6 +32,7 @@ A team may override the idle threshold (``0`` disables it for that team)::
 from __future__ import annotations
 
 import logging
+import re
 import threading
 import time
 from collections.abc import Callable
@@ -50,6 +51,27 @@ SWEEP_INTERVAL_SECONDS = 300
 
 def _is_running(env: dict[str, Any]) -> bool:
     return any(c.get("status") == "running" for c in env.get("containers", []))
+
+
+def _finished_before(env: dict[str, Any], cutoff: float) -> bool:
+    """A restart and stop between sweeps can leave an older activity record."""
+    for container in env.get("containers", []):
+        if "finished" not in container:
+            continue
+        value = container["finished"]
+        if not isinstance(value, str) or value.startswith("0001-01-01T"):
+            return False
+        # Docker emits RFC3339Nano. Python 3.10 needs a numeric UTC offset
+        # and either three or six fractional digits for fromisoformat().
+        normalized = re.sub(
+            r"\.(\d+)",
+            lambda match: "." + match[1][:6].ljust(6, "0"),
+            value.replace("Z", "+00:00"),
+        )
+        finished = activity.parse_ts(normalized)
+        if finished is None or finished >= cutoff:
+            return False
+    return True
 
 
 def _still_eligible(
@@ -224,6 +246,7 @@ def sweep(settings: Settings, locks: LockManager) -> None:
                     delete_after > 0
                     and not env.get("protected")
                     and now - stopped > delete_after
+                    and _finished_before(env, now - delete_after)
                 ):
                     _auto_delete(settings, team, locks, env, rec)
 

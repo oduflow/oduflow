@@ -86,3 +86,21 @@ def test_zero_disables_without_querying():
     with patch("oduflow.docker_ops.system_ops._exec_sql") as exec_sql:
         check_db_quota(None, Settings(), _team(quota_gb=0))
     exec_sql.assert_not_called()
+
+
+def test_recreate_subtracts_only_the_db_being_replaced():
+    # 8 GiB used, of which 2 GiB belong to main. Replacing it with 2 fits
+    # a 9 GiB quota, but a 3 GiB replacement hits the same limit as create.
+    with (
+        patch("oduflow.docker_ops.system_ops._exec_sql", return_value=_ROWS),
+        patch(
+            "oduflow.service_database_credentials.list_names", return_value=["events"]
+        ),
+    ):
+        check_db_quota(
+            None, Settings(), _team(9), 2 * GB, replacing_database="oduflow_1_main"
+        )
+        with pytest.raises(PrerequisiteNotMetError, match="database quota exceeded"):
+            check_db_quota(
+                None, Settings(), _team(9), 3 * GB, replacing_database="oduflow_1_main"
+            )

@@ -190,6 +190,22 @@ class TestAutoDeleteThreshold:
 
         ops.delete.assert_called_once_with(settings, team, "main")
 
+    @pytest.mark.parametrize("finished", [None, "", "invalid", "0001-01-01T00:00:00Z"])
+    def test_an_unknown_docker_stop_cannot_confirm_deletion(
+        self, settings, team, ops, finished
+    ):
+        env = _env(running=False)
+        env["containers"][0]["finished"] = finished
+        ops.list.return_value = [env]
+        activity._save(
+            activity.activity_path(team),
+            {"main": {"stopped_at": _iso(1000 * 3600)}},
+        )
+
+        reaper.sweep(settings, LockManager())
+
+        ops.delete.assert_not_called()
+
     def test_exactly_at_the_threshold_is_left_alone(self, settings, team, ops):
         ops.list.return_value = [_env(running=False)]
         activity._save(
@@ -455,6 +471,32 @@ class TestThresholdIsStrict:
 
         ops.delete.assert_called_once()
 
+    def test_restart_and_stop_between_sweeps_restarts_delete_clock(
+        self, settings, team, ops, frozen, monkeypatch
+    ):
+        old_stop = self._at(1000 * 3600, frozen)
+        activity._save(
+            activity.activity_path(team),
+            {"main": {"stopped_at": old_stop, "stopped_by": "auto"}},
+        )
+        env = _env(running=False)
+        env["containers"][0]["finished"] = old_stop
+        # A second container was restarted and stopped outside Oduflow.
+        latest = self._at(60, frozen).replace("+00:00", ".123456789Z")
+        env["containers"].append({"status": "exited", "finished": latest})
+        ops.list.return_value = [env]
+        locks = LockManager()
+
+        reaper.sweep(settings, locks)
+        ops.delete.assert_not_called()
+        deadline = frozen - 60 + 72 * 3600
+        monkeypatch.setattr(reaper.time, "time", lambda: deadline)
+        reaper.sweep(settings, locks)
+        ops.delete.assert_not_called()
+        monkeypatch.setattr(reaper.time, "time", lambda: deadline + 1)
+        reaper.sweep(settings, locks)
+        ops.delete.assert_called_once_with(settings, team, "main")
+
 
 class TestProdPurge:
     def test_disabled_by_default(self, settings, ops):
@@ -606,7 +648,7 @@ class TestPerTeamAutoStop:
 
 @pytest.mark.parametrize("running", [True, False])
 @pytest.mark.parametrize(
-    "change", ["activity", "container", "status", "protection", "missing"]
+    "change", ["activity", "container", "status", "timestamp", "protection", "missing"]
 )
 def test_locked_recheck_skips_stale_candidates(settings, team, ops, running, change):
     previous = _env(running=running)
@@ -626,6 +668,8 @@ def test_locked_recheck_skips_stale_candidates(settings, team, ops, running, cha
             current["containers"][0]["id"] = "replacement"
         elif change == "status":
             current["containers"][0]["status"] = "exited" if running else "running"
+        elif change == "timestamp":
+            current["containers"][0]["started" if running else "finished"] = _iso(10)
         elif change == "protection":
             current["protected"] = True
         acquire(*args, **kwargs)

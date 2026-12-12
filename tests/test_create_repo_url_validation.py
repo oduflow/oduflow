@@ -171,6 +171,7 @@ class TestRecreateChecksBeforeItDestroys:
         )
         monkeypatch.setattr(system_ops, "estimate_new_db_bytes", lambda *a, **k: 0)
         monkeypatch.setattr(system_ops, "check_disk_space", lambda *a, **k: None)
+        monkeypatch.setattr(system_ops, "check_db_quota", lambda *a, **k: None)
         monkeypatch.setattr(
             env_ops.secret_store, "resolve_env_secrets", lambda *a, **k: {}
         )

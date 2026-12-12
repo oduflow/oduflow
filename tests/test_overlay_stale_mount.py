@@ -121,6 +121,53 @@ class TestUnmountStale:
 
 
 class TestMountFilestoreClearsStale:
+    def test_mounted_but_unreadable_overlay_is_detached(self, tmp_path, monkeypatch):
+        from oduflow.errors import PrerequisiteNotMetError
+
+        team = _team(str(tmp_path / "workspaces"))
+        team.get_template_filestore_path.return_value = str(tmp_path)
+        metadata = tmp_path / "metadata.json"
+        metadata.write_text(json.dumps({"use_overlay": True}))
+        team.get_template_metadata_path.return_value = str(metadata)
+        monkeypatch.setattr(env_ops.sys, "platform", "linux")
+        monkeypatch.setattr(env_ops, "get_odoo_uid_gid", lambda *a: "101:101")
+        monkeypatch.setattr(env_ops, "chown_recursive", lambda *a: None)
+        monkeypatch.setattr(env_ops.shutil, "which", lambda name: f"/usr/bin/{name}")
+        monkeypatch.setattr(
+            env_ops.subprocess, "run", lambda *a, **k: MagicMock(returncode=0)
+        )
+        monkeypatch.setattr(env_ops.os.path, "ismount", lambda path: True)
+        probe = MagicMock(side_effect=PermissionError("unreadable"))
+        monkeypatch.setattr(env_ops.os, "listdir", probe)
+        monkeypatch.setattr(
+            env_ops,
+            "time",
+            SimpleNamespace(
+                monotonic=iter([0, 0, 1, 2]).__next__, sleep=lambda seconds: None
+            ),
+        )
+        unmount = MagicMock()
+        monkeypatch.setattr(env_ops, "_unmount_filestore", unmount)
+        volumes = {}
+        with pytest.raises(PrerequisiteNotMetError, match="did not become ready"):
+            env_ops._mount_filestore(
+                MagicMock(),
+                Settings(base_data_dir=str(tmp_path)),
+                team,
+                "env1",
+                "db1",
+                "odoo:19.0",
+                volumes,
+                template_name="tpl",
+            )
+        assert volumes == {}
+        assert probe.call_count == 2
+        unmount.assert_called_once_with(
+            "env1",
+            team,
+            paths_override=get_filestore_paths("env1", team.workspaces_dir),
+        )
+
     def test_stale_mount_is_detached_before_remount(self, tmp_path, stale, monkeypatch):
         template_fs = tmp_path / "template" / "filestore"
         template_fs.mkdir(parents=True)

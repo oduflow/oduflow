@@ -191,6 +191,17 @@ def _extra_checkout_sources(
     return sources
 
 
+def _prune_extra_checkout_mounts(
+    volumes: dict[str, dict[str, str]], keep: Collection[str]
+) -> None:
+    """Keep the main repo and only the requested extra repositories."""
+    prefix = "/mnt/extra-addons-"
+    for source, spec in list(volumes.items()):
+        target = spec.get("bind", "")
+        if target.startswith(prefix) and target.removeprefix(prefix) not in keep:
+            del volumes[source]
+
+
 def _replace_extra_checkout_mounts(
     volumes: dict[str, dict[str, str]],
     labels: dict[str, str],
@@ -198,10 +209,7 @@ def _replace_extra_checkout_mounts(
     revisions: dict[str, str],
 ) -> None:
     """Replace extra-addons bind sources while keeping container paths stable."""
-    targets = {f"/mnt/extra-addons-{name}" for name in checkouts}
-    for source, spec in list(volumes.items()):
-        if spec.get("bind") in targets:
-            del volumes[source]
+    _prune_extra_checkout_mounts(volumes, ())
     for repo_name, source in checkouts.items():
         volumes[source] = {
             "bind": f"/mnt/extra-addons-{repo_name}",
@@ -432,11 +440,20 @@ def _set_canonical_web_url(
     env_db: str,
     pg_user: str,
     url: str,
+    *,
+    managed_only: bool = False,
 ) -> None:
     # A frozen value different from our last write belongs to the operator.
     # Use the scoped role and write all three parameters in one statement,
     # before any serving worker can cache them.
     literal = "'" + url.replace("'", "''") + "'"
+    # Without a second address, refresh a previously managed URL only. An
+    # ordinary port-mode database should retain Odoo's automatic URL policy.
+    condition = "config.url = config.managed"
+    if not managed_only:
+        condition += (
+            " OR coalesce(config.freeze, '') = '' OR coalesce(config.url, '') = ''"
+        )
     _exec_sql(
         client,
         settings,
@@ -456,8 +473,7 @@ def _set_canonical_web_url(
             ('web.base.url.freeze', 'True'),
             ('oduflow.managed_web_base_url', {literal})
         ) AS setting(key, value)
-        WHERE coalesce(config.freeze, '') = '' OR coalesce(config.url, '') = ''
-            OR config.url = config.managed
+        WHERE {condition}
         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
         """,
         db=env_db,
@@ -1069,8 +1085,8 @@ def _mount_filestore(
             f"Failed to mount filestore overlay: {error_msg}.{hint}"
         )
 
-    deadline = time.time() + 2.0
-    while time.time() < deadline:
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
         if os.path.ismount(paths["merged"]):
             try:
                 os.listdir(paths["merged"])
@@ -1078,8 +1094,10 @@ def _mount_filestore(
             except OSError:
                 pass
         time.sleep(0.05)
-
-    if not os.path.ismount(paths["merged"]):
+    else:
+        # A mounted but unreadable overlay must not pass a later start's
+        # existing-mount check, including when staging an alternate path.
+        _unmount_filestore(env_name, team, paths_override=paths)
         raise PrerequisiteNotMetError(
             f"Filestore overlay mount at {paths['merged']} did not become ready"
         )
@@ -3080,6 +3098,7 @@ def adopt_existing_environment(
     # Adopting means starting what was found: on a production that would undo
     # a deliberate stop_production and hand a dev caller its URL.
     _reject_production_target(team, env_name, verb="adopt", container_labels=labels)
+    _require_canonical_name(labels, settings, env_name)
     current_branch = labels.get("oduflow.git_branch", env_name)
     if branch and branch != current_branch:
         raise ConflictError(
@@ -3093,6 +3112,9 @@ def adopt_existing_environment(
     if started:
         start_environment(settings, env_name, team)
         container.reload()
+    # Adoption is work even when no start was needed. A container started
+    # outside Oduflow can also still have a recorded stop to clear.
+    activity.mark_started(team, env_name)
 
     try:
         url = get_env_base_url(settings, team, env_name, container)[0]
@@ -3487,6 +3509,7 @@ def _create_environment_impl(
         settings.repo_label: repo_url,
         settings.image_label: odoo_image,
         "oduflow.template": template_name if template_name is not None else "none",
+        "oduflow.sanitize": str(sanitize).lower(),
         "oduflow.git_branch": branch,
         "oduflow.created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
     }
@@ -5036,18 +5059,21 @@ def delete_environment(
             f'DROP DATABASE IF EXISTS "{env_db}" WITH (FORCE);',
         )
     except Exception as exc:
-        msg = f'Failed to drop database "{env_db}": {exc}'
-        logger.warning(msg, extra={"env_name": env_name})
-        warnings.append(msg)
+        # Keep the workspace (including the role credentials and filestore)
+        # as the retry anchor even if the container has already gone.
+        invalidate_cache()
+        raise FlowError(
+            f'Failed to drop database "{env_db}". The workspace was retained. '
+            "Check PostgreSQL and retry deletion."
+        ) from exc
 
-    else:
-        if role != settings.db_user:
-            try:
-                _drop_pg_role(client, settings, role)
-            except Exception as exc:
-                msg = f'Failed to drop PG role "{role}": {exc}'
-                logger.warning(msg, extra={"env_name": env_name})
-                warnings.append(msg)
+    if role != settings.db_user:
+        try:
+            _drop_pg_role(client, settings, role)
+        except Exception as exc:
+            msg = f'Failed to drop PG role "{role}": {exc}'
+            logger.warning(msg, extra={"env_name": env_name})
+            warnings.append(msg)
 
     if delete_branch:
         # Deliberately late: every step that can still abort the teardown
@@ -5105,6 +5131,7 @@ def recreate_environment(
     env_name: str,
     *,
     allow_host_paths: bool = True,
+    check_unsanitized: Callable[[TeamSettings, str, str], None] | None = None,
 ) -> dict[str, Any]:
     """Tear the environment down and provision it again from its recorded
     configuration (repo, image, template, extra addons, git user, env vars,
@@ -5139,6 +5166,7 @@ def recreate_environment(
         raise NotFoundError(f"Environment '{env_name}' not found.")
 
     _require_canonical_name(labels, settings, env_name)
+    validate_env_name(env_name)
     repo_url = labels.get(settings.repo_label, "")
     odoo_image = labels.get(settings.image_label, "")
     template_raw = labels.get("oduflow.template", "")
@@ -5151,6 +5179,33 @@ def recreate_environment(
         raise PrerequisiteNotMetError(
             "Recreating a live-mounted environment requires the local CLI or stdio MCP."
         )
+    if local_path and not settings.allow_local_path:
+        raise PrerequisiteNotMetError(
+            "local_path (live-mount) is disabled. Set allow_local_path = true "
+            "in oduflow.toml [server] to enable it."
+        )
+    sanitize = (
+        labels.get("oduflow.sanitize", labels.get("oduflow.stack-sanitize", "true"))
+        != "false"
+    )
+    if not sanitize and template_name and check_unsanitized is not None:
+        # The production owner may have changed the MCP copy policy since
+        # creation. An unreadable provenance file must not bypass that gate.
+        try:
+            with open(team.get_template_metadata_path(template_name)) as stream:
+                metadata = json.load(stream)
+        except FileNotFoundError:
+            metadata = {}
+        except (ValueError, OSError) as exc:
+            raise PrerequisiteNotMetError(
+                f"Cannot verify the source of template '{template_name}'."
+            ) from exc
+        if not isinstance(metadata, dict):
+            raise PrerequisiteNotMetError(
+                f"Cannot verify the source of template '{template_name}'."
+            )
+        if metadata.get("source_production"):
+            check_unsanitized(team, metadata["source_production"], template_name)
     # The environment name and the git branch it tracks can differ (several
     # environments off one branch), so recreate from the recorded branch label
     # rather than from the environment name.
@@ -5161,11 +5216,18 @@ def recreate_environment(
         key: labels[key] for key in _GIT_BRANCH_PROVENANCE_LABELS if labels.get(key)
     }
     recreate_labels = dict(labels)
-    _reconcile_environment_hostname_for_update(
-        client, settings, team, env_name, recreate_labels
-    )
-    hostname = recreate_labels.get(ENV_HOSTNAME_LABEL, "")
-    hostname_source = recreate_labels.get(ENV_HOSTNAME_SOURCE_LABEL, "")
+    if settings.routing_mode == "traefik":
+        clear_hostname = _reconcile_environment_hostname_for_update(
+            client, settings, team, env_name, recreate_labels
+        )
+        hostname = recreate_labels.get(ENV_HOSTNAME_LABEL, "")
+        hostname_source = recreate_labels.get(ENV_HOSTNAME_SOURCE_LABEL, "")
+        if hostname:
+            hostname = validate_env_hostname(hostname)
+    else:
+        # A previous Traefik label is not a valid create argument in port mode.
+        clear_hostname = bool(labels.get(ENV_HOSTNAME_LABEL))
+        hostname = hostname_source = ""
     _assert_env_hostname_available(settings, team, env_name, hostname)
 
     # Check disk space BEFORE deleting the old environment: refusing here loses
@@ -5174,6 +5236,13 @@ def recreate_environment(
     # not yet freed at measurement time.
     est_db_bytes = system_ops.estimate_new_db_bytes(
         client, settings, team, template_name
+    )
+    system_ops.check_db_quota(
+        client,
+        settings,
+        team,
+        estimated_new_db_bytes=est_db_bytes,
+        replacing_database=get_db_name(env_name, team.team_id),
     )
     system_ops.check_disk_space(
         client,
@@ -5244,7 +5313,7 @@ def recreate_environment(
         _rollback_env_port(team, env_name, reservation)
         raise
     try:
-        return create_environment(
+        result = create_environment(
             settings,
             team,
             git_branch,
@@ -5269,7 +5338,7 @@ def recreate_environment(
                 k: v for k, v in labels.items() if k.startswith("oduflow.stack")
             }
             or None,
-            sanitize=labels.get("oduflow.stack-sanitize", "true") != "false",
+            sanitize=sanitize,
             _preflight_port=reservation,
             _image_id=image_id,
         )
@@ -5286,6 +5355,16 @@ def recreate_environment(
         invalidate_cache()
         _forget_agent_environment(client, settings, team, env_name)
         raise
+    if clear_hostname and (team.hostname_registry_path or team.data_dir):
+        try:
+            clear_hostname_assignment(
+                _hostname_registry_path(team),
+                env_name,
+                retain_slot=team.environment_slots > 0,
+            )
+        except OSError:
+            logger.exception("Could not clear stale hostname for '%s'", env_name)
+    return result
 
 
 def _template_auto_refresh(team: TeamSettings, env_name: str) -> bool:
@@ -7629,6 +7708,16 @@ def update_environment(
             extra_checkout_overrides,
             extra_revision_overrides or {},
         )
+    elif label_overrides and "oduflow.extra_addons" in label_overrides:
+        # A branch switch updates labels before it pulls the new checkouts.
+        # If retained repos are unchanged, this is the only container rebuild.
+        wanted = _normalize_extra_addons(json.loads(labels["oduflow.extra_addons"]))
+        _prune_extra_checkout_mounts(volumes, wanted)
+        revisions = json.loads(labels.get("oduflow.extra_addons_revisions", "{}"))
+        if isinstance(revisions, dict):
+            labels["oduflow.extra_addons_revisions"] = json.dumps(
+                {name: rev for name, rev in revisions.items() if name in wanted}
+            )
 
     # Command
     raw_cmd = container.attrs["Config"].get("Cmd") or []
@@ -7678,6 +7767,7 @@ def update_environment(
 
     # Replace old router labels with the current policy, including the final
     # environment name when this update also renames it.
+    was_traefik = labels.get("traefik.enable") == "true"
     labels = {k: v for k, v in labels.items() if not k.startswith("traefik.")}
     route_hostname = labels.get(ENV_HOSTNAME_LABEL, "")
     labels.update(build_env_traefik_labels(settings, team, target_env, route_hostname))
@@ -7733,11 +7823,18 @@ def update_environment(
             role_provisioned = True
         try:
             container.remove(v=True)
+        except docker.errors.NotFound:
+            pass
         except docker.errors.APIError:
             try:
                 container.remove(v=True, force=True)
-            except Exception:
+            except docker.errors.NotFound:
                 pass
+            except Exception as exc:
+                raise FlowError(
+                    f"Could not remove the old container for '{env_name}'. "
+                    "The workspace and database have not been moved."
+                ) from exc
 
         # ------------------------------------------------------------------
         # 2b. Rename: relocate the name-keyed state, then work under the new name
@@ -7865,14 +7962,19 @@ def update_environment(
         # Recheck after relocation in case a competing route appeared during
         # the update. Failures here roll back the port at the current name.
         _assert_env_hostname_available(settings, team, env_name, route_hostname)
-        if settings.routing_mode == "traefik" and reservation.port is not None:
+        if settings.routing_mode == "traefik":
             url = f"{settings.public_scheme_for(team)}://{env_hostname(team, env_name, route_hostname)}"
+        else:
+            url = f"{settings.public_scheme_for(team)}://{team.hostname}:{reservation.port}"
+        loopback = settings.routing_mode == "traefik" and reservation.port is not None
+        if loopback or was_traefik:
             _set_canonical_web_url(
                 client,
                 settings,
                 get_db_name(env_name, team.team_id),
                 creds["pg_user"],
                 url,
+                managed_only=not loopback,
             )
         # A rename unmounts the overlay. If it cannot be restored, keep the
         # replacement inspectable under its new name and retain its port.
@@ -7987,13 +8089,8 @@ def update_environment(
         )
 
     # ------------------------------------------------------------------
-    # 6. Build URL and return result
+    # 6. Return the public URL used for the canonical link above.
     # ------------------------------------------------------------------
-    if settings.routing_mode == "traefik":
-        url = f"{settings.public_scheme_for(team)}://{env_hostname(team, env_name, route_hostname)}"
-    else:
-        url = f"{settings.public_scheme_for(team)}://{team.hostname}:{host_port}"
-
     env_db = get_db_name(env_name, team.team_id)
     workspace = get_workspace_path(env_name, team.workspaces_dir)
     message = (
