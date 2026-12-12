@@ -22,7 +22,12 @@ from typing import Iterator, cast
 from weakref import WeakValueDictionary
 
 from oduflow.errors import BusyError, PrerequisiteNotMetError
-from oduflow.naming import get_db_name, get_template_db_name, slugify_branch
+from oduflow.naming import (
+    get_db_name,
+    get_template_db_name,
+    pg_identifier,
+    slugify_branch,
+)
 
 # Keys in the production keyspace. The system lock (cluster-wide PITR) and every
 # `prod:` key are mutually exclusive; see acquire_system.
@@ -39,7 +44,9 @@ def _canonical_env_key(key: str, team_id: str | None = None) -> str:
 
 
 def _is_prod_key(key: str) -> bool:
-    return key.startswith(PROD_KEY_PREFIX)
+    # The cluster of a service database is only known after looking it up.
+    # Exclude PITR throughout lookup and mutation, even for a missing record.
+    return key.startswith((PROD_KEY_PREFIX, "svc-db:"))
 
 
 # -- resource lock keys -------------------------------------------------------
@@ -53,7 +60,21 @@ def _is_prod_key(key: str) -> bool:
 def prod_lock_key(team_id: str, name: str) -> str:
     """Lock key for a production — team-scoped so two teams' same-named
     productions never contend."""
+    # Include the exact-width case: it aliases every longer spelling with
+    # the same prefix. Do not change the stored DB name of existing deployments.
+    raw = f"oduflow_{team_id}_prod-{name}"
+    if len(raw.encode()) >= 63:
+        return f"{PROD_KEY_PREFIX}database:{pg_identifier(raw)}"
     return f"{PROD_KEY_PREFIX}{team_id}:{name}"
+
+
+def needs_rename_lock(source: str, target: str, team_id: str) -> bool:
+    """The source lock already excludes every name sharing its database."""
+    from oduflow.naming import validate_env_name
+
+    return bool(target) and get_db_name(source, team_id) != get_db_name(
+        validate_env_name(target), team_id
+    )
 
 
 def service_lock_key(team_id: str, name: str) -> str:
@@ -149,11 +170,12 @@ def env_wake_key(team_id: str, env_name: str) -> str:
 
 _keyed_mutexes: WeakValueDictionary[str, threading.RLock] = WeakValueDictionary()
 _keyed_mutexes_guard = threading.Lock()
+_held_mutexes = threading.local()
 
 
 @contextmanager
-def keyed_mutex(key: str) -> Iterator[None]:
-    """Blocking, re-entrant, process-wide mutex for a short critical section.
+def keyed_mutex(key: str, data_dir: str = "") -> Iterator[None]:
+    """Blocking, re-entrant mutex, shared across processes when data_dir is set.
 
     Unlike :class:`LockManager` keys — non-blocking, contention surfaced to the
     agent as ``BusyError`` — these guard read-then-write sections deep inside
@@ -172,7 +194,33 @@ def keyed_mutex(key: str) -> Iterator[None]:
             lock = threading.RLock()
             _keyed_mutexes[key] = lock
     with lock:
-        yield
+        # Keep the file descriptor only on the outermost acquisition in
+        # this thread. A second flock on a new descriptor would self-deadlock.
+        held: set[tuple[str, str]] = getattr(_held_mutexes, "keys", set())
+        identity = (data_dir, key)
+        if not data_dir or identity in held:
+            yield
+            return
+        import fcntl
+
+        directory = os.path.join(data_dir, ".locks")
+        owner = _prepare_lock_dir(directory)
+        path = os.path.join(
+            directory, hashlib.sha256(("mutex:" + key).encode()).hexdigest()
+        )
+        fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            if owner is not None and os.fstat(fd).st_uid != owner[0]:
+                os.fchown(fd, *owner)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            _held_mutexes.keys = held
+            held.add(identity)
+            try:
+                yield
+            finally:
+                held.remove(identity)
+        finally:
+            os.close(fd)
 
 
 def _format_age(seconds: float) -> str:
@@ -285,7 +333,7 @@ def _describe_key(key: str, with_team: bool = False) -> str:
     that span teams."""
     if key.startswith("env:"):
         key = key.split(":", 2)[2]
-    if _is_prod_key(key):
+    if key.startswith(PROD_KEY_PREFIX):
         parts = key.split(":", 2)
         if len(parts) < 3:
             # The cluster-wide key ("prod:__cluster__") has no team/name parts;

@@ -175,7 +175,7 @@ def delete_volume(settings: Settings, team: TeamSettings, name: str) -> dict[str
     # Same registry key service creation/update takes around attaching volumes,
     # so "no service uses this" cannot go stale between the check and the
     # removal — including while an update_service has its container removed.
-    with keyed_mutex(service_registry_key(team.team_id)):
+    with keyed_mutex(service_registry_key(team.team_id), team.data_dir):
         usage = _find_all_volume_usage(settings, team)
         used_by = usage.get(docker_name, [])
         if used_by:

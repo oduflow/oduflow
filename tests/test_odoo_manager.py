@@ -904,6 +904,10 @@ class TestCreateEnvironment:
         self, mock_ready, mock_db_exists, mock_docker_client
     ):
         existing = MagicMock()
+        existing.labels = {
+            TEST_SETTINGS.team_label: "1",
+            TEST_SETTINGS.branch_label: "main",
+        }
         existing.status = "running"
         existing.ports = {"8069/tcp": [{"HostPort": "50000"}]}
         mock_docker_client.containers.get.return_value = existing
@@ -7427,3 +7431,33 @@ class TestConnectAsUserCredentials:
         assert "test-pw" not in cmd
         assert "-w" not in cmd.split()
         assert shell_call.kwargs["environment"] == {"PGPASSWORD": "test-pw"}
+
+
+def test_environment_never_removes_an_unrelated_init_container(mock_docker_client):
+    existing = mock_docker_client.containers.get.return_value
+    existing.labels = {"oduflow.team": "1", "oduflow.service": "odoo-init"}
+    with pytest.raises(ConflictError, match="initializer"):
+        env_ops._init_empty_database(
+            mock_docker_client,
+            TEST_SETTINGS,
+            TEST_TEAM,
+            "odoo",
+            "db",
+            {},
+            {},
+            "svc",
+            "conf",
+        )
+    existing.remove.assert_not_called()
+    mock_docker_client.containers.create.assert_not_called()
+
+
+def test_environment_cannot_adopt_a_service(mock_docker_client):
+    existing = mock_docker_client.containers.get.return_value
+    existing.labels = {"oduflow.team": "1", "oduflow.service": "odoo"}
+    with pytest.raises(NotFoundError):
+        env_ops.adopt_existing_environment(TEST_SETTINGS, TEST_TEAM, "svc")
+    with pytest.raises(ConflictError, match="auxiliary service"):
+        env_ops.update_environment(TEST_SETTINGS, TEST_TEAM, "svc")
+    existing.stop.assert_not_called()
+    existing.remove.assert_not_called()

@@ -352,7 +352,10 @@ class TestResourceLevelRefusal:
         os.makedirs(workspace)
         client = MagicMock()
         container = client.containers.get.return_value
-        container.labels = {settings.team_label: team.team_id}
+        container.labels = {
+            settings.team_label: team.team_id,
+            settings.branch_label: env_name,
+        }
         if not container_present:
             client.containers.get.side_effect = docker.errors.NotFound("absent")
 

@@ -184,7 +184,7 @@ def create_database(
     # holds does not serialise *different* names, so without this two
     # concurrent creates for one team would both pass admission against the
     # same stale usage figure and jointly overshoot db_quota_gb.
-    with keyed_mutex(service_database_registry_key(team.team_id)):
+    with keyed_mutex(service_database_registry_key(team.team_id), team.data_dir):
         # The production cluster has no team tablespaces and is not under the
         # development disk quota (mirroring production Odoo databases).
         if cluster == "prod":

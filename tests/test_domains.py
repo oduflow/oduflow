@@ -9,6 +9,7 @@ from oduflow.docker_ops import client as docker_client
 from oduflow.domains import (
     NameIndex,
     assert_public_hostname_free,
+    claim_public_hostnames,
     default_production_domain,
     env_hostname,
     find_owner,
@@ -340,3 +341,31 @@ class TestHostnameHelpers:
         )
 
         assert env_hostname(plain, "feature-a") == "feature-a.dev.example.com"
+
+
+def test_normalize_service_hosts_and_legacy_zones(tmp_path):
+    mixed = TeamSettings(
+        team_id="2", hostname="Dev.Example.COM.", data_dir=str(tmp_path)
+    )
+    settings = Settings(teams={"2": mixed})
+    assert service_hostname(mixed, "Search", None) == "search.dev.example.com"
+    assert service_hostname(mixed, "web", "Search.Example.COM.") == "search.example.com"
+    assert "zone" in find_owner(settings, "web.dev.example.com", own_team="1")
+
+
+def test_final_claim_checks_all_names_and_requires_live_state(settings, team):
+    client = SimpleNamespace(containers=SimpleNamespace(list=lambda **kwargs: []))
+    extra = "app.example.com"
+    with claim_public_hostnames(client, settings, team, "demo.example.com", extra):
+        _register_production(team, "erp", "demo.example.com", [extra])
+    with pytest.raises(ConflictError, match="production 'erp'"):
+        with claim_public_hostnames(client, settings, team, "other.example.com", extra):
+            pytest.fail("the extra domain is already taken")
+
+    def unavailable(**kwargs):
+        raise OSError("listing failed")
+
+    client.containers.list = unavailable
+    with pytest.raises(OSError, match="listing failed"):
+        with claim_public_hostnames(client, settings, team, "other.example.com"):
+            pytest.fail("a failed live route scan cannot authorize a new claim")

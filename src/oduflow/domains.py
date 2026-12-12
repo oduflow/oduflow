@@ -22,11 +22,18 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 from oduflow.errors import ConflictError
+from oduflow.locking import keyed_mutex
 from oduflow.naming import get_env_hostname, validate_domain
 from oduflow.settings import Settings, TeamSettings
+
+if TYPE_CHECKING:
+    from docker import DockerClient
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +45,8 @@ _HOST_RULE_RE = re.compile(r"Host\(`([^`]+)`\)")
 
 def in_zone(fqdn: str, zone: str) -> bool:
     """Whether ``fqdn`` is the zone apex or any name under the zone."""
+    fqdn = fqdn.lower().rstrip(".")
+    zone = zone.lower().rstrip(".")
     return bool(zone) and (fqdn == zone or fqdn.endswith(f".{zone}"))
 
 
@@ -64,7 +73,7 @@ def service_hostname(team: TeamSettings, name: str, hostname: str | None) -> str
     result = (hostname or name).strip().lower()
     if "." not in result:
         result = f"{result}.{service_parent_domain(team)}"
-    return result
+    return result.lower().rstrip(".")
 
 
 def env_hostname(team: TeamSettings, env_name: str, route_hostname: str = "") -> str:
@@ -97,26 +106,34 @@ class NameIndex:
 
 
 def _live_host_rules(
-    settings: Settings, *, own_team: str = "", exclude_env: str = ""
+    settings: Settings,
+    *,
+    own_team: str = "",
+    exclude_env: str = "",
+    client: DockerClient | None = None,
 ) -> dict[str, tuple[str, str, str]]:
     """Map every FQDN a managed container currently serves to its owner.
 
     Environments and services are not recorded in any registry — their claim on
     a name exists only as a Traefik label — so the namespace check has to read
-    it back off the containers. Best-effort by design: if the Docker daemon is
-    unreachable we fall back to the configured-names-only check rather than
-    blocking every create behind a healthy daemon.
+    it back off the containers. Advisory checks can use configured names
+    alone when Docker is unavailable. At the point of publication a supplied
+    client makes the live listing mandatory.
     """
     if settings.routing_mode != "traefik":
         return {}
+    strict = client is not None
     try:
         from oduflow.docker_ops.client import get_client
 
-        client = get_client()
+        if client is None:
+            client = get_client()
         containers = client.containers.list(
             all=True, filters={"label": [f"{settings.managed_label}=true"]}
         )
     except Exception:
+        if strict:
+            raise
         logger.debug(
             "Hostname index: Docker unavailable, skipping live rules", exc_info=True
         )
@@ -142,12 +159,16 @@ def _live_host_rules(
             if not key.startswith("traefik.http.routers.") or not key.endswith(".rule"):
                 continue
             for fqdn in _HOST_RULE_RE.findall(value):
-                rules.setdefault(fqdn.lower(), (team_id, kind, resource))
+                rules.setdefault(fqdn.lower().rstrip("."), (team_id, kind, resource))
     return rules
 
 
 def build_name_index(
-    settings: Settings, *, own_team: str = "", exclude_env: str = ""
+    settings: Settings,
+    *,
+    own_team: str = "",
+    exclude_env: str = "",
+    client: DockerClient | None = None,
 ) -> NameIndex:
     """Snapshot production records and live container routes in one pass."""
     from oduflow import production_registry
@@ -158,11 +179,17 @@ def build_name_index(
             domains = [str(record.get("domain", ""))]
             domains.extend(str(d) for d in (record.get("extra_domains") or []))
             productions.append(
-                (team.team_id, prod_name, tuple(d for d in domains if d))
+                (
+                    team.team_id,
+                    prod_name,
+                    tuple(d.lower().rstrip(".") for d in domains if d),
+                )
             )
     return NameIndex(
         productions=tuple(productions),
-        live=_live_host_rules(settings, own_team=own_team, exclude_env=exclude_env),
+        live=_live_host_rules(
+            settings, own_team=own_team, exclude_env=exclude_env, client=client
+        ),
     )
 
 
@@ -188,12 +215,12 @@ def find_owner(
     and no catch-all, so sharing the dashboard host under a URL prefix is a
     supported layout rather than a collision.
     """
-    fqdn = fqdn.lower()
+    fqdn = fqdn.lower().rstrip(".")
     if index is None:
         index = build_name_index(settings, own_team=own_team, exclude_env=exclude_env)
 
     for team in settings.teams.values():
-        if fqdn == team.hostname.lower():
+        if fqdn == team.hostname.lower().rstrip("."):
             if allow_own_team_host and team.team_id == own_team:
                 continue
             return f"team '{team.team_id}' dashboard hostname"
@@ -202,7 +229,7 @@ def find_owner(
         ):
             return f"team '{team.team_id}' zone '{team.base_domain or team.hostname}'"
     for route in settings.extra_routes:
-        if fqdn == route.host.lower():
+        if fqdn == route.host.lower().rstrip("."):
             return f"static route '{route.name}'"
     for team_id, prod_name, domains in index.productions:
         if team_id == own_team and prod_name == exclude_production:
@@ -244,6 +271,45 @@ def assert_public_hostname_free(
         raise ConflictError(
             f"Cannot use '{fqdn}' as {purpose}: it is already used by {owner}."
         )
+
+
+@contextmanager
+def claim_public_hostnames(
+    client: DockerClient,
+    settings: Settings,
+    team: TeamSettings,
+    *hostnames: str,
+    exclude_production: str = "",
+    exclude_service: str = "",
+    allow_own_team_host: bool = False,
+) -> Iterator[None]:
+    """Serialize each final check through publication of its route or record.
+
+    Pulls and provisioning can take minutes after preflight. Re-read the live
+    namespace under the shared locks, failing closed if Docker cannot list it.
+    Acquire a production's primary and extra domains in a single stable order.
+    """
+    if settings.routing_mode != "traefik" or not hostnames:
+        yield
+        return
+    names = sorted({h.lower().rstrip(".") for h in hostnames})
+    with ExitStack() as locks:
+        for host in names:
+            locks.enter_context(
+                keyed_mutex("public-route:" + host, settings.base_data_dir)
+            )
+        index = build_name_index(settings, client=client)
+        for host in names:
+            assert_public_hostname_free(
+                settings,
+                host,
+                own_team=team.team_id,
+                exclude_production=exclude_production,
+                exclude_service=exclude_service,
+                allow_own_team_host=allow_own_team_host,
+                index=index,
+            )
+        yield
 
 
 def default_production_domain(settings: Settings, team: TeamSettings, name: str) -> str:

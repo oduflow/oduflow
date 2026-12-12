@@ -23,6 +23,7 @@ from oduflow.docker_ops.image_policy import resolve_image
 from oduflow.docker_ops.stats import default_env_limits
 from oduflow.domains import (
     assert_public_hostname_free,
+    claim_public_hostnames,
     service_hostname,
     service_parent_domain,
 )
@@ -613,7 +614,7 @@ def create_service(
     # empty, unmanaged volume). Staging resolution also stays in this section:
     # build retention takes the same key before inspecting/removing tags.
     # Registry pulls and the preset write stay outside.
-    with keyed_mutex(service_registry_key(team.team_id)):
+    with keyed_mutex(service_registry_key(team.team_id), team.data_dir):
         if is_new_service:
             if is_staging:
                 run_kwargs["image"] = resolve_image(client, image, team)
@@ -624,7 +625,15 @@ def create_service(
         if vol_binds:
             run_kwargs["volumes"] = vol_binds
         try:
-            client.containers.run(**run_kwargs)
+            with claim_public_hostnames(
+                client,
+                settings,
+                team,
+                hostname or "",
+                exclude_service=name if not is_new_service else "",
+                allow_own_team_host=bool(routes),
+            ):
+                client.containers.run(**run_kwargs)
         except docker.errors.DockerException as exc:
             # The SDK creates the container before starting it, so a failed
             # start leaves a `created` container holding the name. Drop it,
@@ -784,7 +793,7 @@ def set_service_protected(
         # Only existing services can be protected; unprotect always works so
         # a stale entry can be cleared even after the container is gone.
         find_service_container(get_client(), settings, team, name)
-    with keyed_mutex(service_registry_key(team.team_id)):
+    with keyed_mutex(service_registry_key(team.team_id), team.data_dir):
         names = _load_protected_services(team)
         if protected:
             names.add(name)
@@ -1588,7 +1597,7 @@ def update_service(
     # recreated container. The mutex is re-entrant — create_service takes the
     # same key for its own admission check. Build retention also takes this
     # key, so it cannot remove a staging tag in the container-free window.
-    with keyed_mutex(service_registry_key(team.team_id)):
+    with keyed_mutex(service_registry_key(team.team_id), team.data_dir):
         if target_image.startswith(STAGING_REPOSITORY_PREFIX):
             # Retention may have run since the initial lookup. Fail before
             # removing the old container if the target is already gone, then

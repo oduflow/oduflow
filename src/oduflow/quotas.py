@@ -20,6 +20,7 @@ Applied idempotently on every server start (``apply_all``).
 
 from __future__ import annotations
 
+import fcntl
 import json
 import logging
 import os
@@ -27,6 +28,7 @@ import shutil
 import subprocess
 import sys
 
+from oduflow.fsutil import atomic_write_private_json
 from oduflow.settings import Settings, TeamSettings
 
 logger = logging.getLogger("oduflow")
@@ -81,27 +83,34 @@ def quota_support(settings: Settings) -> tuple[bool, str]:
 def _load_project_ids(settings: Settings) -> dict[str, int]:
     path = os.path.join(settings.base_data_dir, _PROJECTS_FILE)
     try:
-        with open(path) as f:
-            data = json.load(f)
-        return {str(k): int(v) for k, v in data.items()}
-    except (OSError, ValueError):
+        projects = open(path, encoding="utf-8")
+    except FileNotFoundError:
         return {}
+    with projects:
+        data = json.load(projects)
+    # These IDs are already stamped on disk. Guessing a replacement could
+    # charge another team's files against the same kernel quota.
+    if (
+        not isinstance(data, dict)
+        or any(type(value) is not int or value <= 0 for value in data.values())
+        or len(set(data.values())) != len(data)
+    ):
+        raise ValueError(f"Invalid project assignments in {path}")
+    return data
 
 
 def _project_id_for(settings: Settings, team_id: str) -> int:
     """Stable numeric project ID for a team (allocated once, persisted)."""
-    ids = _load_project_ids(settings)
-    if team_id in ids:
-        return ids[team_id]
-    new_id = max(ids.values(), default=_FIRST_PROJECT_ID - 1) + 1
-    ids[team_id] = new_id
     path = os.path.join(settings.base_data_dir, _PROJECTS_FILE)
-    tmp = path + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(ids, f, indent=2)
-        f.write("\n")
-    os.replace(tmp, path)
-    return new_id
+    # The registry inode changes on replacement. Lock a stable sidecar across
+    # the entire read-modify-write, including concurrent stack apply processes.
+    with open(path + ".lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        ids = _load_project_ids(settings)
+        if team_id not in ids:
+            ids[team_id] = max(ids.values(), default=_FIRST_PROJECT_ID - 1) + 1
+            atomic_write_private_json(path, ids, sort_keys=False)
+        return ids[team_id]
 
 
 def _xfs_quota(mountpoint: str, command: str) -> None:
@@ -143,26 +152,40 @@ def apply_team_disk_quota(
 
 
 def apply_all(settings: Settings) -> None:
-    """Apply disk quotas for every team with disk_quota_gb > 0 (idempotent).
+    """Apply configured disk quotas and clear limits for disabled projects.
 
     Called on server start. Unsupported filesystems log one warning and skip;
     a failure for one team does not block the others or the startup.
     """
-    teams = [t for t in settings.teams.values() if t.disk_quota_gb > 0]
+    # A read-only snapshot suffices for clearing limits: assignments never
+    # change. New allocations always re-read under the registry lock.
+    try:
+        projects = _load_project_ids(settings)
+    except (OSError, ValueError) as exc:
+        logger.error("Failed to load %s: %s", _PROJECTS_FILE, exc)
+        return
+    teams = [
+        t
+        for t in settings.teams.values()
+        if t.disk_quota_gb > 0 or t.team_id in projects
+    ]
     if not teams:
         return
     supported, detail = quota_support(settings)
     if not supported:
         logger.warning(
-            "disk_quota_gb is set but filesystem quota enforcement is "
-            "unavailable: %s. Usage stays visible on the dashboard; the "
-            "limit is not enforced.",
+            "Cannot apply disk quota settings: %s. Usage stays visible on "
+            "the dashboard. Existing limits may still apply.",
             detail,
         )
         return
     for team in teams:
         try:
-            apply_team_disk_quota(settings, team, detail)
+            if team.disk_quota_gb == 0:
+                # Leave the project and its directory inheritance intact.
+                _xfs_quota(detail, f"limit -p bhard=0 {projects[team.team_id]}")
+            else:
+                apply_team_disk_quota(settings, team, detail)
         except Exception as exc:
             logger.error(
                 "Failed to apply disk quota for team '%s': %s",

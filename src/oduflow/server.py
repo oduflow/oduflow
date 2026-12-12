@@ -76,6 +76,7 @@ from oduflow.errors import (
 from oduflow.locking import (
     LockManager,
     credentials_lock_key,
+    needs_rename_lock,
     prod_backups_lock_key,
     prod_lock_key,
     service_database_lock_key,
@@ -2630,12 +2631,13 @@ def update_environment(
     team = _resolve_team(ctx)
     parsed_env = parse_env_vars(env_vars) or None
     rename_to = (new_name or "").strip()
-    if rename_to and rename_to != env_name:
+    if rename_to == env_name:
+        rename_to = ""
+    lock_target = needs_rename_lock(env_name, rename_to, team.team_id)
+    if lock_target:
         # The tool decorator locks env_name only; hold the target name too, so a
         # concurrent create_environment cannot claim it mid-rename.
         _locks.acquire_env(rename_to, team.team_id, operation="update_environment")
-    else:
-        rename_to = ""
     try:
         result = env_ops.update_environment(
             settings,
@@ -2647,7 +2649,7 @@ def update_environment(
             hostname_override=hostname or None,
         )
     finally:
-        if rename_to:
+        if lock_target:
             _locks.release_env(rename_to, team.team_id)
     renamed_from = result.get("renamed_from") or ""
     final_env_name = str(result.get("env_name") or env_name)
@@ -3010,12 +3012,13 @@ def switch_branch(
     team = _resolve_team(ctx)
     woke_note = _wake_for_work(settings, team, env_name, "to switch the branch")
     rename_to = (new_name or "").strip()
-    if rename_to and rename_to != env_name:
+    if rename_to == env_name:
+        rename_to = ""
+    lock_target = needs_rename_lock(env_name, rename_to, team.team_id)
+    if lock_target:
         # The tool decorator locks env_name only; hold the target name too, so a
         # concurrent create_environment cannot claim it mid-rename.
         _locks.acquire_env(rename_to, team.team_id, operation="switch_branch")
-    else:
-        rename_to = ""
     try:
         result = env_ops.switch_environment_branch(
             settings,
@@ -3030,7 +3033,7 @@ def switch_branch(
             new_name=rename_to or None,
         )
     finally:
-        if rename_to:
+        if lock_target:
             _locks.release_env(rename_to, team.team_id)
     action = result["action"]
     warnings = result.get("warnings") or []

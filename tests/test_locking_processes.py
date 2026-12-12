@@ -32,6 +32,8 @@ def _holder(script: str) -> subprocess.Popen:
         ("l.acquire_team('1')", "l.acquire_env('other', '1')"),
         ("l.acquire_env('tpl:1:prod')", "l.acquire_env('tpl:1:prod')"),
         ("l.acquire_system()", "l.acquire_env('prod:1:erp')"),
+        ("l.acquire_env('svc-db:1:db')", "l.acquire_system()"),
+        ("l.acquire_system()", "l.acquire_env('svc-db:1:db')"),
         ("l.acquire_env('prod:1:erp')", "l.acquire_system()"),
     ],
 )
@@ -120,3 +122,20 @@ def test_root_gives_new_lock_files_to_the_data_directory_owner(tmp_path, monkeyp
         lambda path, **kw: os.stat_result((0o40700, 0, 0, 0, 0, 0, 0, 0, 0, 0)),
     )
     assert locking._prepare_lock_dir(str(data_dir / ".locks")) is None
+
+
+def test_reentrant_registry_lock_is_shared_across_interpreters(tmp_path):
+    from oduflow.locking import keyed_mutex
+
+    script = f"""
+from oduflow.locking import keyed_mutex
+print('ready',flush=True)
+with keyed_mutex('registry', {str(tmp_path)!r}):
+    print('acquired')
+"""
+    with keyed_mutex("registry", str(tmp_path)), keyed_mutex("registry", str(tmp_path)):
+        child = _holder(script)
+        assert child.stdout.readline().strip() == "ready"
+        with pytest.raises(subprocess.TimeoutExpired):
+            child.wait(timeout=0.25)
+    assert child.communicate(timeout=10)[0].strip() == "acquired"

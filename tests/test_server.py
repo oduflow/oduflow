@@ -755,6 +755,16 @@ class TestUpdateEnvironmentTool:
         # And it is free again afterwards, so the renamed environment is usable.
         assert self._name_is_free("next")
 
+    @pytest.mark.parametrize(
+        "old,new", [("feature/x", "feature-x"), ("a" * 54, "a" * 54 + "b")]
+    )
+    @patch("oduflow.docker_ops.env_ops.update_environment")
+    def test_rename_reuses_source_database_lock(self, mock_update, old, new):
+        mock_update.return_value = self._renamed_result()
+        _call_tool("update_environment", env_name=old, new_name=new)
+        assert mock_update.call_args.kwargs["rename_to"] == new
+        assert self._name_is_free(new)
+
     @patch("oduflow.docker_ops.env_ops.update_environment")
     def test_the_target_name_is_released_when_the_rename_fails(self, mock_update):
         from oduflow.errors import ConflictError

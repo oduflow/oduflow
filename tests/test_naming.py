@@ -15,6 +15,7 @@ from oduflow.naming import (
     slugify_branch,
     split_team_hostname,
     validate_env_hostname,
+    validate_env_name,
     validate_service_database_name,
     validate_service_name,
     validate_template_name,
@@ -35,6 +36,22 @@ class TestEnvironmentHostname:
             get_env_hostname("feature-a", "dev.example.com", "dev3")
             == "dev3.example.com"
         )
+
+    @pytest.mark.parametrize("label", ["qa--blue", "xn--bcher-kva"])
+    def test_explicit_hostname_preserves_consecutive_hyphens(self, label):
+        assert (
+            get_env_hostname("main", "dev.example.com", label) == f"{label}.example.com"
+        )
+        assert (
+            get_env_hostname("qa--blue", "dev.example.com") == "qa-blue.dev.example.com"
+        )
+
+    @pytest.mark.parametrize("name", ["___", "---", "_-.-_"])
+    def test_empty_derived_label_requires_an_explicit_hostname(self, name):
+        assert validate_env_name(name) == name
+        with pytest.raises(ValueError, match="empty DNS label"):
+            get_env_hostname(name, "dev.example.com")
+        assert get_env_hostname(name, "dev.example.com", "qa") == "qa.example.com"
 
     def test_legacy_hostname_still_uses_branch_subdomain(self):
         assert (
@@ -146,6 +163,11 @@ class TestGetDbName:
 
 
 class TestGetResourceName:
+    @pytest.mark.parametrize("name", ["feature/fix+tax", "foo bar", "foo@org", "naïve"])
+    def test_rejects_environment_names_incompatible_with_docker(self, name):
+        with pytest.raises(ValueError, match="set env_name explicitly"):
+            validate_env_name(name)
+
     def test_odoo(self):
         assert (
             get_resource_name("main", "odoo", "oduflow-", "1") == "oduflow-1-main-odoo"
@@ -399,6 +421,15 @@ class TestProdNaming:
 
 
 class TestValidateDomain:
+    @pytest.mark.parametrize("domain", ["{}.com", "www.{}.com", "example.{}"])
+    def test_dns_labels_are_limited_to_63_characters(self, domain):
+        from oduflow.naming import validate_domain
+
+        valid = domain.format("a" * 63)
+        assert validate_domain(valid) == valid
+        with pytest.raises(ValueError, match="Invalid domain"):
+            validate_domain(domain.format("a" * 64))
+
     def test_normalizes_case_whitespace_and_trailing_dot(self):
         from oduflow.naming import validate_domain
 
@@ -480,6 +511,12 @@ class TestSanitizeRepoUrl:
 
 class TestRedactUrlCredentials:
     """Guards the scrubber applied to git stderr before it reaches an agent."""
+
+    def test_redacts_through_last_at_sign_in_authority(self):
+        from oduflow.naming import redact_url_credentials
+
+        text = "fatal: https://user:p@ss@host:8443/path@ref"
+        assert redact_url_credentials(text) == "fatal: https://***@host:8443/path@ref"
 
     def test_redacts_credentials_embedded_in_free_text(self):
         from oduflow.naming import redact_url_credentials
