@@ -9,7 +9,12 @@ import pytest
 from oduflow import git_ops
 from oduflow.docker_ops import env_ops, image_policy, odoo_ops, service_ops, volume_ops
 from oduflow.env_credentials import generate_pg_username
-from oduflow.errors import ConflictError, NotFoundError, PrerequisiteNotMetError
+from oduflow.errors import (
+    ConflictError,
+    FlowError,
+    NotFoundError,
+    PrerequisiteNotMetError,
+)
 from oduflow.naming import get_repo_path, get_workspace_path
 from oduflow.settings import Settings, TeamSettings
 
@@ -19,6 +24,7 @@ def team(tmp_path):
     return TeamSettings(
         team_id="1",
         data_dir=str(tmp_path),
+        port_registry_path=str(tmp_path / "ports.json"),
         port_range_start=50000,
         port_range_end=50100,
     )
@@ -127,6 +133,40 @@ def test_teardown_checks_database_and_role_before_stopping(
     container.stop.assert_not_called()
     drop.assert_not_called()
     assert all(c.args[2].startswith("SELECT") for c in sql.call_args_list)
+
+
+def test_failed_drop_preserves_workspace_and_allows_retry(team, settings):
+    import docker
+
+    workspace = Path(get_workspace_path("main", team.workspaces_dir))
+    workspace.mkdir(parents=True)
+    (workspace / "filestore").mkdir()
+    client = MagicMock()
+    container = client.containers.get.return_value
+    container.labels = {settings.team_label: "1", settings.branch_label: "main"}
+    with (
+        patch.object(env_ops, "get_client", return_value=client),
+        patch.object(env_ops, "_forget_agent_environment"),
+        patch.object(env_ops, "_maybe_delete_env_branch") as branch,
+        patch.object(env_ops, "load_credentials", return_value={"pg_user": "u_1_main"}),
+        patch.object(
+            env_ops, "_exec_sql", side_effect=["", RuntimeError("offline"), "", ""]
+        ),
+        patch.object(env_ops, "_drop_pg_role") as drop,
+        patch.object(env_ops, "_unmount_filestore") as unmount,
+    ):
+        with pytest.raises(FlowError, match="workspace was retained"):
+            env_ops.delete_environment(settings, team, "main", delete_branch=True)
+        container.remove.assert_called_once()
+        assert (workspace / "filestore").exists()
+        branch.assert_not_called()
+        drop.assert_not_called()
+        unmount.assert_not_called()
+
+        client.containers.get.side_effect = docker.errors.NotFound("already gone")
+        assert env_ops.delete_environment(settings, team, "main") == []
+        drop.assert_called_once_with(client, settings, "u_1_main")
+        assert not workspace.exists()
 
 
 def test_alias_delete_leaves_canonical_environment_alone(team, settings):

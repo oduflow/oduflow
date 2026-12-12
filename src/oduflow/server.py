@@ -2372,7 +2372,9 @@ def recreate_environment(env_name: str, ctx: Context | None = None) -> str:
     """
     settings = _get_settings()
     team = _resolve_team(ctx)
-    result = env_ops.recreate_environment(settings, team, env_name)
+    result = env_ops.recreate_environment(
+        settings, team, env_name, check_unsanitized=_check_unsanitized_production_copy
+    )
     lines = [
         f"Environment '{env_name}' recreated from its recorded configuration.",
         *_environment_url_lines(result),

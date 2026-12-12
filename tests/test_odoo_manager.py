@@ -538,6 +538,15 @@ class TestCreateEnvironment:
             )
         return mock_docker_client.containers.run.call_args.kwargs["labels"]
 
+    @pytest.mark.parametrize("sanitize", [True, False])
+    def test_sanitization_is_recorded_without_stack_labels(
+        self, mock_docker_client, sanitize
+    ):
+        labels = self._created_labels(
+            mock_docker_client, branch_created=False, sanitize=sanitize
+        )
+        assert labels["oduflow.sanitize"] == str(sanitize).lower()
+
     def test_a_branch_created_from_base_is_labelled(self, mock_docker_client):
         labels = self._created_labels(mock_docker_client, branch_created=True)
         assert labels["oduflow.git_branch_created"] == "true"

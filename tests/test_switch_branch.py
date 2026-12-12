@@ -880,6 +880,34 @@ def test_switch_restores_all_repos_from_target_code(dependency_switch, files):
     assert len(state.containers) == 2
 
 
+@pytest.mark.parametrize("keep_custom", [True, False])
+def test_switch_removes_obsolete_extra_mounts_and_revisions(
+    dependency_switch, keep_custom
+):
+    state = dependency_switch
+    labels = state.current.labels
+    labels["oduflow.extra_addons"] = json.dumps({"custom": "main", "old": "main"})
+    labels["oduflow.extra_addons_revisions"] = json.dumps(
+        {"custom": "old", "old": "obsolete"}
+    )
+    state.current.attrs["HostConfig"]["Binds"].append(
+        "/cache/old/obsolete:/mnt/extra-addons-old:ro"
+    )
+    extras = {"custom": "main"} if keep_custom else {}
+    state.switch(extra_addons=extras)
+
+    # No remaining checkout changed, so the initial label update was the
+    # only chance to remove obsolete mounts.
+    assert len(state.containers) == 2
+    bindings = state.current.attrs["HostConfig"]["Binds"]
+    assert not any(":/mnt/extra-addons-old:" in b for b in bindings)
+    assert any(":/mnt/extra-addons:" in b for b in bindings)
+    assert any(":/mnt/extra-addons-custom:" in b for b in bindings) == keep_custom
+    assert json.loads(state.current.labels["oduflow.extra_addons_revisions"]) == (
+        {"custom": "old"} if keep_custom else {}
+    )
+
+
 @pytest.mark.parametrize("files", [[], ["requirements.txt"]])
 def test_extra_mount_recreate_installs_once_in_final_container(
     dependency_switch, files
