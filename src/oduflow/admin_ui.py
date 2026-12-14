@@ -7,8 +7,8 @@ so the console is not part of the team dashboard: it has its own credential
 the team auth middleware lets ``/admin`` through untouched. While the
 password is empty the console does not exist (every path is a 404).
 
-All reads and writes go through :mod:`oduflow.config_store`; this module is
-only HTTP plumbing. See specs/0077-server-settings-console.md.
+Configuration transactions go through :mod:`oduflow.config_store`. See
+specs/0077-server-settings-console.md.
 """
 
 from __future__ import annotations
@@ -34,7 +34,7 @@ from starlette.responses import (
 )
 from starlette.routing import BaseRoute, Route
 
-from oduflow import branding, config_store, feedback, ui_totp
+from oduflow import branding, config_store, feedback, maintenance, ui_totp
 from oduflow import config_schema as schema
 from oduflow.errors import BusyError, ConfigError, ConflictError, FlowError
 from oduflow.locking import LockManager
@@ -637,6 +637,48 @@ def build_admin_routes(
         body = await _json_body(request)
         return JSONResponse(await run_in_threadpool(_pitr, body, _client_ip(request)))
 
+    def maintenance_directory() -> pathlib.Path:
+        data_dir = get_settings().base_data_dir
+        if not data_dir:
+            raise ConfigError("The server data directory is unavailable.")
+        return pathlib.Path(data_dir) / maintenance.DIRECTORY
+
+    def _maintenance_state() -> dict[str, Any]:
+        try:
+            return {"ok": True, **maintenance.state(maintenance_directory())}
+        except ValueError as exc:
+            raise ConfigError(
+                f"Cannot read the maintenance schedule or status: {exc}"
+            ) from exc
+
+    def _save_maintenance(body: dict[str, Any], ip: str) -> dict[str, Any]:
+        try:
+            state = maintenance.save_schedule(
+                maintenance_directory(),
+                {"jobs": body.get("jobs"), "paused": body.get("paused")},
+                body.get("revision"),
+            )
+        except maintenance.StaleScheduleError as exc:
+            raise ConflictError(str(exc)) from exc
+        except ValueError as exc:
+            raise ConfigError(str(exc)) from exc
+        logger.info("Server settings console: maintenance schedule saved from %s", ip)
+        return {"ok": True, **state}
+
+    async def api_maintenance(request: Request) -> Response:
+        if request.method == "GET":
+            return JSONResponse(
+                await run_in_threadpool(_maintenance_state),
+                headers={"Cache-Control": "no-store"},
+            )
+        body = await _json_body(request)
+        return JSONResponse(
+            await run_in_threadpool(
+                _mutate, _save_maintenance, body, _client_ip(request)
+            ),
+            headers={"Cache-Control": "no-store"},
+        )
+
     def _schedule_restart(ip: str) -> dict[str, Any]:
         nonlocal restarting
         if runtime is None or runtime.restart is None:
@@ -704,5 +746,10 @@ def build_admin_routes(
         Route(f"{PREFIX}/api/wal", guarded(api_wal), methods=["GET"]),
         Route(f"{PREFIX}/api/wal/control", guarded(api_wal_control), methods=["POST"]),
         Route(f"{PREFIX}/api/pitr", guarded(api_pitr), methods=["POST"]),
+        Route(
+            f"{PREFIX}/api/maintenance",
+            guarded(api_maintenance),
+            methods=["GET", "POST"],
+        ),
         Route(f"{PREFIX}/api/restart", guarded(api_restart), methods=["POST"]),
     ]

@@ -110,6 +110,7 @@ precursors).
 | [0087](0087-pgvector-default-image.md) | 2026-12-05 | pgvector in the default PostgreSQL image: superuser provisions `vector` into empty databases only, restores filter just the extension comment, template imports validate then swap |
 | [0088](0088-loopback-access-to-traefik-environments.md) | 2026-11-23 | Stable loopback ports for host-local agents alongside public Traefik environment URLs |
 | [0089](0089-production-wal-availability.md) | 2026-11-26 | Keep production available during archive storage outages while retaining WAL locally |
+| [0090](0090-host-maintenance-schedule.md) | 2026-12-13 | Schedule host maintenance in the server console while retaining host cron and the shared lock |
 
 ## Design docs
 

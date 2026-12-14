@@ -12596,17 +12596,75 @@ For authenticator-app 2FA, run `oduflow ui-2fa setup --admin` on the server
 | Coding agent | Agent image and model overrides |
 | Production | Production hosting, workers cap, WAL safety thresholds |
 | Backups | S3 backups: enable, credentials, schedule, retention |
+| Nightly maintenance | Daily UTC schedule and last result for host maintenance jobs |
 | Cluster DR | Cluster WAL archiving status and control, base-backup inventory, whole-cluster PITR |
 | Storage, Database | Shown read-only (see below) |
 | Console access | The console's own password |
 | Raw TOML | The whole file, for anything the forms do not cover |
 | History | Every save, with a diff and one-click revert |
 
-Every field shows its TOML key, the default that applies when the key is
+Configuration fields show their TOML key, the default that applies when the key is
 absent, and a badge saying when a change takes effect. Clearing a field
 removes the key from the file, so the default applies again. The file keeps
 your comments and layout: a key that the bundled template documents as a
 commented-out line is uncommented in place.
+
+## Nightly maintenance
+
+The **Nightly maintenance** section manages three optional jobs: run
+the host's template refresh script, run its cleanup, and restart selected
+Docker containers. The host chooses the script and containers at installation.
+Set a cron expression in UTC and enable each job individually. Use
+**Pause all jobs** to suspend future launches while keeping their individual
+settings. Saving takes effect on the next dispatch. A command that is
+already running continues to completion.
+
+Expressions have five numeric fields in order: minute, hour, day of month,
+month, and weekday. Use lists, ranges, and steps, for example
+`0 4 * * 1-5` for weekdays at 04:00 UTC or `*/15 8-10 * * 1-5`
+for every 15 minutes from 08:00 through 10:45 UTC on weekdays.
+Sunday is `0` or `7`. When both day fields are restricted, either one can
+match, as in standard cron. The console shows the next matching slot.
+
+**Run history** keeps the latest 20 entries per job, including skips when
+the maintenance lock is busy. It shows start and finish times, duration,
+result, and the command's exit code when available. Expand an entry's
+output to see up to the last 4 KiB of combined stdout and stderr. The complete
+output remains in the host log. Only the server console can read history
+through the web interface.
+
+On the Docker host, install `src/oduflow/maintenance.py` from the same
+Oduflow revision as a root-owned file, for example
+`/usr/local/lib/oduflow/maintenance.py`. It runs with Python 3.10+ and the
+standard library. Create a `maintenance` subdirectory of the Oduflow data
+directory, using its host-side path. Give the Oduflow service user write access
+to that directory and restrict it to the service user and host administrators.
+The host dispatcher and the console must see the same files.
+
+For example, for a host data mount at `/srv/oduflow/data`, add this single
+line to root's crontab. Replace the script path with the existing root-owned
+script and list the containers to restart:
+
+```cron
+* * * * * /usr/bin/python3 /usr/local/lib/oduflow/maintenance.py --state-dir /srv/oduflow/data/maintenance --lock-file /run/lock/oduflow-maintenance.lock --script /srv/oduflow/maintenance.sh --restart-container paseo --restart-container oduflow-oduflow-1 >> /var/log/oduflow-maintenance.log 2>&1
+```
+
+The dispatcher calls the script with either `refresh-template` or `cleanup`.
+Keep command definitions in the root-owned script and crontab. The dispatcher
+holds the maintenance lock around each command, so the script must not
+reacquire that same lock. A busy job causes subsequent slots to be skipped,
+with no catch-up on the next minute. If multiple jobs are due in the same
+minute, the first one in the table takes the slot.
+
+On a fresh setup, all jobs start disabled, with times of 04:00, 05:00 and
+06:00 UTC. When migrating from separate cron entries, install the dispatcher
+with the jobs disabled and check that the console says it is active. Remove
+the three old entries before enabling the jobs in the console. The log stays
+on the host, including while Oduflow restarts.
+
+When upgrading an existing dispatcher, replace the host copy with the new
+version. The console enables editing after the updated dispatcher checks in.
+Existing `HH:MM` entries carry over as daily UTC expressions.
 
 ## When a change takes effect
 
