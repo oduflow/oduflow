@@ -61,6 +61,33 @@ def test_rename_carries_the_share_over(tmp_path):
     assert env_share.get(team, "old") is None
 
 
+def test_revoke_covers_every_spelling_of_the_name(tmp_path):
+    """'feature-x' addresses the environment shared as 'feature/x', so a
+    delete through it must not leave the link valid for the next 'feature/x'."""
+    team = _team(tmp_path)
+    secret = env_share.create_or_get(team, "feature/x")
+    assert env_share.revoke(team, "feature-x") is True
+    assert not env_share.verify(team, "feature/x", secret)
+
+
+def test_rename_never_carries_over_another_spellings_share(tmp_path):
+    """rename receives the environment's recorded name, so a share under
+    another spelling was left by a deleted environment: the renamed one must
+    not become reachable with its link."""
+    team = _team(tmp_path)
+    stale = env_share.create_or_get(team, "feature/x")
+    env_share.rename(team, "feature-x", "demo")
+    assert not env_share.verify(team, "demo", stale)
+    assert env_share.get(team, "feature/x") is None
+
+
+def test_rename_drops_a_stale_share_under_the_target_name(tmp_path):
+    team = _team(tmp_path)
+    stale = env_share.create_or_get(team, "feature/x")
+    env_share.rename(team, "tmp", "feature/x")
+    assert not env_share.verify(team, "feature/x", stale)
+
+
 def test_shares_of_different_environments_are_independent(tmp_path):
     team = _team(tmp_path)
     a = env_share.create_or_get(team, "a")

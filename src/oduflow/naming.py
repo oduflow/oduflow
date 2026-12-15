@@ -2,6 +2,7 @@ import hashlib
 import os
 import re
 import shlex
+from collections.abc import Iterable
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse, urlunparse
@@ -309,6 +310,23 @@ def validate_domain(domain: str) -> str:
     return normalized
 
 
+def env_key(env_name: str) -> str:
+    """The environment an *env_name* addresses.
+
+    Container and workspace names fold ``/`` to ``-``, so ``feature/x`` and
+    ``feature-x`` reach the same environment. The credential registries
+    (``env_tokens``, ``env_share``) key records by the spelling they were
+    created under and use this to drop every spelling of a deleted environment.
+    """
+    return env_name.replace("/", "-")
+
+
+def same_env_names(names: Iterable[str], env_name: str) -> list[str]:
+    """The names among *names* that address the same environment as *env_name*."""
+    key = env_key(env_name)
+    return [name for name in names if env_key(name) == key]
+
+
 def slugify_branch(env_name: str) -> str:
     slug = env_name.replace("/", "-")
     slug = re.sub(r"[^a-zA-Z0-9_-]", "", slug)
@@ -352,7 +370,7 @@ def get_resource_name(
     containers are renamed to this scheme by startup migration
     0001-team-scoped-container-names.
     """
-    return f"{prefix}{team_id}-{env_name.replace('/', '-')}-{resource_type}"
+    return f"{prefix}{team_id}-{env_key(env_name)}-{resource_type}"
 
 
 def get_service_container_name(name: str, prefix: str, team_id: str) -> str:
@@ -421,7 +439,7 @@ def get_agent_env_tmp_dir(uid: int) -> str:
 
 
 def get_workspace_path(env_name: str, workspaces_dir: str) -> str:
-    return os.path.join(workspaces_dir, env_name.replace("/", "-"))
+    return os.path.join(workspaces_dir, env_key(env_name))
 
 
 def get_repo_path(env_name: str, workspaces_dir: str) -> str:
