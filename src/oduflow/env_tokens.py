@@ -29,6 +29,11 @@ The file holds credentials, so it is written 0600, with the same concurrency
 discipline as the sibling registries (per-path thread mutex + flock, unique
 temp file per write).
 
+Reading is deliberately asymmetric. Token resolution treats an unreadable
+registry as "no tokens", so a request fails closed; the read-modify-write
+behind a mutation refuses to proceed instead, because rebuilding the file from
+an empty dict would silently wipe every other environment's token.
+
 ``resolve_token`` maps an incoming token to a ``(team_id, env_name)`` pair:
 
 - a team ``auth_token`` from settings -> ``(team_id, None)``  [full access]
@@ -69,6 +74,11 @@ _path_locks: dict[str, threading.Lock] = {}
 _cache_lock = threading.Lock()
 # path -> ((st_ino, st_mtime_ns, st_size), {token: env_name})
 _cache: dict[str, tuple[tuple[int, int, int], dict[str, str]]] = {}
+# Registries whose last read failed. A read error is deliberately not cached
+# as an empty map (see _reverse_map), and token lookups run on every HTTP
+# request, so this keeps the warning to one per outage instead of one per
+# request. Guarded by _cache_lock.
+_read_errors: set[str] = set()
 
 
 def tokens_path(team: TeamSettings) -> str:
@@ -106,19 +116,33 @@ def _file_lock(path: str) -> Iterator[None]:
             os.close(fd)
 
 
-def _load(path: str) -> dict[str, dict[str, Any]]:
-    if not os.path.isfile(path):
-        return {}
+def _read(path: str) -> dict[str, dict[str, Any]]:
+    """The stored records. Only a missing file is an empty registry; an
+    unreadable one raises OSError (never checked with os.path.isfile, which
+    also answers False when the file cannot be reached)."""
     try:
         with open(path) as f:
             data = json.load(f)
-        if not isinstance(data, dict):
-            # Valid JSON of the wrong shape (a truncated write leaving `null`,
-            # a hand-edit). Treat as "no tokens": every lookup fails closed.
-            logger.warning("Ignoring malformed MCP token registry %s", path)
-            return {}
-        return {k: dict(v) for k, v in data.items() if isinstance(v, dict)}
-    except (json.JSONDecodeError, ValueError, OSError) as e:
+    except FileNotFoundError:
+        return {}
+    except ValueError as e:
+        # Unparseable (a truncated write, a hand-edit). Treat as "no tokens"
+        # and let a mutation write over it.
+        logger.warning("Ignoring malformed MCP token registry %s: %s", path, e)
+        return {}
+    if not isinstance(data, dict):
+        # Valid JSON of the wrong shape, e.g. `null`. Same treatment.
+        logger.warning("Ignoring malformed MCP token registry %s", path)
+        return {}
+    return {k: dict(v) for k, v in data.items() if isinstance(v, dict)}
+
+
+def _load(path: str) -> dict[str, dict[str, Any]]:
+    """``_read`` for a lookup: a registry that cannot be read means "no
+    tokens", so the request fails closed rather than erroring."""
+    try:
+        return _read(path)
+    except OSError as e:
         logger.warning("Could not load MCP token registry %s: %s", path, e)
         return {}
 
@@ -147,13 +171,14 @@ def _mutate(
     """Run ``fn(records)`` under the lock; save when it returns True.
 
     Not best-effort: a lost write here means a credential the caller is about
-    to hand out would never authenticate, so OSError propagates.
+    to hand out would never authenticate — and a lost *read* would drop every
+    other environment's token — so OSError propagates and nothing is written.
     """
     if not team.data_dir:
         raise ValueError("Team data_dir is required for environment MCP tokens.")
     path = tokens_path(team)
     with _file_lock(path):
-        records = _load(path)
+        records = _read(path)
         if fn(records):
             _save(path, records)
 
@@ -219,12 +244,32 @@ def revoke(team: TeamSettings, env_name: str) -> bool:
     return removed
 
 
-def remove(team: TeamSettings, env_name: str) -> None:
-    """Drop the record of a deleted environment (best-effort cleanup)."""
+def remove(team: TeamSettings, env_name: str) -> str | None:
+    """Drop the record of a deleted environment.
+
+    Non-fatal: by the time this runs the environment is already gone, so a
+    failure must not abort the teardown. It is not invisible either — the
+    returned message is surfaced to the operator, because a surviving record
+    would authorize /mcp/<env> for a future environment of this name.
+    """
+    if not team.data_dir:
+        # The team keeps no registry, so there is nothing to drop and nothing
+        # to warn about (same answer as get()).
+        return None
     try:
         revoke(team, env_name)
     except (OSError, ValueError) as e:
-        logger.warning("Could not drop MCP token record for '%s': %s", env_name, e)
+        logger.warning(
+            "Could not revoke the MCP token of '%s': %s",
+            env_name,
+            e,
+            extra={"env_name": env_name},
+        )
+        # The message reaches MCP clients and the dashboard; the registry path
+        # inside the OSError stays in the log.
+        reason = getattr(e, "strerror", None) or "the registry is not accessible"
+        return f"Failed to revoke the MCP token of '{env_name}': {reason}"
+    return None
 
 
 def rename(team: TeamSettings, old_name: str, new_name: str) -> None:
@@ -260,6 +305,7 @@ def _reverse_map(team: TeamSettings) -> dict[str, str]:
     except OSError:
         with _cache_lock:
             _cache.pop(path, None)
+            _read_errors.discard(path)
         return {}
     # os.replace swaps in a fresh inode, so this key changes on every write
     # even within one mtime granule.
@@ -268,7 +314,22 @@ def _reverse_map(team: TeamSettings) -> dict[str, str]:
         cached = _cache.get(path)
         if cached is not None and cached[0] == key:
             return cached[1]
-    records = _load(path)
+    try:
+        records = _read(path)
+    except OSError as e:
+        # Fail closed, but do not cache it: chmod leaves ino/mtime/size alone,
+        # so a cached empty map would keep every token dead long after the
+        # operator fixed the permissions. Logged once per outage instead,
+        # because this runs on every request.
+        with _cache_lock:
+            _cache.pop(path, None)
+            first = path not in _read_errors
+            _read_errors.add(path)
+        if first:
+            logger.warning("Could not load MCP token registry %s: %s", path, e)
+        return {}
+    with _cache_lock:
+        _read_errors.discard(path)
     reverse = {
         record["token"]: env_name
         for env_name, record in records.items()
@@ -317,3 +378,4 @@ def invalidate_cache() -> None:
     """Drop the cached reverse maps; the next lookup re-reads the registries."""
     with _cache_lock:
         _cache.clear()
+        _read_errors.clear()

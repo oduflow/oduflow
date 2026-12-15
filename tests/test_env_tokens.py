@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import builtins
+import contextlib
 import json
+import logging
 import os
+import pathlib
 import stat
 import threading
+from unittest.mock import patch
 
 import pytest
 
@@ -32,6 +37,24 @@ def _settings(tmp_path) -> Settings:
             ),
         }
     )
+
+
+@contextlib.contextmanager
+def _unreadable(path: str):
+    """Make one path fail to open, as a lost permission or a disk error would.
+
+    Done by patching ``open`` rather than with chmod: the suite can run as
+    root, which ignores the permission bits.
+    """
+    real_open = builtins.open
+
+    def fake_open(file, *args, **kwargs):
+        if str(file) == path:
+            raise PermissionError(13, "Permission denied", path)
+        return real_open(file, *args, **kwargs)
+
+    with patch("builtins.open", fake_open):
+        yield
 
 
 @pytest.fixture(autouse=True)
@@ -281,3 +304,98 @@ def test_no_data_dir_is_tokenless(tmp_path):
     assert env_tokens.get(team, "main") is None
     with pytest.raises(ValueError):
         env_tokens.create_or_get(team, "main")
+
+
+def test_writes_refuse_an_unreadable_registry(tmp_path):
+    """A read error must not be mistaken for an empty registry: rebuilding the
+    file from one would drop every other environment's token."""
+    s = _settings(tmp_path)
+    team = s.teams["1"]
+    a = env_tokens.create_or_get(team, "a")
+    b = env_tokens.create_or_get(team, "b")
+    path = env_tokens.tokens_path(team)
+    before = pathlib.Path(path).read_bytes()
+
+    with _unreadable(path):
+        with pytest.raises(OSError):
+            env_tokens.create_or_get(team, "c")
+        with pytest.raises(OSError):
+            env_tokens.adopt(team, "c", "legacy-token")
+        with pytest.raises(OSError):
+            env_tokens.revoke(team, "a")
+
+    assert pathlib.Path(path).read_bytes() == before
+    # Nothing was lost, and the refused token was never recorded.
+    assert env_tokens.get(team, "a") == a
+    assert env_tokens.get(team, "b") == b
+    assert env_tokens.get(team, "c") is None
+    assert env_tokens.resolve_token(s, a) == ("1", "a")
+
+
+def test_lookups_fail_closed_on_an_unreadable_registry(tmp_path):
+    s = _settings(tmp_path)
+    team = s.teams["1"]
+    token = env_tokens.create_or_get(team, "a")
+    with _unreadable(env_tokens.tokens_path(team)):
+        assert env_tokens.get(team, "a") is None
+        assert env_tokens.resolve_token(s, token) is None
+        # Team tokens come from settings, so full access still resolves.
+        assert env_tokens.resolve_token(s, "team-tok-1") == ("1", None)
+    # Recovery takes no cache invalidation: a chmod leaves the file's
+    # inode/mtime/size — the reverse map's cache key — untouched, so a cached
+    # empty map would keep the token dead.
+    assert env_tokens.resolve_token(s, token) == ("1", "a")
+
+
+def test_cleanup_stays_non_fatal_on_an_unreadable_registry(tmp_path):
+    """Deleting or renaming an environment must not fail on the registry, but
+    a failed revoke has to be reported back."""
+    s = _settings(tmp_path)
+    team = s.teams["1"]
+    token = env_tokens.create_or_get(team, "a")
+    with _unreadable(env_tokens.tokens_path(team)):
+        msg = env_tokens.remove(team, "a")
+        assert msg and "'a'" in msg
+        env_tokens.rename(team, "a", "b")
+    assert env_tokens.get(team, "a") == token
+    assert env_tokens.get(team, "b") is None
+
+
+def test_missing_registry_is_empty_not_an_error(tmp_path):
+    # A data dir that does not exist yet: the file is absent, not unreachable.
+    s = _settings(tmp_path)
+    team = s.teams["1"]
+    assert not os.path.exists(team.data_dir)
+    assert env_tokens.get(team, "a") is None
+    assert env_tokens.resolve_token(s, "anything") is None
+    token = env_tokens.create_or_get(team, "a")
+    assert env_tokens.resolve_token(s, token) == ("1", "a")
+
+
+def test_an_unreadable_registry_is_logged_once_not_per_request(tmp_path, caplog):
+    """Token lookups run on every HTTP request and a read error is not cached,
+    so the warning has to be throttled by hand."""
+    s = _settings(tmp_path)
+    team = s.teams["1"]
+    token = env_tokens.create_or_get(team, "a")
+    path = env_tokens.tokens_path(team)
+
+    with _unreadable(path):
+        with caplog.at_level(logging.WARNING, logger="oduflow"):
+            for _ in range(20):
+                assert env_tokens.resolve_token(s, token) is None
+
+    complaints = [
+        r for r in caplog.records if "Could not load MCP token registry" in r.message
+    ]
+    assert len(complaints) == 1
+    # And the outage is forgotten once a read succeeds, so the next one is
+    # reported rather than silently swallowed.
+    assert env_tokens.resolve_token(s, token) == ("1", "a")
+    assert path not in env_tokens._read_errors
+
+
+def test_remove_says_nothing_about_a_team_without_a_registry():
+    # No data_dir means no tokens to drop: a teardown must not warn about a
+    # credential that cannot exist.
+    assert env_tokens.remove(TeamSettings(team_id="9"), "a") is None
