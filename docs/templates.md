@@ -472,7 +472,13 @@ An OS/process crash during refresh can leave a workspace
 and overlay recovery for that workspace until an operator reconciles the
 recorded database names, old/new filestore paths and pin, and restores the
 recorded restart policy. In this case it retains recovery files/generations;
-do not simply delete the journal. Ordinary caught failures roll back
+do not simply delete the journal. While the journal exists, `oduflow cleanup`
+leaves the databases it names alone (one of them holds the environment's own
+data) and a PostgreSQL major upgrade refuses to start, naming the journal.
+Staged databases left behind without a journal are reported and removed by
+`oduflow cleanup` like any other orphan, except those with the pre-team
+`oduflow_sync_*`/`oduflow_previous_*` names: cleanup never reports them, so
+drop them by hand (a PostgreSQL major upgrade discards them). Ordinary caught failures roll back
 automatically. A new sync will report the affected environment as failed.
 
 ### Cron when Oduflow runs in Docker

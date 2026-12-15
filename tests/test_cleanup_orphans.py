@@ -6,16 +6,18 @@ AttributeError on every orphan, which was swallowed, so the command silently
 removed nothing.
 """
 
+import json
 import os
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 
-from oduflow import image_builds, server
+from oduflow import image_builds, server, template_generations
 from oduflow.docker_ops import system_ops
 from oduflow.errors import BusyError
 from oduflow.locking import LockManager
+from oduflow.naming import get_env_refresh_db_name
 from oduflow.settings import Settings, TeamSettings
 
 
@@ -28,13 +30,13 @@ class _FakeClient:
     containers = _FakeContainers()
 
 
-def _team_and_settings(tmp_path):
+def _team_and_settings(tmp_path, team_id="1"):
     team = TeamSettings(
-        team_id="1",
+        team_id=team_id,
         data_dir=str(tmp_path),
         port_registry_path=str(tmp_path / "ports.json"),
     )
-    settings = Settings(base_data_dir=str(tmp_path), teams={"1": team})
+    settings = Settings(base_data_dir=str(tmp_path), teams={team_id: team})
     return team, settings
 
 
@@ -350,6 +352,35 @@ def test_cleanup_orphans_drops_only_role_unused_by_renamed_environment(tmp_path)
     assert result["orphan_roles"] == ["u_1_unused"]
 
 
+def test_long_branch_database_cut_by_postgres_is_not_an_orphan(tmp_path):
+    """PostgreSQL stores an over-long database name cut to 63 bytes."""
+    team, settings = _team_and_settings(tmp_path)
+    branch = "feature/" + "x" * 70
+    stored = system_ops.get_db_name(branch, team.team_id)[:63]
+    container = SimpleNamespace(
+        name="oduflow-1-long-odoo", labels={settings.branch_label: branch}
+    )
+    client = _FakeClient()
+    client.containers = SimpleNamespace(list=lambda **_kwargs: [container])
+
+    def sql_result(_client, _settings, statement, **_kwargs):
+        if "FROM pg_database" in statement:
+            return "\n".join(
+                f"{name}|pg_default|{settings.db_user}"
+                for name in (stored, "oduflow_1_gone")
+            )
+        return ""
+
+    with (
+        patch.object(system_ops, "get_client", return_value=client),
+        patch.object(system_ops, "_exec_sql", side_effect=sql_result),
+        patch("oduflow.port_registry._load_registry", return_value={}),
+    ):
+        result = system_ops.cleanup_orphans(settings, team)
+
+    assert result["orphan_databases"] == ["oduflow_1_gone"]
+
+
 def test_run_cleanup_prints_orphan_roles(tmp_path, capsys):
     team, settings = _team_and_settings(tmp_path)
     result = {
@@ -540,3 +571,157 @@ def test_cleanup_rejects_conflicting_modes(monkeypatch, flags, capsys):
     cleanup.assert_not_called()
     diagnostic = capsys.readouterr().err
     assert "--dry-run" in diagnostic and "--force" in diagnostic
+
+
+class TestEnvironmentRefreshDatabases:
+    """A refresh's scratch databases share the team's environment prefix, so
+    cleanup now meets them. One a journal names is the material a recovery
+    needs — after the swap it holds the environment's own data."""
+
+    TOKEN = "0123456789abcdef"
+
+    def _staged_and_backup(self, team_id="1"):
+        return (
+            get_env_refresh_db_name(team_id, "sync", self.TOKEN),
+            get_env_refresh_db_name(team_id, "previous", self.TOKEN),
+        )
+
+    def _journal(self, team, env_name, **fields):
+        workspace = os.path.join(team.workspaces_dir, env_name)
+        os.makedirs(workspace, exist_ok=True)
+        # A workspace with a live container of its own; cleanup must not take
+        # the environment itself for an orphan while we are at it.
+        path = os.path.join(workspace, template_generations.JOURNAL)
+        with open(path, "w") as f:
+            json.dump(fields, f)
+        return path
+
+    def _cleanup(self, settings, team, present, **kwargs):
+        # A bare name is placed and owned the way a refresh creates it: in the
+        # team's tablespace, owned by a role cleanup may attribute to the team.
+        tablespace = system_ops.get_tablespace_name(team.team_id)
+        rows = [
+            row if "|" in row else f"{row}|{tablespace}|{settings.db_user}"
+            for row in present
+        ]
+
+        def sql_result(_client, _settings, statement, **_kwargs):
+            if "FROM pg_database" in statement:
+                return "\n".join(rows)
+            return ""
+
+        with (
+            patch.object(system_ops, "get_client", return_value=_FakeClient()),
+            patch.object(system_ops, "_exec_sql", side_effect=sql_result) as sql,
+            patch("oduflow.port_registry._load_registry", return_value={}),
+            patch("oduflow.port_registry._save_registry"),
+        ):
+            result = system_ops.cleanup_orphans(settings, team, **kwargs)
+        self.dropped = [
+            c.args[2] for c in sql.call_args_list if "DROP DATABASE" in c.args[2]
+        ]
+        return result
+
+    def test_a_journals_databases_are_never_orphans(self, tmp_path):
+        team, settings = _team_and_settings(tmp_path)
+        staged, backup = self._staged_and_backup()
+        self._journal(
+            team, "dev", env_db="oduflow_1_dev", staged_db=staged, backup_db=backup
+        )
+        result = self._cleanup(settings, team, [staged, backup], dry_run=False)
+        assert result["orphan_databases"] == []
+        assert self.dropped == []
+
+    def test_a_legacy_journals_databases_are_never_orphans(self, tmp_path):
+        """Journals on live servers still carry the team-less names, and a
+        team called "sync" sees them under its own environment prefix."""
+        team, settings = _team_and_settings(tmp_path, team_id="sync")
+        legacy = ["oduflow_sync_" + "a" * 32, "oduflow_previous_" + "a" * 32]
+        self._journal(team, "dev", staged_db=legacy[0], backup_db=legacy[1])
+        result = self._cleanup(settings, team, legacy, dry_run=False)
+        assert result["orphan_databases"] == []
+        assert self.dropped == []
+
+    def test_a_legacy_database_is_no_environment_of_the_team_that_shares_its_prefix(
+        self, tmp_path
+    ):
+        """Without the journal they are not this team's to delete either: the
+        legacy namespace was minted outside every team."""
+        team, settings = _team_and_settings(tmp_path, team_id="sync")
+        legacy = ["oduflow_sync_" + "a" * 32, "oduflow_previous_" + "b" * 32]
+        result = self._cleanup(settings, team, legacy, dry_run=False)
+        assert result["orphan_databases"] == []
+        assert self.dropped == []
+
+    def test_a_refresh_database_without_a_journal_is_an_orphan(self, tmp_path):
+        team, settings = _team_and_settings(tmp_path)
+        staged, backup = self._staged_and_backup()
+        # Another environment's journal protects its own databases only.
+        other_staged, other_backup = self._staged_and_backup()
+        other_staged = other_staged.replace(self.TOKEN, "f" * 16)
+        other_backup = other_backup.replace(self.TOKEN, "f" * 16)
+        self._journal(team, "dev", staged_db=other_staged, backup_db=other_backup)
+
+        preview = self._cleanup(settings, team, [staged, backup, other_staged])
+        assert sorted(preview["orphan_databases"]) == sorted([backup, staged])
+        assert self.dropped == []
+
+        result = self._cleanup(
+            settings,
+            team,
+            [staged, backup, other_staged],
+            dry_run=False,
+            only={"orphan_databases": [staged]},
+        )
+        assert result["orphan_databases"] == [staged]
+        assert self.dropped == [f'DROP DATABASE IF EXISTS "{staged}" WITH (FORCE);']
+
+    def test_a_refresh_database_placed_or_owned_elsewhere_is_not_this_teams(
+        self, tmp_path
+    ):
+        """A name is not enough: the tablespace and owner vetoes that guard an
+        environment database guard a refresh database too."""
+        team, settings = _team_and_settings(tmp_path)
+        staged, backup = self._staged_and_backup()
+        result = self._cleanup(
+            settings,
+            team,
+            [
+                f"{staged}|oduflow_team_2|{settings.db_user}",
+                f"{backup}|{system_ops.get_tablespace_name('1')}|u_2_main",
+            ],
+            dry_run=False,
+        )
+        assert result["orphan_databases"] == []
+        assert self.dropped == []
+
+    def test_an_unreadable_journal_keeps_every_refresh_database(self, tmp_path):
+        team, settings = _team_and_settings(tmp_path)
+        staged, _backup = self._staged_and_backup()
+        path = os.path.join(team.workspaces_dir, "dev", template_generations.JOURNAL)
+        os.makedirs(os.path.dirname(path))
+        with open(path, "w") as f:
+            f.write("{truncated")
+
+        result = self._cleanup(settings, team, [staged], dry_run=False)
+        assert result["orphan_databases"] == []
+        assert self.dropped == []
+        assert result["errors"] == [
+            f"Refresh journal {path}: unreadable, so the environment refresh "
+            "databases it names cannot be told apart from leftovers. None were "
+            "removed; inspect it."
+        ]
+
+    def test_an_environment_database_is_still_an_orphan(self, tmp_path):
+        """The refresh namespace is carved out of the environment prefix, so
+        the ordinary rule must keep working next to it."""
+        team, settings = _team_and_settings(tmp_path)
+        staged, _backup = self._staged_and_backup()
+        self._journal(team, "dev", staged_db=staged)
+        result = self._cleanup(
+            settings, team, [staged, "oduflow_1_dev", "oduflow_1__sync_" + "0" * 32]
+        )
+        assert sorted(result["orphan_databases"]) == [
+            "oduflow_1__sync_" + "0" * 32,
+            "oduflow_1_dev",
+        ]

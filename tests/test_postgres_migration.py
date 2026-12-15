@@ -12,9 +12,9 @@ from unittest.mock import MagicMock, call, patch
 
 import pytest
 
-from oduflow import postgres_migration
+from oduflow import postgres_migration, template_generations
 from oduflow.errors import BusyError, ExternalCommandError, PrerequisiteNotMetError
-from oduflow.naming import get_template_scratch_db_name
+from oduflow.naming import get_env_refresh_db_name, get_template_scratch_db_name
 from oduflow.settings import BackupSettings, Settings, TeamSettings
 
 pm = postgres_migration
@@ -653,6 +653,65 @@ class TestInventory:
         )
         assert databases == []
         assert not any(db in scratch for db, _query in self.queries)
+
+    def test_dev_leaves_refresh_scratch_databases_behind(self, tmp_path):
+        # What a crashed refresh left without a journal is disposable: the
+        # environment it belonged to is deleted before a dev upgrade anyway.
+        settings = _settings(tmp_path)
+        token = "0123456789abcdef"
+        scratch = [
+            get_env_refresh_db_name("1", "sync", token),
+            get_env_refresh_db_name("1", "previous", token),
+            # The names from before refresh databases joined the namespace.
+            "oduflow_sync_" + "a" * 32,
+            "oduflow_previous_" + "a" * 32,
+        ]
+        databases, _extensions, _restricted, _size = self._run(
+            settings, "dev", ["postgres", *scratch]
+        )
+        assert databases == []
+        assert not any(db in scratch for db, _query in self.queries)
+
+    @pytest.mark.parametrize("legacy", [False, True])
+    def test_dev_refuses_while_a_refresh_journal_claims_one(self, tmp_path, legacy):
+        """After the swap one of them holds the environment's own data, and
+        recovery needs the cluster the upgrade would remove."""
+        settings = _settings(tmp_path)
+        token = "0123456789abcdef"
+        if legacy:
+            staged, backup = "oduflow_sync_" + "a" * 32, "oduflow_previous_" + "a" * 32
+        else:
+            staged = get_env_refresh_db_name("1", "sync", token)
+            backup = get_env_refresh_db_name("1", "previous", token)
+        workspace = os.path.join(settings.teams["1"].workspaces_dir, "dev")
+        os.makedirs(workspace)
+        journal = os.path.join(workspace, template_generations.JOURNAL)
+        with open(journal, "w") as f:
+            json.dump({"env_db": "oduflow_1_dev", "backup_db": backup}, f)
+
+        with pytest.raises(PrerequisiteNotMetError) as exc_info:
+            self._run(settings, "dev", ["postgres", staged, backup])
+        message = str(exc_info.value)
+        assert f"{backup} (journal {journal})" in message
+        assert "finish the recovery" in message
+        # The cleanup hint would be a dead end: cleanup keeps these.
+        assert "oduflow cleanup" not in message
+        assert "back to 'postgres:15'" in message
+
+    def test_dev_refuses_while_a_refresh_journal_cannot_be_read(self, tmp_path):
+        settings = _settings(tmp_path)
+        staged = get_env_refresh_db_name("1", "sync", "0123456789abcdef")
+        workspace = os.path.join(settings.teams["1"].workspaces_dir, "dev")
+        os.makedirs(workspace)
+        journal = os.path.join(workspace, template_generations.JOURNAL)
+        with open(journal, "w") as f:
+            f.write("{truncated")
+
+        with pytest.raises(PrerequisiteNotMetError) as exc_info:
+            self._run(settings, "dev", ["postgres", staged])
+        message = str(exc_info.value)
+        assert staged in message and journal in message
+        assert "oduflow cleanup" not in message
 
     def test_prod_carries_registered_and_kept_productions(self, tmp_path):
         settings = _settings(tmp_path)
