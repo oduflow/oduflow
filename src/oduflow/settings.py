@@ -332,20 +332,17 @@ class TeamSettings:
         """Find nested templates without walking attachment trees.
 
         A template directory may be a symlink, e.g. after an operator moved a
-        large template to another disk. Each real directory is visited once,
-        so a link back to an ancestor cannot recurse forever.
+        large template to another disk. A link back to a directory on the
+        current path is skipped, so a loop cannot recurse forever. A link to
+        another template is listed under both names.
         """
         from oduflow.naming import validate_template_name
 
         templates_dir = os.path.join(self.data_dir, "templates")
         names: list[str] = []
-        visited: set[str] = set()
 
-        def visit(path: str, name: str) -> None:
-            real = os.path.realpath(path)
-            if real in visited:
-                return
-            visited.add(real)
+        def visit(path: str, name: str, ancestors: frozenset[str]) -> None:
+            ancestors = ancestors | {os.path.realpath(path)}
             with os.scandir(path) as entries:
                 children = [
                     entry
@@ -353,7 +350,7 @@ class TeamSettings:
                     if not entry.name.startswith(".")
                     and not (name and entry.name == "filestore")
                     and entry.is_dir()
-                    and os.path.realpath(entry.path) not in visited
+                    and os.path.realpath(entry.path) not in ancestors
                 ]
             # Keep empty leaves (e.g. a template whose DB alone was loaded).
             # A directory can also hold a template and nested templates.
@@ -365,10 +362,10 @@ class TeamSettings:
                     validate_template_name(child)
                 except ValueError:
                     continue
-                visit(entry.path, child)
+                visit(entry.path, child, ancestors)
 
         try:
-            visit(templates_dir, "")
+            visit(templates_dir, "", frozenset())
         except FileNotFoundError as exc:
             if exc.filename != templates_dir:
                 raise

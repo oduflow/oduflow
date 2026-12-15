@@ -240,3 +240,34 @@ def test_deleting_a_nested_template_keeps_a_database_only_parent(
         system_ops.delete_template(settings, team, "a/b")
     assert (tmp_path / "templates" / "a").is_dir()
     assert team.list_templates() == ["a"]
+
+
+def test_failed_parent_database_check_does_not_fail_a_completed_delete(
+    settings, team, tmp_path
+):
+    """The group cleanup runs after the template is gone. A failed database
+    check there must keep the parent directory, not report the delete failed
+    and skip the remaining cleanup."""
+    from oduflow import template_sync
+    from oduflow.errors import ExternalCommandError
+    from oduflow.naming import get_template_db_name
+
+    (tmp_path / "templates" / "a" / "b").mkdir(parents=True)
+    inbox = template_sync.job_dir(team, "a/b") / "inbox"
+    inbox.mkdir(parents=True)
+    parent_db = get_template_db_name("a", team.team_id)
+
+    def db_exists(_client, _settings, db, **_kw):
+        if db == parent_db:
+            raise ExternalCommandError("psql", 2, "connection refused")
+        return False
+
+    with (
+        patch.object(system_ops, "get_client", return_value=_client([])),
+        patch.object(system_ops, "_db_exists", side_effect=db_exists),
+    ):
+        result = system_ops.delete_template(settings, team, "a/b")
+
+    assert result["status"] == "dropped"
+    assert (tmp_path / "templates" / "a").is_dir()
+    assert not template_sync.job_dir(team, "a/b").exists()

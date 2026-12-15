@@ -8466,6 +8466,15 @@ def _remove_empty_template_groups(
             os.rmdir(group_dir)
         except OSError:
             break
+        except Exception:
+            # The caller's change is already done. Keep the directory rather
+            # than fail it, and let the remaining cleanup run.
+            logger.warning(
+                "Could not check template database for %s. Kept its directory.",
+                name,
+                exc_info=True,
+            )
+            break
 
 
 def delete_template(

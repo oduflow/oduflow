@@ -1000,6 +1000,20 @@ class TestTeamTemplatePaths:
         # The link back to an ancestor is not a template of its own.
         assert t.list_templates() == ["group/base"]
 
+    @pytest.mark.parametrize("alias", ["a-alias", "z-alias"])
+    def test_list_templates_keeps_a_template_that_an_alias_points_to(
+        self, tmp_path, alias
+    ):
+        """A shared visited set let a symlink scanned first hide the template
+        it pointed to, and stack plans then rejected that template."""
+        templates_dir = tmp_path / "templates"
+        real = templates_dir / "erp"
+        real.mkdir(parents=True)
+        (real / "metadata.json").write_text("{}")
+        (templates_dir / alias).symlink_to(real, target_is_directory=True)
+        t = TeamSettings(team_id="1", data_dir=str(tmp_path))
+        assert t.list_templates() == sorted([alias, "erp"])
+
     def test_git_credentials_file(self):
         t = TeamSettings(team_id="1", data_dir="/srv/data")
         assert t.git_credentials_file() == "/srv/data/.git-credentials"
