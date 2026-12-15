@@ -992,7 +992,7 @@ class TestShareEnvironment:
         require.assert_called_once_with(TEST_SETTINGS, team, "demo")
         assert result == {"url": f"http://dashboard:8000/env/demo?key={secret}"}
 
-    def test_first_link_waits_for_a_busy_environment(self, tmp_path):
+    def test_first_link_is_refused_while_the_environment_is_busy(self, tmp_path):
         """Minting one writes, so it stays behind the lock: a concurrent
         delete_environment drops the record a lock-free write would re-add."""
         from oduflow import env_share, server
@@ -1061,6 +1061,44 @@ class TestShareEnvironment:
         ):
             _call_tool("share_environment", env_name="prod-shop")
         require.assert_not_called()
+
+    def test_link_regenerated_during_the_existence_check_is_the_one_returned(
+        self, tmp_path
+    ):
+        """The secret is read after the Docker lookup, so an operator's
+        Regenerate that lands meanwhile is not answered with the dead link."""
+        from oduflow import env_share, server
+
+        team = replace(TEST_TEAM, data_dir=str(tmp_path))
+        stale = env_share.create_or_get(team, "demo")
+        with (
+            patch.object(server, "_resolve_team", return_value=team),
+            patch.object(server, "get_http_request", return_value=self._request()),
+            patch.object(
+                server.env_ops,
+                "require_environment",
+                side_effect=lambda *_: env_share.rotate(team, "demo") and None,
+            ),
+        ):
+            result = _call_tool("share_environment", env_name="demo")
+        fresh = env_share.get(team, "demo")["secret"]
+        assert fresh != stale
+        assert result == {"url": f"http://dashboard:8000/env/demo?key={fresh}"}
+
+    def test_rejects_an_empty_name(self, tmp_path):
+        from oduflow import activity, server
+
+        team = replace(TEST_TEAM, data_dir=str(tmp_path))
+        with (
+            patch.object(server, "_resolve_team", return_value=team),
+            patch.object(server, "get_http_request", return_value=self._request()),
+            patch.object(server.env_ops, "require_environment") as require,
+            pytest.raises(ToolError, match="env_name is required"),
+        ):
+            _call_tool("share_environment", env_name="")
+        require.assert_not_called()
+        assert activity.get_all(team) == {}
+        assert server._locks.active_operations() == []
 
     def test_releases_the_environment_lock(self, tmp_path):
         from oduflow import server

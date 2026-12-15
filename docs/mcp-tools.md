@@ -383,7 +383,7 @@ ownership and operator note.
 
 ### `share_environment`
 
-Lock: environment (first link only).
+Lock: environment (only to mint a link).
 { .odu-tool-meta }
 
 Call `share_environment(env_name="feature/demo")` on the full team HTTP MCP
@@ -396,9 +396,12 @@ and the old one stays invalid. In port mode the link uses the origin your MCP cl
 so connect through an address the recipient can open.
 
 An environment that already has a link hands it back while a long operation
-(a test run, a module upgrade, a recreate) is in flight — reading it changes
-nothing. Minting the *first* link needs the environment free, so that call
-reports "is in progress" while one is running.
+(a test run, a module upgrade) is in flight — reading it changes nothing.
+Minting a link — the *first* one, or the next one after a revoke — needs the
+environment free, so that call reports "is in progress" while an operation is
+running. So does a call made while `recreate_environment` has the container
+torn down: the link survives the recreate and is handed back again as soon as
+the new container exists.
 
 ### `get_environment_info`
 

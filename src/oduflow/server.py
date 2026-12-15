@@ -2709,12 +2709,15 @@ def share_environment(env_name: str, ctx: Context | None = None) -> dict[str, st
     same link until an operator regenerates or revokes it in the dashboard. After
     a revoke, the next call creates a new link.
     """
-    # Deliberately not @with_env_lock. Handing back a link that already exists
-    # writes nothing, so it keeps working while a long operation (a test run, a
-    # module upgrade) holds the environment lock — the dashboard's Share UI
-    # reads it lock-free too. Minting the FIRST link does take the lock: it
-    # would otherwise race delete_environment, which removes the share record,
-    # and leave a live link for a name a later environment can reuse.
+    # Deliberately not @with_env_lock, so the two guards it applies to every
+    # environment tool are applied here by hand. Handing back a link that
+    # already exists writes nothing, so it keeps working while a long operation
+    # (a test run, a module upgrade) holds the environment lock — the
+    # dashboard's Share UI reads it lock-free too. Minting a link does take the
+    # lock: it would otherwise race delete_environment, which removes the share
+    # record, and leave a live link for a name a later environment can reuse.
+    if not env_name:
+        raise ToolError("env_name is required")
     _reject_prod_env(env_name)
     settings = _get_settings()
     team = _resolve_team(ctx)
@@ -2725,8 +2728,7 @@ def share_environment(env_name: str, ctx: Context | None = None) -> dict[str, st
             "Sharing requires the dashboard. Call this tool on the team HTTP MCP endpoint."
         ) from exc
     base = env_share.dashboard_base_url(settings, team, request)
-    record = env_share.get(team, env_name)
-    if record:
+    if env_share.get(team, env_name):
         try:
             env_ops.require_environment(settings, team, env_name)
         except NotFoundError:
@@ -2736,8 +2738,13 @@ def share_environment(env_name: str, ctx: Context | None = None) -> dict[str, st
             # does not exist — "does not exist" invites creating it again.
             pass
         else:
-            existing: str = record["secret"]
-            return {"url": env_share.share_url(base, env_name, _secret(existing))}
+            # Read the secret after the existence check, as the locked path
+            # does: an operator who regenerates or revokes the link during the
+            # Docker lookup must not have the old secret handed back.
+            record = env_share.get(team, env_name)
+            if record:
+                existing: str = record["secret"]
+                return {"url": env_share.share_url(base, env_name, _secret(existing))}
     with _locks.env_lock(env_name, team.team_id, operation="share_environment"):
         try:
             activity.touch(team, env_name)
