@@ -5255,6 +5255,19 @@ def _build_routes(
             return hidden
         settings = get_settings()
         info = get_license_info(settings.etc_dir)
+        if getattr(request.state, "scoped_env", None):
+            # A share-link visitor sees the banner, not the holder's email,
+            # plan or dates: those are the operator's.
+            return JSONResponse(
+                {
+                    "ok": True,
+                    "license": {
+                        "type": info.type,
+                        "label": info.label,
+                        "status": info.status,
+                    },
+                }
+            )
         return JSONResponse({"ok": True, "license": info.to_dict()})
 
     async def api_license_refresh(request: Request) -> JSONResponse:

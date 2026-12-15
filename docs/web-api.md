@@ -115,12 +115,14 @@ request:
 - start, stop, restart and sync it, and install or upgrade modules;
 - open its Odoo shell and `psql` consoles, use Connect As, and read its scoped
   MCP endpoint and Secret Key;
-- use **Agent Chat** and **Agent CLI**.
+- use **Agent Chat** and **Agent CLI**;
+- see the license banner (`GET /api/license` returns only its type, label and
+  status).
 
 Everything else is out of scope: any other environment, every team-wide surface
 (templates, services, volumes, extra addons, credentials, productions, host
-statistics, license), the provisioning actions on the shared environment itself
-(create, delete, update, recreate, switch branch, protect, save as template),
+statistics, license details and management), the provisioning actions on the
+shared environment itself (create, delete, update, recreate, switch branch, protect, save as template),
 and the share routes. API calls and state-changing requests are
 refused with HTTP 403 and WebSockets close with 1008; a browser *navigating* to
 another page — the full dashboard at `/`, a bookmark — is sent back to

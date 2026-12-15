@@ -1472,7 +1472,6 @@
      everything that is not this one environment taken away. The server-side
      allowlist (oduflow/ui_scope.py) is the boundary — this only shapes the UI. */
   body.scoped .tabs,
-  body.scoped #license-badge,
   body.scoped #bulk-bar,
   body.scoped header .btn-create,
   body.scoped .env-card .select-box { display: none !important; }
@@ -3185,6 +3184,18 @@ if (SCOPED_ENV) {
   _scopedName.textContent = SCOPED_ENV;
   _scopedChip.appendChild(_scopedName);
   _scopedChip.hidden = false;
+  // A share-link visitor reads the license banner but cannot manage the
+  // license: the dialog's actions are operator-only (ui_scope.py). Here the
+  // badge is a plain label, not a button that could only ever sit disabled.
+  // It is absent under white label.
+  var _licenseBadge = document.getElementById('license-badge');
+  if (_licenseBadge) {
+    var _licenseLabel = document.createElement('span');
+    _licenseLabel.id = _licenseBadge.id;
+    _licenseLabel.className = _licenseBadge.className;
+    _licenseLabel.style.display = 'none';
+    _licenseBadge.replaceWith(_licenseLabel);
+  }
 }
 
 function logout() {
@@ -8929,11 +8940,17 @@ async function loadLicense() {
       badge.dataset.licenseRevealed = 'true';
     }
     badge.style.display = '';
+    // In the shared view the badge is a read-only label (see the scoped
+    // startup block), with no dialog behind it: the title is the only way to
+    // read a label the header has truncated.
+    if (SCOPED_ENV) badge.title = lic.label;
     if (lic.type === 'unlicensed') {
       delete badge.dataset.licenseRevealed;
-      badge.style.cursor = 'pointer';
-      badge.onclick = openLicenseModal;
-      badge.title = 'Click to activate a license';
+      if (!SCOPED_ENV) {
+        badge.style.cursor = 'pointer';
+        badge.onclick = openLicenseModal;
+        badge.title = 'Click to activate a license';
+      }
       if (badge.dataset.alertPlayed !== 'true') {
         badge.dataset.alertPlayed = 'true';
         // Under reduced motion the CSS sets animation:none, so animationend would
@@ -8949,7 +8966,7 @@ async function loadLicense() {
           }, false);
         }
       }
-    } else {
+    } else if (!SCOPED_ENV) {
       badge.style.cursor = 'pointer';
       badge.onclick = openLicenseModal;
       badge.title = 'View license details and validity period';
@@ -11886,14 +11903,17 @@ async function loadHealth() {
   } catch (e) { /* health chips are best-effort */ }
 }
 
+// The license banner is shown in the shared single-environment view too.
+if (!WHITE_LABEL) {
+  loadLicense();
+  // Refresh the local status so an open dashboard notices expiration. This
+  // endpoint only reads the local key; it never contacts the license server.
+  setInterval(loadLicense, 60000);
+}
 if (!SCOPED_ENV) {
   Object.keys(sessionStorage).filter(k => k.startsWith(copyKey)).forEach(k => {
     watchProductionCopy(k.slice(copyKey.length), sessionStorage.getItem(k));
   });
-  if (!WHITE_LABEL) loadLicense();
-  // Refresh the local status so an open dashboard notices expiration. This
-  // endpoint only reads the local key; it never contacts the license server.
-  if (!WHITE_LABEL) setInterval(loadLicense, 60000);
   loadStats();
   loadHealth();
   loadServicePresets();

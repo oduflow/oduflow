@@ -131,6 +131,13 @@ power to anyone holding its token.
   Local storage isolates it by port. An operator can still preview a share
   and return to the original session. Existing API clients must retain the
   header from login, and browsers need local storage on the dashboard origin.
+- 2026-12-15 — **The license banner is shown in the shared view.** It had been
+  hidden with the other team-wide chrome, which let an unlicensed instance show
+  its clients no notice at all ([[0008-licensing]]). A share session may now
+  read `GET /api/license`, trimmed to the banner's type, label and status; the
+  holder's email, plan and dates, and the activate/refresh/checkout actions,
+  stay with the operator, so the badge is display-only there. White label is
+  unchanged: the banner is still removed server-side.
 
 ## History
 
