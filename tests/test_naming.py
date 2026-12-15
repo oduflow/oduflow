@@ -1,8 +1,10 @@
 import pytest
 
 from oduflow.naming import (
+    TEMPLATE_SCRATCH_DB_RE,
     get_db_name,
     get_env_hostname,
+    get_env_refresh_db_name,
     get_filestore_paths,
     get_repo_path,
     get_resource_name,
@@ -10,7 +12,11 @@ from oduflow.naming import (
     get_service_database_name,
     get_service_database_role,
     get_template_db_name,
+    get_template_scratch_db_name,
     get_workspace_path,
+    is_env_refresh_db_name,
+    is_legacy_env_refresh_db_name,
+    is_team_env_refresh_db_name,
     parse_service_command,
     slugify_branch,
     split_team_hostname,
@@ -619,3 +625,103 @@ def test_postgres_truncation_is_used_for_ownership_and_locking():
     assert template_lock_key("1", "a" * 44 + "x") == template_lock_key(
         "1", "a" * 44 + "y"
     )
+
+
+class TestEnvRefreshDatabaseNames:
+    """An environment refresh's scratch databases live in the team's own
+    environment namespace (quota, tablespace) without ever colliding with an
+    environment database."""
+
+    TOKEN = "0123456789abcdef"
+
+    def test_both_stages_share_one_token_inside_the_team_prefix(self):
+        staged = get_env_refresh_db_name("1", "sync", self.TOKEN)
+        backup = get_env_refresh_db_name("1", "previous", self.TOKEN)
+        assert staged == "oduflow_1_.sync_0123456789abcdef"
+        assert backup == "oduflow_1_.previous_0123456789abcdef"
+        for name in (staged, backup):
+            # The team's quota and tablespace prefix covers them...
+            assert name.startswith("oduflow_1_")
+            # ...and no team is named out of the way to get there.
+            assert not name.startswith("oduflow_sync_")
+            assert len(name.encode()) <= 63
+
+    def test_names_fit_the_identifier_limit_or_are_refused(self):
+        for length in (1, 10, 28, 36):
+            team = "t" * length
+            names = [
+                get_env_refresh_db_name(team, stage, self.TOKEN)
+                for stage in ("sync", "previous")
+            ]
+            for name in names:
+                assert len(name.encode()) <= 63
+                assert is_env_refresh_db_name(name)
+            # The budget comes from the longest stage, so the pair of a
+            # refresh is recognisable as a pair however short the token got.
+            assert {name.rsplit("_", 1)[1] for name in names} == {
+                self.TOKEN[: len(names[0].rsplit("_", 1)[1])]
+            }
+        # Truncating further would stop telling two refreshes apart.
+        with pytest.raises(ValueError, match="identifier limit"):
+            get_env_refresh_db_name("t" * 37, "sync", self.TOKEN)
+
+    def test_stage_and_token_are_validated(self):
+        with pytest.raises(ValueError, match="stage"):
+            get_env_refresh_db_name("1", "staged", self.TOKEN)
+        with pytest.raises(ValueError, match="hex"):
+            get_env_refresh_db_name("1", "sync", "not-hex")
+        with pytest.raises(ValueError, match="at least 8 hex"):
+            get_env_refresh_db_name("1", "sync", "abc")
+
+    @pytest.mark.parametrize(
+        "env_name",
+        [
+            "sync",
+            "previous",
+            # slugify_branch keeps "_" and "-", so a branch can reach the
+            # shape of the name an underscore separator would have produced.
+            "_sync_" + "0" * 32,
+            "_previous_" + "0" * 16,
+            "-sync-0123456789abcdef",
+            # ...but never the dot this naming uses.
+            ".sync_0123456789abcdef",
+            "19.0",
+        ],
+    )
+    def test_no_branch_can_produce_a_refresh_database_name(self, env_name):
+        for team in ("1", "sync", "previous"):
+            env_db = get_db_name(env_name, team)
+            assert not is_env_refresh_db_name(env_db)
+            assert not is_team_env_refresh_db_name(env_db, team)
+            assert env_db != get_env_refresh_db_name(team, "sync", self.TOKEN)
+            assert env_db != get_env_refresh_db_name(team, "previous", self.TOKEN)
+
+    def test_legacy_names_are_recognised_but_owned_by_no_team(self):
+        legacy = ["oduflow_sync_" + "a" * 32, "oduflow_previous_" + "b" * 32]
+        for name in legacy:
+            assert is_env_refresh_db_name(name)
+            assert is_legacy_env_refresh_db_name(name)
+            # A team called "sync" shares its environment prefix with them
+            # and must not take them for its own.
+            for team in ("sync", "previous", "1"):
+                assert not is_team_env_refresh_db_name(name, team)
+        # Shapes that only look legacy are not claimed either.
+        for name in ("oduflow_sync_" + "a" * 31, "oduflow_sync_" + "A" * 32):
+            assert not is_env_refresh_db_name(name)
+
+    def test_a_name_belongs_to_exactly_one_team(self):
+        mine = get_env_refresh_db_name("a", "sync", self.TOKEN)
+        theirs = get_env_refresh_db_name("a_", "sync", self.TOKEN)
+        assert mine != theirs
+        assert is_team_env_refresh_db_name(mine, "a")
+        assert not is_team_env_refresh_db_name(mine, "a_")
+        assert is_team_env_refresh_db_name(theirs, "a_")
+        assert not is_team_env_refresh_db_name(theirs, "a")
+        assert not is_legacy_env_refresh_db_name(mine)
+
+    def test_the_two_scratch_namespaces_stay_apart(self):
+        """A template import has its own scratch databases (``__import``)."""
+        refresh = get_env_refresh_db_name("template_x", "previous", self.TOKEN)
+        imported = get_template_scratch_db_name("shop", "1", "previous")
+        assert not TEMPLATE_SCRATCH_DB_RE.match(refresh)
+        assert not is_env_refresh_db_name(imported)

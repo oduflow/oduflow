@@ -1,6 +1,7 @@
 """Data refresh stages first, preserves old data on failure, and pins lowers."""
 
 import json
+import re
 import shutil
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,7 +13,13 @@ from oduflow import template_generations as gen
 from oduflow.docker_ops import env_ops, system_ops
 from oduflow.errors import PrerequisiteNotMetError
 from oduflow.fsutil import atomic_write_private_json
-from oduflow.naming import get_db_name, get_filestore_paths, get_workspace_path
+from oduflow.naming import (
+    get_db_name,
+    get_env_refresh_db_name,
+    get_filestore_paths,
+    get_workspace_path,
+    is_team_env_refresh_db_name,
+)
 from oduflow.settings import Settings, TeamSettings
 
 
@@ -126,7 +133,9 @@ def test_copy_refresh_preserves_container_and_promotes_sanitized_data(prepared):
     assert Path(p.paths["merged"], "new").read_text() == "new attachment"
     assert not Path(p.paths["merged"], "old").exists()
     assert gen.pinned(p.team, "dev")["snapshot"] == "snapshot-1"
-    assert p.sanitize.call_args.kwargs["database"].startswith("oduflow_sync_")
+    assert is_team_env_refresh_db_name(
+        p.sanitize.call_args.kwargs["database"], p.team.team_id
+    )
     assert p.sanitize.call_args.kwargs["runner"] is p.runner
     p.container.remove.assert_not_called()
     p.container.start.assert_called_once()
@@ -149,7 +158,7 @@ def test_staged_database_is_closed_to_public_before_anything_reads_it(prepared):
     statements = [call.args[2] for call in p.sql.call_args_list]
     created = next(i for i, sql in enumerate(statements) if "CREATE DATABASE" in sql)
     staged = statements[created].split('"')[1]
-    assert staged.startswith("oduflow_sync_")
+    assert staged.startswith("oduflow_1_.sync_")
     assert statements[created + 1] == f'REVOKE ALL ON DATABASE "{staged}" FROM PUBLIC;'
     assert 'OWNER "u_1_dev"' in statements[created]
 
@@ -261,7 +270,7 @@ def test_start_failure_rolls_back_database_and_filestore(prepared):
     assert not Path(p.paths["merged"], "new").exists()
     renames = [c.args[2] for c in p.sql.call_args_list if "RENAME TO" in c.args[2]]
     assert len(renames) == 2
-    assert '"oduflow_previous_' in renames[1]
+    assert '"oduflow_1_.previous_' in renames[1]
     assert not gen.pinned(p.team, "dev")
 
 
@@ -415,23 +424,49 @@ def test_obsolete_database_cleanup_does_not_fail_committed_refresh(prepared, cap
     p = prepared
 
     def sql(*args, **kwargs):
-        if args[2].startswith('DROP DATABASE IF EXISTS "oduflow_previous_'):
+        if args[2].startswith('DROP DATABASE IF EXISTS "oduflow_1_.previous_'):
             raise RuntimeError("cleanup failed")
         return ""
 
     p.sql.side_effect = sql
     refresh(p)
-    assert "Could not remove refresh database oduflow_previous_" in caplog.text
     (cleanup,) = gen._cleanup_dir(p.team).glob("*.json")
+    obsolete = get_env_refresh_db_name(p.team.team_id, "previous", cleanup.stem)
+    assert f"Could not remove refresh database {obsolete}" in caplog.text
     assert json.loads(cleanup.read_text()) == {"runner": False, "obsolete": "previous"}
     p.sql.side_effect = None
     assert gen.retry_refresh_cleanup(p.client, p.settings, p.team) == []
     assert not cleanup.exists()
-    assert "oduflow_previous_" + cleanup.stem in p.sql.call_args.args[2]
+    assert (
+        p.sql.call_args.args[2] == f'DROP DATABASE IF EXISTS "{obsolete}" WITH (FORCE);'
+    )
     assert Path(p.paths["merged"], "new").exists()
     gen.require_no_recovery(p.team, "dev")
     gen.collect(p.team)
     assert gen._generation_dir(p.team, p.generation).exists()
+
+
+def test_refresh_cleanup_retries_a_record_written_before_team_names(prepared):
+    """Records on live servers still carry a 32-hex token, and the database
+    they name is the legacy, team-less one it was minted with."""
+    p = prepared
+    root = gen._cleanup_dir(p.team)
+    root.mkdir()
+    token = "a" * 32
+    legacy = root / (token + ".json")
+    legacy.write_text('{"runner": false, "obsolete": "previous"}')
+    # A token of neither length was minted by neither naming.
+    stranger = root / ("b" * 20 + ".json")
+    stranger.write_text('{"runner": false, "obsolete": "previous"}')
+
+    assert gen.retry_refresh_cleanup(p.client, p.settings, p.team) == []
+    assert not legacy.exists()
+    assert stranger.exists()
+    p.sql.assert_called_once()
+    assert (
+        p.sql.call_args.args[2]
+        == f'DROP DATABASE IF EXISTS "oduflow_previous_{token}" WITH (FORCE);'
+    )
 
 
 def test_interrupted_refresh_cleanup_checks_runner_identity(prepared):
@@ -550,3 +585,42 @@ def test_deleting_a_pinned_environment_frees_its_generation(tmp_path, monkeypatc
 
     assert not gen._generation_dir(team, freed).exists()
     assert gen._generation_dir(team, kept).exists()
+
+
+def test_refresh_databases_live_in_the_teams_namespace_and_are_journalled(prepared):
+    """The scratch databases must be inside the team's environment prefix (so
+    its quota and tablespace cover them) without ever colliding with an
+    environment database, and the journal must name both: that is what tells
+    a cleanup and a PostgreSQL upgrade to leave them alone."""
+    p = prepared
+    recorded = {}
+
+    def sql(*args, **kwargs):
+        statement = args[2]
+        if "CREATE DATABASE" in statement or "RENAME TO" in statement:
+            journal = (
+                Path(get_workspace_path("dev", p.team.workspaces_dir)) / gen.JOURNAL
+            )
+            recorded.update(json.loads(journal.read_text()))
+        return ""
+
+    p.sql.side_effect = sql
+    refresh(p)
+
+    staged, backup = recorded["staged_db"], recorded["backup_db"]
+    token = staged.rsplit("_", 1)[1]
+    assert re.fullmatch(r"[0-9a-f]{16}", token)
+    # One token for the pair, so the journal's two entries read as one refresh.
+    assert staged == f"oduflow_1_.sync_{token}"
+    assert backup == f"oduflow_1_.previous_{token}"
+    for name in (staged, backup):
+        assert is_team_env_refresh_db_name(name, p.team.team_id)
+        assert len(name.encode()) <= 63
+    # No branch can produce either name: a slug carries no dot.
+    assert {staged, backup}.isdisjoint(
+        {get_db_name(branch, "1") for branch in ("dev", "sync", ".sync", "_sync_x")}
+    )
+    assert recorded["env_db"] == get_db_name("dev", "1")
+    # And the journal is gone once the refresh has finished with them.
+    referenced, unreadable = gen.refresh_journal_databases(p.team)
+    assert (referenced, unreadable) == ({}, [])

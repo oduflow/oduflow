@@ -581,6 +581,78 @@ def get_template_scratch_db_name(template_name: str, team_id: str, stage: str) -
     return f"oduflow$tpl_{stage}_{key}"
 
 
+# Scratch databases of an environment refresh (template_generations): the
+# staged clone of the template and, after the swap, the environment's own
+# previous data awaiting removal. The team's environment prefix keeps them in
+# its quota and tablespace, while the "." before the stage keeps them out of
+# the environment namespace: slugify_branch drops every character outside
+# [a-zA-Z0-9_-], so no branch can produce a dot there. An underscore
+# separator would not do — a branch slug may start with one ("_sync_...").
+ENV_REFRESH_STAGES = ("sync", "previous")
+ENV_REFRESH_TOKEN_CHARS = 16
+_ENV_REFRESH_MIN_TOKEN = 8
+ENV_REFRESH_DB_RE = re.compile(r"^oduflow_.+_\.(?:sync|previous)_[0-9a-f]{8,32}$")
+# The names minted before refresh databases joined the team's namespace. They
+# belong to no team and are never minted again, but journals on live servers
+# still reference them, so cleanup and the PostgreSQL upgrade must know them.
+LEGACY_ENV_REFRESH_DB_RE = re.compile(r"^oduflow_(?:sync|previous)_[0-9a-f]{32}$")
+
+
+def get_env_refresh_db_name(team_id: str, stage: str, token: str) -> str:
+    """Database name for a refresh *stage* (``sync`` or ``previous``).
+
+    Both stages of one refresh carry the same token: the budget is measured
+    against the longest stage name, so the pair stays recognisable as a pair
+    in the journal and in a report. The token is random rather than derived
+    from the environment, which is what keeps the leftovers of a crashed
+    refresh — the environment's own data — from being taken over by the
+    next one. A team id long enough to leave fewer than 8 hex characters for
+    the token is refused rather than silently truncated.
+    """
+    if stage not in ENV_REFRESH_STAGES:
+        raise ValueError(f"Unknown environment refresh stage: {stage}")
+    if not re.fullmatch(r"[0-9a-f]+", token):
+        raise ValueError("An environment refresh token must be lowercase hex.")
+    if len(token) < _ENV_REFRESH_MIN_TOKEN:
+        raise ValueError(
+            "An environment refresh token needs at least "
+            f"{_ENV_REFRESH_MIN_TOKEN} hex characters."
+        )
+    longest = max(ENV_REFRESH_STAGES, key=len)
+    rendered = f"oduflow_{team_id}_.{longest}_"
+    budget = _PG_IDENTIFIER_MAX_BYTES - len(rendered.encode("utf-8"))
+    if budget < _ENV_REFRESH_MIN_TOKEN:
+        raise ValueError(
+            f"Team id '{team_id}' leaves no room to name an environment "
+            "refresh database within PostgreSQL's "
+            f"{_PG_IDENTIFIER_MAX_BYTES}-byte identifier limit."
+        )
+    keep = min(budget, ENV_REFRESH_TOKEN_CHARS, len(token))
+    return f"oduflow_{team_id}_.{stage}_{token[:keep]}"
+
+
+def is_env_refresh_db_name(name: str) -> bool:
+    """Whether *name* is an environment refresh database, new-style or legacy."""
+    return bool(ENV_REFRESH_DB_RE.match(name) or LEGACY_ENV_REFRESH_DB_RE.match(name))
+
+
+def is_legacy_env_refresh_db_name(name: str) -> bool:
+    """Whether *name* is a refresh database from before the team namespace."""
+    return bool(LEGACY_ENV_REFRESH_DB_RE.match(name))
+
+
+def is_team_env_refresh_db_name(name: str, team_id: str) -> bool:
+    """Whether *name* is an environment refresh database of *team_id*.
+
+    Only new-style names belong to a team. A legacy name shares the
+    environment prefix of a team literally called ``sync`` or ``previous``
+    and is deliberately not claimed by it: it was minted outside every team.
+    """
+    return bool(ENV_REFRESH_DB_RE.match(name)) and name.startswith(
+        f"oduflow_{team_id}_."
+    )
+
+
 def get_filestore_paths(env_name: str, workspaces_dir: str) -> dict[str, str]:
     base = get_workspace_path(env_name, workspaces_dir)
     return {

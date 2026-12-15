@@ -42,6 +42,7 @@ from oduflow import (
     production_registry,
     s3_client,
     service_database_credentials,
+    template_generations,
 )
 from oduflow.docker_ops import pgvector, system_ops
 from oduflow.docker_ops.client import get_client, pull_with_progress, run_for_output
@@ -54,6 +55,7 @@ from oduflow.naming import (
     get_db_name,
     get_tablespace_name,
     get_template_db_name,
+    is_env_refresh_db_name,
     prod_env_name,
 )
 from oduflow.settings import DEFAULT_POSTGRES_IMAGE, Settings
@@ -540,7 +542,42 @@ def _inventory(
                 name, _, tablespace = line.partition("|")
                 if name in candidates and tablespace in tablespaces:
                     scratch.add(name)
-    unexpected = set(present) - carried - bootstrap - restored_from_disk - scratch
+    # An environment refresh's scratch databases are disposable the same way,
+    # but only once no journal claims one: a journal means a refresh is still
+    # running or crashed, and then one of them is the environment's own data.
+    # Recovery is the operator's, and it needs the old cluster.
+    refresh = (
+        {name for name in present if is_env_refresh_db_name(name)}
+        if cluster["kind"] == "dev"
+        else set()
+    )
+    if refresh:
+        journals, unreadable = template_generations.all_refresh_journal_databases(
+            settings
+        )
+        claimed = sorted(refresh.intersection(journals))
+        if claimed:
+            raise PrerequisiteNotMetError(
+                f"Cluster {container} holds the databases of an unfinished "
+                "environment refresh: "
+                + ", ".join(f"{name} (journal {journals[name]})" for name in claimed)
+                + ". One of them holds the environment's own data, so finish "
+                "the recovery its journal describes, which removes the "
+                "journal, before upgrading PostgreSQL. "
+                + _keep_hint(cluster["old_major"])
+            )
+        if unreadable:
+            raise PrerequisiteNotMetError(
+                f"Cluster {container} holds environment refresh databases "
+                f"({', '.join(sorted(refresh))}) and these refresh journals "
+                f"cannot be read: {', '.join(sorted(unreadable))}. A journal "
+                "is what tells a leftover apart from an environment's own "
+                "data, so inspect it before upgrading PostgreSQL. "
+                + _keep_hint(cluster["old_major"])
+            )
+    unexpected = (
+        set(present) - carried - bootstrap - restored_from_disk - scratch - refresh
+    )
     if unexpected:
         raise PrerequisiteNotMetError(
             f"Cluster {container} contains databases the upgrade would lose: "
