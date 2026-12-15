@@ -5,6 +5,7 @@ from __future__ import annotations
 import builtins
 import contextlib
 import json
+import logging
 import os
 import pathlib
 import stat
@@ -369,3 +370,32 @@ def test_missing_registry_is_empty_not_an_error(tmp_path):
     assert env_tokens.resolve_token(s, "anything") is None
     token = env_tokens.create_or_get(team, "a")
     assert env_tokens.resolve_token(s, token) == ("1", "a")
+
+
+def test_an_unreadable_registry_is_logged_once_not_per_request(tmp_path, caplog):
+    """Token lookups run on every HTTP request and a read error is not cached,
+    so the warning has to be throttled by hand."""
+    s = _settings(tmp_path)
+    team = s.teams["1"]
+    token = env_tokens.create_or_get(team, "a")
+    path = env_tokens.tokens_path(team)
+
+    with _unreadable(path):
+        with caplog.at_level(logging.WARNING, logger="oduflow"):
+            for _ in range(20):
+                assert env_tokens.resolve_token(s, token) is None
+
+    complaints = [
+        r for r in caplog.records if "Could not load MCP token registry" in r.message
+    ]
+    assert len(complaints) == 1
+    # And the outage is forgotten once a read succeeds, so the next one is
+    # reported rather than silently swallowed.
+    assert env_tokens.resolve_token(s, token) == ("1", "a")
+    assert path not in env_tokens._read_errors
+
+
+def test_remove_says_nothing_about_a_team_without_a_registry():
+    # No data_dir means no tokens to drop: a teardown must not warn about a
+    # credential that cannot exist.
+    assert env_tokens.remove(TeamSettings(team_id="9"), "a") is None

@@ -251,12 +251,23 @@ def remove(team: TeamSettings, env_name: str) -> str | None:
     returned message is surfaced to the operator, because a surviving record
     would make a future environment of this name reachable with the old link.
     """
+    if not team.data_dir:
+        # The team keeps no registry, so there is nothing to drop and nothing
+        # to warn about (same answer as get()).
+        return None
     try:
         revoke(team, env_name)
     except (OSError, ValueError) as e:
-        msg = f"Failed to revoke the share link of '{env_name}': {e}"
-        logger.warning(msg, extra={"env_name": env_name})
-        return msg
+        logger.warning(
+            "Could not revoke the share link of '%s': %s",
+            env_name,
+            e,
+            extra={"env_name": env_name},
+        )
+        # The message reaches MCP clients and the dashboard; the registry path
+        # inside the OSError stays in the log.
+        reason = getattr(e, "strerror", None) or "the registry is not accessible"
+        return f"Failed to revoke the share link of '{env_name}': {reason}"
     return None
 
 

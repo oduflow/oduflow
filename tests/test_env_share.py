@@ -200,3 +200,9 @@ def test_missing_registry_is_empty_not_an_error(tmp_path):
     assert not env_share.verify(team, "a", "anything")
     secret = env_share.create_or_get(team, "a")
     assert env_share.verify(team, "a", secret)
+
+
+def test_remove_says_nothing_about_a_team_without_a_registry():
+    # No data_dir means no share to drop: a teardown must not warn about a
+    # credential that cannot exist.
+    assert env_share.remove(TeamSettings(team_id="1", data_dir=""), "a") is None

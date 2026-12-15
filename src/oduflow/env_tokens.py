@@ -74,6 +74,11 @@ _path_locks: dict[str, threading.Lock] = {}
 _cache_lock = threading.Lock()
 # path -> ((st_ino, st_mtime_ns, st_size), {token: env_name})
 _cache: dict[str, tuple[tuple[int, int, int], dict[str, str]]] = {}
+# Registries whose last read failed. A read error is deliberately not cached
+# as an empty map (see _reverse_map), and token lookups run on every HTTP
+# request, so this keeps the warning to one per outage instead of one per
+# request. Guarded by _cache_lock.
+_read_errors: set[str] = set()
 
 
 def tokens_path(team: TeamSettings) -> str:
@@ -247,12 +252,23 @@ def remove(team: TeamSettings, env_name: str) -> str | None:
     returned message is surfaced to the operator, because a surviving record
     would authorize /mcp/<env> for a future environment of this name.
     """
+    if not team.data_dir:
+        # The team keeps no registry, so there is nothing to drop and nothing
+        # to warn about (same answer as get()).
+        return None
     try:
         revoke(team, env_name)
     except (OSError, ValueError) as e:
-        msg = f"Failed to revoke the MCP token of '{env_name}': {e}"
-        logger.warning(msg, extra={"env_name": env_name})
-        return msg
+        logger.warning(
+            "Could not revoke the MCP token of '%s': %s",
+            env_name,
+            e,
+            extra={"env_name": env_name},
+        )
+        # The message reaches MCP clients and the dashboard; the registry path
+        # inside the OSError stays in the log.
+        reason = getattr(e, "strerror", None) or "the registry is not accessible"
+        return f"Failed to revoke the MCP token of '{env_name}': {reason}"
     return None
 
 
@@ -289,6 +305,7 @@ def _reverse_map(team: TeamSettings) -> dict[str, str]:
     except OSError:
         with _cache_lock:
             _cache.pop(path, None)
+            _read_errors.discard(path)
         return {}
     # os.replace swaps in a fresh inode, so this key changes on every write
     # even within one mtime granule.
@@ -302,11 +319,17 @@ def _reverse_map(team: TeamSettings) -> dict[str, str]:
     except OSError as e:
         # Fail closed, but do not cache it: chmod leaves ino/mtime/size alone,
         # so a cached empty map would keep every token dead long after the
-        # operator fixed the permissions.
-        logger.warning("Could not load MCP token registry %s: %s", path, e)
+        # operator fixed the permissions. Logged once per outage instead,
+        # because this runs on every request.
         with _cache_lock:
             _cache.pop(path, None)
+            first = path not in _read_errors
+            _read_errors.add(path)
+        if first:
+            logger.warning("Could not load MCP token registry %s: %s", path, e)
         return {}
+    with _cache_lock:
+        _read_errors.discard(path)
     reverse = {
         record["token"]: env_name
         for env_name, record in records.items()
@@ -355,3 +378,4 @@ def invalidate_cache() -> None:
     """Drop the cached reverse maps; the next lookup re-reads the registries."""
     with _cache_lock:
         _cache.clear()
+        _read_errors.clear()
