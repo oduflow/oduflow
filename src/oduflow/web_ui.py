@@ -7827,8 +7827,13 @@ def _build_routes(
             team = _get_ui_team(request)
             name = request.path_params["name"]
             refresh = request.query_params.get("refresh") == "true"
-            manifests = backup_ops.list_snapshots(settings, team, name, refresh=refresh)
-            return JSONResponse({"ok": True, "snapshots": manifests})
+            skipped: list[str] = []
+            manifests = backup_ops.list_snapshots(
+                settings, team, name, refresh=refresh, skipped=skipped
+            )
+            return JSONResponse(
+                {"ok": True, "snapshots": manifests, "skipped": skipped}
+            )
         except FlowError as e:
             return _error_response(e)
         except Exception:

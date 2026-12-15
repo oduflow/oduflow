@@ -872,7 +872,9 @@ ones are fast.
 When `[backup]` is configured, a snapshot runs before every update that has
 something to apply (`update_production`, a webhook or a dashboard deploy). A
 pull with nothing to apply takes no snapshot. The pre-update snapshot is
-best-effort: if it fails, the failure is logged and the deploy continues. Take an explicit `snapshot_production` before
+best-effort: if it fails, the failure is logged and the deploy continues. When
+another snapshot, restore or prune in the team is using the backup store, the
+deploy waits up to 30 minutes for it before it skips the snapshot. Take an explicit `snapshot_production` before
 a risky migration if you need a guaranteed restore point.
 
 ### How a snapshot restore runs

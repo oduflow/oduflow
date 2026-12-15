@@ -10755,7 +10755,7 @@ function ensureChatAssets() {
   // chat.js and acp-client.js are an interdependent pair of our own code; bump
   // this shared CHAT_V whenever either one changes (see AGENTS.md). One version
   // busts both at once, preventing a stale chat.js/acp-client.js mismatch.
-  var CHAT_V = '11';
+  var CHAT_V = '12';
   // marked.min.js and purify.min.js are vendored third-party assets (not part
   // of the CHAT_V pair — bump their filename if upgraded). DOMPurify must load
   // before chat.js: renderMarkdown sanitizes marked's raw-HTML output with it.
@@ -11272,6 +11272,21 @@ function prodToggle(name, section) {
   renderProductions();
 }
 
+function _renderProdSnapshots(el, name, snapshots) {
+  var rows3 = (snapshots || []).slice().reverse().map(function(s) {
+    return '<tr><td class="prod-mono">' + esc(s.id) + '</td>' +
+      '<td>' + esc((s.created_at || '').slice(0, 19)) + '</td>' +
+      '<td>' + fmtBytes(s.db && s.db.bytes) + '</td>' +
+      '<td class="prod-mono">' + esc((s.commit_sha || '').slice(0, 10)) + '</td>' +
+      '<td>' + esc(s.trigger || '') + '</td>' +
+      '<td><button class="btn btn-delete" onclick="prodRestore(\'' + escAttr(name) + '\',\'' + escAttr(s.id) + '\')">Restore</button></td></tr>';
+  }).join('');
+  el.innerHTML = (rows3
+    ? '<table><thead><tr><th>Snapshot</th><th>Created</th><th>DB size</th><th>Commit</th><th>Trigger</th><th></th></tr></thead><tbody>' + rows3 + '</tbody></table>'
+    : 'No snapshots yet.') +
+    '<div style="margin-top:8px"><button class="btn" onclick="prodRefreshSnapshots(\'' + escAttr(name) + '\')">Refresh from S3</button></div>';
+}
+
 async function _loadProdSection(name, section) {
   var el = document.getElementById('prod-section-' + name);
   if (!el) return;
@@ -11297,18 +11312,7 @@ async function _loadProdSection(name, section) {
       var r3 = await fetch(API_PRODUCTIONS + '/' + encodeURIComponent(name) + '/snapshots');
       var d3 = await readResult(r3);
       if (!d3.ok) { el.textContent = d3.error || 'Failed to load snapshots'; return; }
-      var rows3 = (d3.snapshots || []).slice().reverse().map(function(s) {
-        return '<tr><td class="prod-mono">' + esc(s.id) + '</td>' +
-          '<td>' + esc((s.created_at || '').slice(0, 19)) + '</td>' +
-          '<td>' + fmtBytes(s.db && s.db.bytes) + '</td>' +
-          '<td class="prod-mono">' + esc((s.commit_sha || '').slice(0, 10)) + '</td>' +
-          '<td>' + esc(s.trigger || '') + '</td>' +
-          '<td><button class="btn btn-delete" onclick="prodRestore(\'' + escAttr(name) + '\',\'' + escAttr(s.id) + '\')">Restore</button></td></tr>';
-      }).join('');
-      el.innerHTML = (rows3
-        ? '<table><thead><tr><th>Snapshot</th><th>Created</th><th>DB size</th><th>Commit</th><th>Trigger</th><th></th></tr></thead><tbody>' + rows3 + '</tbody></table>'
-        : 'No snapshots yet.') +
-        '<div style="margin-top:8px"><button class="btn" onclick="prodRefreshSnapshots(\'' + escAttr(name) + '\')">Refresh from S3</button></div>';
+      _renderProdSnapshots(el, name, d3.snapshots);
     } else if (section === 'settings') {
       var r5 = await fetch(API_PRODUCTIONS + '/' + encodeURIComponent(name));
       var d5 = await readResult(r5);
@@ -11472,7 +11476,14 @@ async function prodRefreshSnapshots(name) {
   try {
     var data = await readResult(await fetch(API_PRODUCTIONS + '/' + encodeURIComponent(name) + '/snapshots?refresh=true'));
     if (!data.ok) { showToast(data.error || 'Could not refresh snapshots from S3', true); return; }
-    _loadProdSection(name, 'snapshots');
+    // Show what S3 returned. The cache keeps copies of skipped manifests, so
+    // reloading the cached list would show those snapshots again.
+    var section = document.getElementById('prod-section-' + name);
+    if (section) _renderProdSnapshots(section, name, data.snapshots);
+    if (data.skipped && data.skipped.length) {
+      showToast('Skipped ' + data.skipped.length + ' unreadable snapshot manifest(s): ' +
+        data.skipped.join(', ') + '. Pruning stays blocked until they are repaired or removed from S3.', true);
+    }
   } catch (e) { showToast('Connection error: ' + e.message, true); }
 }
 

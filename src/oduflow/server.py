@@ -6901,15 +6901,25 @@ def list_production_snapshots(
 
     settings = _get_settings()
     team = _resolve_team(ctx)
-    manifests = backup_ops.list_snapshots(settings, team, name, refresh=refresh)
+    skipped: list[str] = []
+    manifests = backup_ops.list_snapshots(
+        settings, team, name, refresh=refresh, skipped=skipped
+    )
+    warning = (
+        f"\n\nWarning: skipped {len(skipped)} unreadable snapshot manifest(s): "
+        f"{', '.join(skipped)}. Pruning stays blocked until they are repaired "
+        "or removed from storage."
+        if skipped
+        else ""
+    )
     if not manifests:
         return (
             f"No snapshots for production '{name}'. Use snapshot_production "
-            "or wait for the scheduled backup."
+            "or wait for the scheduled backup." + warning
         )
     import json as _json
 
-    return _json.dumps(manifests, indent=2)
+    return _json.dumps(manifests, indent=2) + warning
 
 
 @mcp.tool()

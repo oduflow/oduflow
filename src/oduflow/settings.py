@@ -329,29 +329,32 @@ class TeamSettings:
         )
 
     def list_templates(self) -> list[str]:
-        """Find nested templates without walking attachment trees or symlinks."""
+        """Find nested templates without walking attachment trees.
+
+        A template directory may be a symlink, e.g. after an operator moved a
+        large template to another disk. A link back to a directory on the
+        current path is skipped, so a loop cannot recurse forever. A link to
+        another template is listed under both names.
+        """
         from oduflow.naming import validate_template_name
 
         templates_dir = os.path.join(self.data_dir, "templates")
         names: list[str] = []
 
-        def visit(path: str, name: str) -> None:
+        def visit(path: str, name: str, ancestors: frozenset[str]) -> None:
+            ancestors = ancestors | {os.path.realpath(path)}
             with os.scandir(path) as entries:
                 children = [
                     entry
                     for entry in entries
                     if not entry.name.startswith(".")
                     and not (name and entry.name == "filestore")
-                    and entry.is_dir(follow_symlinks=False)
+                    and entry.is_dir()
+                    and os.path.realpath(entry.path) not in ancestors
                 ]
             # Keep empty leaves (e.g. a template whose DB alone was loaded).
             # A directory can also hold a template and nested templates.
-            if name and (
-                not children
-                or os.path.isfile(self.get_template_metadata_path(name))
-                or os.path.isfile(self.get_template_sql_path(name))
-                or os.path.isdir(self.get_template_filestore_path(name))
-            ):
+            if name and (not children or self._has_template_files(name)):
                 names.append(name)
             for entry in children:
                 child = f"{name}/{entry.name}" if name else entry.name
@@ -359,15 +362,22 @@ class TeamSettings:
                     validate_template_name(child)
                 except ValueError:
                     continue
-                visit(entry.path, child)
+                visit(entry.path, child, ancestors)
 
         try:
-            visit(templates_dir, "")
+            visit(templates_dir, "", frozenset())
         except FileNotFoundError as exc:
             if exc.filename != templates_dir:
                 raise
             return []
         return sorted(names)
+
+    def _has_template_files(self, name: str) -> bool:
+        return (
+            os.path.isfile(self.get_template_metadata_path(name))
+            or os.path.isfile(self.get_template_sql_path(name))
+            or os.path.isdir(self.get_template_filestore_path(name))
+        )
 
     def check_template_identity(self, name: str, *, moving: bool = False) -> None:
         """Refuse ambiguous DB ownership and moving a parent with descendants."""
@@ -380,6 +390,17 @@ class TeamSettings:
                 f"Template '{name}' would address a template filestore."
             )
         templates = self.list_templates()
+        parts = name.split("/")
+        for depth in range(1, len(parts)):
+            parent = "/".join(parts[:depth])
+            # Only its emptiness marks such a template. A nested child would
+            # hide it from listings and let its deletion remove the parent.
+            if parent in templates and not self._has_template_files(parent):
+                raise ConflictError(
+                    f"Template '{name}' would nest under template '{parent}', "
+                    "which has no template files. Delete or republish "
+                    f"'{parent}' first, or choose another name."
+                )
         for existing in templates:
             if existing == name:
                 continue

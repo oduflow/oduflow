@@ -267,12 +267,28 @@ def purge_revisions(storage: Storage, snapshot_id: str) -> None:
         raise RuntimeError("Could not verify removal of filestore revisions")
 
 
+def _retired_by_policy(
+    keep_revisions: dict[str, set[int]] | None,
+    snapshot_id: str,
+    revision: int,
+    latest: int,
+) -> bool:
+    """True when the caller's manifest policy no longer keeps this revision."""
+    return (
+        keep_revisions is not None
+        and snapshot_id in keep_revisions
+        and revision != latest
+        and revision not in keep_revisions[snapshot_id]
+    )
+
+
 def _sweep(
     storage: Storage,
     config: StoreConfig,
     now: datetime.datetime,
     result: PruneResult,
     exclusive: bool,
+    keep_revisions: dict[str, set[int]] | None = None,
 ) -> bool:
     """Sweep mature collections. False means the reference scan was incomplete."""
     collections = storage.list(_COLLECTION_PREFIX)
@@ -316,6 +332,13 @@ def _sweep(
                         logger.warning(
                             "Unreadable revision %s/%s during sweep", sid, revision
                         )
+                        # No surviving manifest references a retired revision,
+                        # so its chunks need no protection. _collect keeps the
+                        # file, and a corrupt one must not wedge retention.
+                        if _retired_by_policy(
+                            keep_revisions, sid, revision, latest_now[sid]
+                        ):
+                            continue
                         # Its chunks may still be referenced. Keep all mature
                         # collections for the next run with a complete scan.
                         return False
@@ -357,7 +380,7 @@ def prune(
     config = ensure_config(storage)
     now = now or datetime.datetime.now(datetime.timezone.utc)
     result = PruneResult()
-    if _sweep(storage, config, now, result, exclusive):
+    if _sweep(storage, config, now, result, exclusive, keep_revisions):
         _collect(storage, config, keep or [], now, result, keep_revisions)
     return result
 
