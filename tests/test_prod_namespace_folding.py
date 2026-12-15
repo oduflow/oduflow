@@ -157,6 +157,29 @@ class TestDevMcpToolsRefuseFoldedNames:
         create.assert_not_called()
         acquire.assert_not_called()
 
+    @pytest.mark.parametrize("name", ["prod-erp", "prod/erp", "Prod/erp"])
+    def test_save_as_template_refuses_without_publishing(self, name):
+        """It takes the team lock, not with_env_lock, so it needs its own check.
+
+        Without it only the HTTP access middleware stood in the way, and over
+        stdio or ``oduflow call`` the production's database and filestore were
+        published as a dev template.
+        """
+        from fastmcp.exceptions import ToolError
+        from tool_helpers import call_tool
+
+        import oduflow.server as server
+
+        team = TeamSettings(team_id="1", data_dir="/tmp/flow-test")
+        with (
+            patch.object(server, "_settings", _settings(team)),
+            patch.object(server, "_resolve_team", return_value=team),
+            patch.object(server.system_ops, "publish_env_as_template") as publish,
+            pytest.raises(ToolError, match="is a production environment"),
+        ):
+            call_tool("save_as_template", env_name=name, template_name="copy")
+        publish.assert_not_called()
+
 
 class TestOpsLayerRefusesFoldedNames:
     """The REST dashboard routes reach these functions without the MCP tool's
