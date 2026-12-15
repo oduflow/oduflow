@@ -624,6 +624,173 @@ def test_scoped_view_offers_agent_cli():
     assert result["operator"] == {item: True for item in result["operator"]}
 
 
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is not installed")
+def test_scoped_license_badge_is_a_read_only_label():
+    """Run the dashboard's scoped startup block and ``loadLicense`` against a
+    small DOM in both modes. A share-link visitor gets a plain label carrying
+    the whole text in its title and no way into the license dialog, whose
+    actions are operator-only; the operator keeps the clickable button."""
+    source = _DASHBOARD.read_text(encoding="utf-8")
+    # The harness starts from the element the page ships.
+    assert (
+        '<button id="license-badge" class="license-badge" style="display:none">'
+        in source
+    )
+    block_start = source.index("if (SCOPED_ENV) {\n  document.body.classList.add(")
+    depth = 0
+    for index in range(source.index("{", block_start), len(source)):
+        if source[index] == "{":
+            depth += 1
+        elif source[index] == "}":
+            depth -= 1
+            if depth == 0:
+                startup = source[block_start : index + 1]
+                break
+    else:
+        raise AssertionError("unterminated scoped startup block")
+    load_license = _js_function(source, "loadLicense")
+    result = _run_node(
+        f"""
+        class El {{
+          constructor(tag) {{
+            this.tagName = tag.toUpperCase();
+            this.id = ''; this.className = ''; this.title = '';
+            this.textContent = ''; this.hidden = false; this.onclick = null;
+            this.style = {{}}; this.dataset = {{}}; this.children = [];
+            this.offsetWidth = 0;
+            var el = this;
+            this.classList = {{
+              add: function (name) {{ el.className += ' ' + name; }},
+              remove: function () {{}}
+            }};
+          }}
+          appendChild(child) {{ this.children.push(child); }}
+          replaceChildren(child) {{ this.textContent = ''; this.children = [child]; }}
+          replaceWith(other) {{ attached[attached.indexOf(this)] = other; }}
+          addEventListener() {{}}
+          get text() {{
+            return this.textContent + this.children.map(function (child) {{
+              return child.text;
+            }}).join('');
+          }}
+        }}
+        var attached, SCOPED_ENV;
+        var BRAND_NAME = 'Oduflow';
+        var API_LICENSE = '/api/license';
+        var currentLicense = null;
+        var license = null;
+        var window = {{matchMedia: function () {{ return {{matches: false}}; }}}};
+        var document = {{
+          body: {{classList: {{add: function () {{}}}}}},
+          title: '',
+          createElement: function (tag) {{ return new El(tag); }},
+          createTextNode: function (text) {{ return {{text: text}}; }},
+          getElementById: function (id) {{
+            return attached.find(function (el) {{ return el.id === id; }}) || null;
+          }}
+        }};
+        async function fetch() {{ return {{ok: true, license: license}}; }}
+        async function readResult(response) {{ return response; }}
+        function openLicenseModal() {{}}
+        function startup() {{ {startup} }}
+        {load_license}
+
+        async function show(scopedEnv, lic) {{
+          var button = new El('button');
+          button.id = 'license-badge';
+          button.className = 'license-badge';
+          button.style.display = 'none';
+          var chip = new El('span');
+          chip.id = 'scoped-chip';
+          attached = [chip, button];
+          SCOPED_ENV = scopedEnv;
+          license = lic;
+          startup();
+          await loadLicense();
+          var first = document.getElementById('license-badge');
+          var firstClass = first.className;
+          // The dashboard reloads the license every minute.
+          await loadLicense();
+          var badge = document.getElementById('license-badge');
+          return {{
+            tag: badge.tagName,
+            sameElement: badge === first,
+            clickable: typeof badge.onclick === 'function',
+            cursor: badge.style.cursor || '',
+            title: badge.title,
+            text: badge.text,
+            display: badge.style.display,
+            firstClass: firstClass,
+            className: badge.className
+          }};
+        }}
+
+        (async function () {{
+          var licensed = {{
+            type: 'business', status: 'active',
+            label: 'Licensed to company: Example Holdings GmbH (internal use only)'
+          }};
+          var unlicensed = {{
+            type: 'unlicensed', status: 'unlicensed', label: 'Unlicensed copy'
+          }};
+          console.log(JSON.stringify({{
+            scoped: await show('feature/x', licensed),
+            scopedUnlicensed: await show('feature/x', unlicensed),
+            operator: await show('', licensed),
+            operatorUnlicensed: await show('', unlicensed)
+          }}));
+        }})();
+        """
+    )
+
+    label = "Licensed to company: Example Holdings GmbH (internal use only)"
+    assert result["scoped"] == {
+        "tag": "SPAN",
+        "sameElement": True,
+        "clickable": False,
+        "cursor": "",
+        "title": label,
+        "text": label,
+        "display": "",
+        "firstClass": "license-badge license-business license-active license-reveal",
+        "className": "license-badge license-business license-active",
+    }
+    assert result["scopedUnlicensed"] == {
+        "tag": "SPAN",
+        "sameElement": True,
+        "clickable": False,
+        "cursor": "",
+        "title": "Unlicensed copy",
+        "text": "Unlicensed copy",
+        "display": "",
+        # The unlicensed alert still plays on the label, once.
+        "firstClass": "license-badge license-unlicensed license-alert",
+        "className": "license-badge license-unlicensed",
+    }
+    assert result["operator"] == {
+        "tag": "BUTTON",
+        "sameElement": True,
+        "clickable": True,
+        "cursor": "pointer",
+        "title": "View license details and validity period",
+        "text": label,
+        "display": "",
+        "firstClass": "license-badge license-business license-active license-reveal",
+        "className": "license-badge license-business license-active",
+    }
+    assert result["operatorUnlicensed"] == {
+        "tag": "BUTTON",
+        "sameElement": True,
+        "clickable": True,
+        "cursor": "pointer",
+        "title": "Click to activate a license",
+        "text": "Unlicensed copy",
+        "display": "",
+        "firstClass": "license-badge license-unlicensed license-alert",
+        "className": "license-badge license-unlicensed",
+    }
+
+
 def test_dashboard_accepts_opencode_default_and_labels_it(tmp_path):
     dashboard = _client(tmp_path).get("/")
 
