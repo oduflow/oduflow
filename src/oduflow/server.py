@@ -1553,6 +1553,12 @@ def save_as_template(
         reset_env_changes: If True, discard other environments' filestore deltas (destructive). Default False (preserve).
         overwrite: If True, allow re-baselining an existing template. Default False (refuse if the template already exists).
     """
+    # Publishing dumps the source's database and filestore, and under a name
+    # such as "prod/shop" that source is the production itself. This tool takes
+    # the team lock rather than with_env_lock, so it does not inherit the
+    # namespace check from there, and outside HTTP no access middleware runs.
+    # save_production_as_template is the production-side way to do this.
+    _reject_prod_env(env_name)
     settings = _get_settings()
     team = _resolve_team(ctx)
     result = system_ops.publish_env_as_template(

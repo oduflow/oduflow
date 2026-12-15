@@ -12,6 +12,7 @@
 
 ### Bug Fixes
 
+- `save_as_template` refuses a name in the production namespace, such as `prod/shop`, on every transport, as the other development tools do. Before, only the HTTP access check stopped it, so over stdio or `oduflow call` it could publish a production's database and filestore as a development template.
 - Team and environment checks now cover cached output, Docker volumes, database cleanup and alternate spellings of branch names. Stack checks retained storage and protected services before applying changes.
 - Backup pruning stops when it cannot verify snapshot references. Point-in-time recovery checks WAL history and requests a fresh base backup after recovery.
 - Restoring from a snapshot or environment records the actual filestore file count so the next backup can detect a missing mount.
