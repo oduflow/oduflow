@@ -5118,8 +5118,15 @@ def delete_environment(
 
     activity.remove(team, env_name)
     if not preserve_access:
-        env_share.remove(team, env_name)
-        env_tokens.remove(team, env_name)
+        # Non-fatal (the environment is already gone), but reported: a record
+        # left behind would hand a future environment of this name to whoever
+        # still holds the old link or token.
+        for access_warning in (
+            env_share.remove(team, env_name),
+            env_tokens.remove(team, env_name),
+        ):
+            if access_warning:
+                warnings.append(access_warning)
     invalidate_cache()
     logger.info("Environment deleted", extra={"env_name": env_name})
     return warnings
