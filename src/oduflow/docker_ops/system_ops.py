@@ -8448,14 +8448,23 @@ def cleanup_orphans(
     }
 
 
-def _remove_empty_template_groups(team: TeamSettings, name: str) -> None:
+def _remove_empty_template_groups(
+    client: DockerClient, settings: Settings, team: TeamSettings, name: str
+) -> None:
     """A vacated group must not reappear in listings as an empty template."""
     while "/" in name:
         name = name.rsplit("/", 1)[0]
+        group_dir = team.get_template_dir(name)
         try:
-            os.rmdir(team.get_template_dir(name))
+            if os.listdir(group_dir):
+                # Siblings or the parent's own template files still live here.
+                break
+            # An empty directory is also how a database-only template looks.
+            # Removing it would orphan that database.
+            if _db_exists(client, settings, get_template_db_name(name, team.team_id)):
+                break
+            os.rmdir(group_dir)
         except OSError:
-            # Siblings or the parent's own template files still live here.
             break
 
 
@@ -8528,7 +8537,7 @@ def delete_template(
 
         carried = template_import._load_carried_metadata(team, template_name)
         shutil.rmtree(template_dir_path)
-        _remove_empty_template_groups(team, template_name)
+        _remove_empty_template_groups(client, settings, team, template_name)
         logger.info("Removed template directory %s", template_dir_path)
         template_import.delete_managed_secret(team, carried)
 
@@ -8660,7 +8669,7 @@ def rename_template(
                 )
         raise ExternalCommandError("rename template directory", 1, str(exc))
 
-    _remove_empty_template_groups(team, template_name)
+    _remove_empty_template_groups(client, settings, team, template_name)
     logger.info("Renamed template '%s' -> '%s'", template_name, new_name)
     return {
         "status": "renamed",

@@ -61,6 +61,7 @@ from oduflow.docker_ops.system_ops import (
     scoped_dump_role,
 )
 from oduflow.errors import (
+    BusyError,
     ExternalCommandError,
     NotFoundError,
     PrerequisiteNotMetError,
@@ -124,6 +125,9 @@ def _snapshot_id(now: datetime.datetime | None = None) -> str:
 
 # How much of pg_dump's stderr a failed snapshot reports.
 _DUMP_STDERR_TAIL = 2000
+# A deploy waits this long for a running snapshot, restore or prune to release
+# the team's backup store before it skips its own pre-update snapshot.
+_PRE_UPDATE_BACKUP_WAIT_SECONDS = 30 * 60
 
 
 def _dump_stream(container: Any, db_user: str, db_name: str) -> Iterator[bytes]:
@@ -360,9 +364,15 @@ def list_snapshots(
     name: str,
     *,
     refresh: bool = False,
+    skipped: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Snapshot manifests, oldest first. Local cache is the fast path;
-    ``refresh`` re-lists S3 (source of truth) and reconciles the cache."""
+    ``refresh`` re-lists S3 (source of truth) and reconciles the cache.
+
+    A refresh fails on any unreadable manifest, because retention and purge
+    need the complete inventory. Interactive listings pass a ``skipped`` list
+    instead: unreadable keys are appended to it and the rest are returned.
+    """
     production_registry.get_production(team, name)
     cache_dir = _manifest_cache_dir(team, name)
 
@@ -374,6 +384,7 @@ def list_snapshots(
         # Retention needs the complete remote inventory. Never infer deletion
         # from a failed read or reconcile stale files after a partial refresh.
         refreshed: dict[str, dict[str, Any]] = {}
+        unreadable: set[str] = set()
         for key in storage.list("manifests/"):
             try:
                 manifest = json.loads(storage.get(key).decode("utf-8"))
@@ -384,12 +395,27 @@ def list_snapshots(
                 _cache_manifest(team, name, manifest)
                 refreshed[f"{sid}.json"] = manifest
             except Exception as exc:
-                raise PrerequisiteNotMetError(
-                    f"Cannot refresh snapshot manifest {key} for '{name}'. "
-                    "Check storage and retry before pruning."
-                ) from exc
+                if skipped is None:
+                    raise PrerequisiteNotMetError(
+                        f"Cannot refresh snapshot manifest {key} for '{name}'. "
+                        "Check storage and retry before pruning."
+                    ) from exc
+                logger.warning(
+                    "Skipping unreadable snapshot manifest %s for %s/%s: %s",
+                    key,
+                    team.team_id,
+                    name,
+                    exc,
+                )
+                skipped.append(key)
+                unreadable.add(key.rsplit("/", 1)[-1])
         for stale in os.listdir(cache_dir):
-            if stale.endswith(".json") and stale not in refreshed:
+            # A failed read proves nothing about the snapshot. Keep its cache.
+            if (
+                stale.endswith(".json")
+                and stale not in refreshed
+                and stale not in unreadable
+            ):
                 os.remove(os.path.join(cache_dir, stale))
         return [refreshed[key] for key in sorted(refreshed)]
 
@@ -623,6 +649,9 @@ def _commit_restored_pair(
             live_state_safe = True
             raise
 
+        # A production that never stored an attachment has no filestore to
+        # bring back, so a missing directory after rollback is not a failure.
+        had_live_filestore = os.path.isdir(filestore_dir)
         try:
             had_previous_filestore = _swap_restored_filestore(
                 restore_dir, filestore_dir, old_dir
@@ -633,7 +662,7 @@ def _commit_restored_pair(
                 client, settings, db_name, restore_db, old_db, pg_container
             )
             if os.path.lexists(old_dir) or (
-                was_running and not os.path.isdir(filestore_dir)
+                was_running and had_live_filestore and not os.path.isdir(filestore_dir)
             ):
                 raise PrerequisiteNotMetError(
                     f"Production '{name}' remains stopped. Could not confirm "
@@ -1384,10 +1413,22 @@ def register_pre_update_hook(locks: LockManager) -> None:
     def _pre_update_snapshot(settings: Settings, team: TeamSettings, name: str) -> None:
         if settings.backup is None:
             return
-        with locks.env_lock(
-            prod_backups_lock_key(team.team_id), operation="pre-update snapshot"
+        key = prod_backups_lock_key(team.team_id)
+        # Another production's scheduled snapshot often holds the team's store.
+        # Wait for it instead of deploying without a restore point. The deploy
+        # already holds the production lock, which matches the global order.
+        if not locks.acquire_env_blocking(
+            key, _PRE_UPDATE_BACKUP_WAIT_SECONDS, operation="pre-update snapshot"
         ):
+            raise BusyError(
+                "Skipped the pre-update snapshot: the team's backup store stayed "
+                f"busy for {_PRE_UPDATE_BACKUP_WAIT_SECONDS // 60} minutes"
+                f"{locks.describe_env_holder(key)}."
+            )
+        try:
             snapshot_production(settings, team, name, trigger="pre-update")
+        finally:
+            locks.release_env(key)
 
     # Idempotent registration (server startup may run more than once in tests).
     names = {getattr(h, "__name__", "") for h in production_ops.pre_update_hooks}

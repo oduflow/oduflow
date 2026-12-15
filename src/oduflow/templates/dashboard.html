@@ -10738,7 +10738,7 @@ function ensureChatAssets() {
   // chat.js and acp-client.js are an interdependent pair of our own code; bump
   // this shared CHAT_V whenever either one changes (see AGENTS.md). One version
   // busts both at once, preventing a stale chat.js/acp-client.js mismatch.
-  var CHAT_V = '11';
+  var CHAT_V = '12';
   // marked.min.js and purify.min.js are vendored third-party assets (not part
   // of the CHAT_V pair — bump their filename if upgraded). DOMPurify must load
   // before chat.js: renderMarkdown sanitizes marked's raw-HTML output with it.
@@ -11456,6 +11456,10 @@ async function prodRefreshSnapshots(name) {
     var data = await readResult(await fetch(API_PRODUCTIONS + '/' + encodeURIComponent(name) + '/snapshots?refresh=true'));
     if (!data.ok) { showToast(data.error || 'Could not refresh snapshots from S3', true); return; }
     _loadProdSection(name, 'snapshots');
+    if (data.skipped && data.skipped.length) {
+      showToast('Skipped ' + data.skipped.length + ' unreadable snapshot manifest(s): ' +
+        data.skipped.join(', ') + '. Pruning stays blocked until they are repaired or removed from S3.', true);
+    }
   } catch (e) { showToast('Connection error: ' + e.message, true); }
 }
 

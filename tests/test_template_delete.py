@@ -195,3 +195,48 @@ def test_nested_filestore_is_not_a_template(settings, team, tmp_path):
     ):
         system_ops.delete_template(settings, team, "base/filestore")
     assert fs.is_dir()
+
+
+def test_database_only_template_cannot_gain_nested_templates(settings, team, tmp_path):
+    """A template that exists only as a loaded database is an empty directory.
+    A nested child hid it from listings, and deleting the child removed the
+    parent's directory and orphaned its database."""
+    (tmp_path / "templates" / "a").mkdir(parents=True)
+    (tmp_path / "templates" / "other").mkdir()
+    assert team.list_templates() == ["a", "other"]
+    with pytest.raises(ConflictError, match="nest under template 'a'"):
+        team.check_template_identity("a/b")
+    with (
+        patch.object(system_ops, "get_client", return_value=_client([])),
+        patch.object(system_ops, "_db_exists", return_value=False),
+        pytest.raises(ConflictError, match="nest under template 'a'"),
+    ):
+        system_ops.rename_template(settings, team, "other", "a/b")
+    assert team.list_templates() == ["a", "other"]
+
+
+def test_template_with_files_can_still_hold_nested_templates(team, tmp_path):
+    parent = tmp_path / "templates" / "a"
+    parent.mkdir(parents=True)
+    (parent / "metadata.json").write_text("{}")
+    team.check_template_identity("a/b")
+
+
+def test_deleting_a_nested_template_keeps_a_database_only_parent(
+    settings, team, tmp_path
+):
+    from oduflow.naming import get_template_db_name
+
+    (tmp_path / "templates" / "a" / "b").mkdir(parents=True)
+    parent_db = get_template_db_name("a", team.team_id)
+    with (
+        patch.object(system_ops, "get_client", return_value=_client([])),
+        patch.object(
+            system_ops,
+            "_db_exists",
+            side_effect=lambda _client, _settings, db, **_kw: db == parent_db,
+        ),
+    ):
+        system_ops.delete_template(settings, team, "a/b")
+    assert (tmp_path / "templates" / "a").is_dir()
+    assert team.list_templates() == ["a"]

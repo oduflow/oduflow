@@ -979,6 +979,27 @@ class TestTeamTemplatePaths:
         t = TeamSettings(team_id="1", data_dir=str(tmp_path))
         assert t.list_templates() == ["alpha", "beta"]
 
+    def test_list_templates_follows_a_moved_template_symlink(self, tmp_path):
+        """An operator moved a large template to another disk and left a
+        symlink. It vanished from listings once the scan stopped following
+        symlinks, although create_environment still resolved it by name."""
+        moved = tmp_path / "big-disk" / "erp"
+        (moved / "filestore").mkdir(parents=True)
+        (moved / "metadata.json").write_text("{}")
+        templates_dir = tmp_path / "data" / "templates"
+        templates_dir.mkdir(parents=True)
+        (templates_dir / "erp").symlink_to(moved, target_is_directory=True)
+        t = TeamSettings(team_id="1", data_dir=str(tmp_path / "data"))
+        assert t.list_templates() == ["erp"]
+
+    def test_list_templates_survives_a_symlink_loop(self, tmp_path):
+        group = tmp_path / "templates" / "group"
+        (group / "base").mkdir(parents=True)
+        (group / "base" / "loop").symlink_to(group, target_is_directory=True)
+        t = TeamSettings(team_id="1", data_dir=str(tmp_path))
+        # The link back to an ancestor is not a template of its own.
+        assert t.list_templates() == ["group/base"]
+
     def test_git_credentials_file(self):
         t = TeamSettings(team_id="1", data_dir="/srv/data")
         assert t.git_credentials_file() == "/srv/data/.git-credentials"
