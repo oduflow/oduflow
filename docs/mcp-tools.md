@@ -383,6 +383,9 @@ ownership and operator note.
 
 ### `share_environment`
 
+Lock: environment (first link only).
+{ .odu-tool-meta }
+
 Call `share_environment(env_name="feature/demo")` on the full team HTTP MCP
 endpoint (`/mcp`) to share an existing development environment. The returned
 `url` opens the same scoped dashboard as the environment card’s **More → Share
@@ -391,6 +394,11 @@ return the current link. Operators can regenerate or revoke it from the
 dashboard. Revoking does not block sharing: the next call creates a new link,
 and the old one stays invalid. In port mode the link uses the origin your MCP client connected to,
 so connect through an address the recipient can open.
+
+An environment that already has a link hands it back while a long operation
+(a test run, a module upgrade, a recreate) is in flight — reading it changes
+nothing. Minting the *first* link needs the environment free, so that call
+reports "is in progress" while one is running.
 
 ### `get_environment_info`
 
