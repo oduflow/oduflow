@@ -30,15 +30,13 @@ traceback.
 ## Running the Server
 
 ```bash
-# Single-user / stdio mode (default — for local MCP clients)
+# HTTP server (default)
 oduflow
 uvx oduflow
 
-# Server / HTTP mode (for remote and multi-user deployments)
-oduflow --transport http
-oduflow -t http
-uvx oduflow --transport http
-uvx oduflow -t http
+# Local MCP client that launches its own process
+oduflow --transport stdio
+uvx oduflow -t stdio
 ```
 
 Shared infrastructure (Docker network, PostgreSQL, team directories) is initialized automatically on startup.

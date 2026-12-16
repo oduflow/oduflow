@@ -4,6 +4,7 @@
 
 ### Upgrade notes
 
+- Running `oduflow` or `uvx oduflow` now starts the HTTP server (default listener `0.0.0.0:8000`). Before upgrading a local MCP client that launches Oduflow over stdio, append `"--transport", "stdio"` to its existing `args`. Minimal examples are `"args": ["--transport", "stdio"]` for `"command": "oduflow"` and `"args": ["oduflow", "--transport", "stdio"]` for `"command": "uvx"`.
 - When re-enabling [production hosting](production.md), Oduflow resumes only applications recorded as running before shutdown. If an older installation has no record, start the desired applications manually with `start_production`.
 - Review [team IDs and service permissions](security.md) before restarting. Ambiguous team IDs are rejected. Host networking, external volumes, privileged mode and added capabilities require explicit team permissions. Images with reserved Oduflow or Traefik labels must be rebuilt without those labels.
 - In port routing mode, sign in again or reopen your shared link. [API clients](web-api.md) must keep the `X-Oduflow-Session` header alongside the session cookie. OAuth refresh tokens expire after 90 days without rotation.

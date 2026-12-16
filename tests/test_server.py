@@ -112,13 +112,23 @@ def test_setup_repo_auth_reports_only_confirmed_access(
 
 
 class TestCLIInitDestroy:
-    def test_cli_transport_short_flag_starts_http(self, tmp_path, monkeypatch):
+    @pytest.mark.parametrize(
+        ("flags", "expected"),
+        [
+            ([], "http"),
+            (["--transport", "http"], "http"),
+            (["-t", "http"], "http"),
+            (["--transport", "stdio"], "stdio"),
+            (["-t", "stdio"], "stdio"),
+        ],
+    )
+    def test_cli_server_transport(self, tmp_path, monkeypatch, flags, expected):
         from oduflow import server
 
-        monkeypatch.setattr(server.settings_module, "TRANSPORT", "stdio")
+        monkeypatch.setattr(server.settings_module, "TRANSPORT", "unset")
         settings = replace(TEST_SETTINGS, base_data_dir=str(tmp_path))
         with (
-            patch.object(sys, "argv", ["oduflow", "--no-telemetry", "-t", "http"]),
+            patch.object(sys, "argv", ["oduflow", "--no-telemetry", *flags]),
             patch.object(server, "find_toml"),
             patch.object(server, "_get_settings", return_value=settings),
             patch("oduflow.docker_ops.client.wait_for_docker") as mock_wait_for_docker,
@@ -132,10 +142,13 @@ class TestCLIInitDestroy:
         ):
             server._run_cli()
 
-        mock_stdio.assert_not_called()
-        mock_http.assert_called_once_with()
+        selected, other = (
+            (mock_http, mock_stdio) if expected == "http" else (mock_stdio, mock_http)
+        )
+        selected.assert_called_once_with()
+        other.assert_not_called()
         mock_wait_for_docker.assert_called_once_with()
-        assert server.settings_module.TRANSPORT == "http"
+        assert server.settings_module.TRANSPORT == expected
 
     @patch("oduflow.docker_ops.system_ops.destroy_system")
     def test_cli_destroy(self, mock_destroy):

@@ -8759,8 +8759,8 @@ def _run_cli() -> None:
         "-t",
         "--transport",
         choices=["stdio", "http"],
-        default="stdio",
-        help="MCP transport (default: stdio)",
+        default="http",
+        help="MCP server transport (default: %(default)s)",
     )
     parser.add_argument(
         "--stack",
@@ -9335,8 +9335,7 @@ def _run_cli() -> None:
                     lock_manager=_locks,
                 )
                 logger.info("Startup stack reconciliation:\n%s", format_plan(applied))
-        # Record the active transport for informational purposes.
-        # local_path is gated by allow_local_path in Settings.
+        # Record the transport before serving requests so access checks use it.
         settings_module.TRANSPORT = args.transport
         if args.transport == "stdio":
             _start_stdio()
