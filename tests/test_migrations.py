@@ -223,6 +223,82 @@ class TestTeamScopedNamesMigration:
 
 
 class TestResourceLimitsMigration:
+    @pytest.mark.parametrize(
+        ("swap", "expected_memory", "expected_swap"),
+        [
+            (0, 2**31, 2**32),
+            (None, 2**31, 2**32),
+            (-1, 2**31, -1),
+            (3 * 2**30, 2**31, 3 * 2**30),
+            (2**30, 2**30, 2**30),
+        ],
+    )
+    def test_service_memory_and_swap_updated_together(
+        self, monkeypatch, swap, expected_memory, expected_swap
+    ):
+        from oduflow.migrations import _migrate_service_limits
+        from oduflow.settings import TeamSettings
+
+        service = MagicMock()
+        service.attrs = {
+            "HostConfig": {"Memory": 0, "MemorySwap": swap, "PidsLimit": None}
+        }
+        client = MagicMock()
+        client.containers.list.return_value = [service]
+        monkeypatch.setattr("oduflow.docker_ops.client.get_client", lambda: client)
+        monkeypatch.setattr(
+            "oduflow.docker_ops.stats.default_env_limits",
+            lambda: {"mem_limit": 2**31, "pids_limit": 4096},
+        )
+
+        _migrate_service_limits(Settings(teams={"1": TeamSettings(team_id="1")}))
+
+        assert client.containers.list.call_args.kwargs["all"] is True
+        client.api._post_json.assert_called_once_with(
+            client.api._url.return_value,
+            data={
+                "Memory": expected_memory,
+                "MemorySwap": expected_swap,
+                "PidsLimit": 4096,
+            },
+        )
+
+    def test_partial_service_failure_retries_only_missing_limits(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        from oduflow.settings import TeamSettings
+
+        settings = Settings(
+            base_data_dir=str(tmp_path), teams={"1": TeamSettings(team_id="1")}
+        )
+        migration = next(m for m in MIGRATIONS if m.id == "0013-service-limits")
+        previous = ["0012-env-mcp-token-registry"]
+        (tmp_path / "migrations.json").write_text(json.dumps({"applied": previous}))
+        failed, updated = MagicMock(), MagicMock()
+        failed.name = "service-a"
+        failed.attrs = {"HostConfig": {"PidsLimit": 123}}
+        updated.attrs = {"HostConfig": {"Memory": 2**30}}
+        client = MagicMock()
+        client.containers.list.return_value = [failed, updated]
+        client.api._raise_for_status.side_effect = [RuntimeError("409"), None, None]
+        monkeypatch.setattr("oduflow.docker_ops.client.get_client", lambda: client)
+
+        assert run_pending(settings, [migration]) == []
+        assert _state(tmp_path) == previous
+        assert "service-a" in caplog.text
+        assert client.api._post_json.call_count == 2
+        updated.attrs["HostConfig"]["PidsLimit"] = 4096
+
+        assert run_pending(settings, [migration]) == [migration.id]
+        assert _state(tmp_path) == [*previous, migration.id]
+        assert client.api._post_json.call_count == 3
+        assert set(client.api._post_json.call_args.kwargs["data"]) == {
+            "Memory",
+            "MemorySwap",
+        }
+        assert run_pending(settings, [migration]) == []
+        assert client.containers.list.call_count == 2
+
     def test_limits_existing_services_without_overwriting_custom_memory(
         self, monkeypatch
     ):
