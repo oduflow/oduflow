@@ -4,7 +4,7 @@ The UI counterpart of the scoped MCP endpoint (see ``oduflow.scoped_access``
 and ``specs/0028-scoped-environment-mcp-access.md``): an operator shares one
 environment with a client, who gets the normal dashboard reduced to that
 environment — its card, logs, dev-loop actions, consoles, Agent Chat and
-Agent CLI — and nothing else of the team.
+Agent CLI. This limits dashboard/API routes, not all access from executed code.
 
 Two pieces cooperate, both in ``web_ui``:
 
@@ -17,8 +17,8 @@ Two pieces cooperate, both in ``web_ui``:
 
 The policy is **default-deny**: a request is refused unless it matches this
 table, and any env-addressed request must address the cookie's own
-environment. So a scoped visitor cannot reach another environment, another
-team's resources, or the team-wide surfaces (templates, services, volumes,
+environment. Through these dashboard/API routes a scoped visitor cannot
+reach another environment, another team's resources, or the team-wide surfaces (templates, services, volumes,
 extra repos, credentials, productions, host stats) even by typing the URL.
 
 Agent Chat (``WS .../agent-acp``) and Agent CLI (``WS .../agent``) both run in
@@ -26,7 +26,10 @@ the *per-team* agent container as this environment's own uid (ADR 0079), at
 its checkout and with its scoped MCP token. Chat already runs commands
 approval-free, so the CLI's PTY grants nothing more. What both still share
 with the team: its git credentials and deploy key, provider keys and the
-container network.
+container network (including neighbouring local ports and browser sessions).
+Guests can copy these credentials; Git write access may trigger production
+auto-deploy. Revoke closes scoped WebSockets via ui_sessions, but does not
+remove persistent hooks, detached jobs or independently usable credentials.
 
 Deliberately denied although the environment is theirs to work in:
 everything that creates, destroys or re-provisions — create, delete, update,
@@ -38,7 +41,7 @@ from __future__ import annotations
 import re
 
 # Cookie holding the scoped session (signed team + env + share-secret
-# fingerprint). Host-only and SameSite=Strict, like the operator's own session
+# fingerprint and a unique browser-session nonce). Host-only and SameSite=Strict, like the operator's own session
 # cookie. One scoped session per browser and host at a time: opening a second
 # share link on the same host replaces the first.
 SHARE_COOKIE = "oduflow_env_auth"

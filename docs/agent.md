@@ -258,7 +258,18 @@ reference.
   what another runs.
   Not separated between environments: the container network (local ports,
   browser sessions) and the team-wide provider credentials from
-  `[team.X.agent_env]`.
+  `[team.X.agent_env]`. A guest can copy those provider keys (including
+  subscription tokens) and the team's Git credentials. Git write permissions
+  may allow a push that triggers production auto-deploy. A neighbouring Agent
+  Browser may expose its signed-in Odoo session through the shared network.
+  Moving a personal token into `agent_env` does not hide it from guests.
+- **Share revocation.** Revoke/Regenerate closes shared dashboard connections;
+  Logout closes that browser session's connections. Expiry is also checked on
+  idle WebSockets. Their main exec processes are scheduled for termination,
+  but detached jobs and changes to the environment's shared HOME/checkout
+  (including hooks run by later operator sessions) remain. Copied credentials,
+  Odoo sessions and the separate MCP token remain independently usable. See
+  [Sharing security](security.md#shared-single-environment-dashboard-envname).
 - **Scoped MCP access.** The team `auth_token` never enters the agent
   container. Each session injects that **environment's** scoped per-environment
   token, which grants only the dev-loop allowlist on the one environment the

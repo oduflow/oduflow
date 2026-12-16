@@ -105,7 +105,10 @@ opens **Share UI** on an environment card, which mints a link
 it exchanges the key for an HTTP-only, SameSite=Strict cookie and redirects to
 the clean `/env/<name>`, so the key leaves the address bar and browser history.
 The link stays valid until it is regenerated or revoked from the same modal;
-both act immediately on sessions already opened with it.
+both invalidate the old cookie and close its open CLI, Chat, Odoo shell and SQL
+WebSockets (1008). Local connections are signalled when the link changes; access
+is also rechecked once a second, including during idle periods, for expiry and
+changes made by another server process.
 
 A shared session may only do the following, enforced server-side as a
 default-deny allowlist (`src/oduflow/ui_scope.py`) and re-checked on every
@@ -119,7 +122,7 @@ request:
 - see the license banner (`GET /api/license` returns only its type, label and
   status).
 
-Everything else is out of scope: any other environment, every team-wide surface
+Other dashboard/API routes are out of scope: any other environment, every team-wide surface
 (templates, services, volumes, extra addons, credentials, productions, host
 statistics, license details and management), the provisioning actions on the
 shared environment itself (create, delete, update, recreate, switch branch, protect, save as template),
@@ -128,21 +131,30 @@ refused with HTTP 403 and WebSockets close with 1008; a browser *navigating* to
 another page — the full dashboard at `/`, a bookmark — is sent back to
 `/env/<name>` with a 303 instead of being shown a raw error.
 
-Leaving the shared view (**Logout**) clears the scoped cookie and returns to
-`/env/<name>`, which then explains how to get back in: reopen the full share
-link, or sign in at `/login` if you are an operator who was previewing it.
+Leaving the shared view (**Logout**) invalidates that browser's scoped cookie,
+closes its WebSockets, and returns a visitor to `/env/<name>`, which explains how
+to get back in by reopening the link or signing in at `/login`. An operator
+previewing the share returns to their full dashboard. Other visitors' sessions
+and independent operator connections stay open. Reopening the link creates a
+new session; Logout does not revoke the link itself.
 
 Agent Chat and Agent CLI run in the *per-team* agent container as the
 environment's own Linux user, so they reach only this environment's checkout,
 conversations and scoped MCP token (see
 [Coding Agent → Security model](agent.md#security-model)). Chat already runs
 commands without approval prompts, so the CLI's terminal grants nothing more.
-Both still share the team's git credentials and deploy key, the team-wide
-provider credentials and the container network, and they can read and replace
-an agent login made in this environment. So the scope of a shared link is a
-policy boundary on the dashboard — it is not the cryptographic confinement that
-the per-environment token gives on `/mcp/<env>`. Share links with people you
-would let work in the environment.
+Guests can copy the team's Git credentials/deploy key and provider credentials
+(including subscription tokens), and read or replace a login in this environment.
+With Git write permissions and permissive branch rules, a push may trigger
+production auto-deploy. The shared network exposes neighbouring local ports and
+Agent Browser sessions, including any signed-in Odoo sessions. These capabilities
+are not limited by the dashboard allowlist.
+
+Revoke closes dashboard connections and schedules termination of their main exec
+processes. Detached jobs, persistent hooks/files, copied credentials, Odoo
+sessions and the environment's separately issued MCP token are not undone or
+revoked. Share only with someone trusted for these capabilities; see
+[Sharing security and revocation limits](security.md#shared-single-environment-dashboard-envname).
 
 ## Environment WebSockets
 

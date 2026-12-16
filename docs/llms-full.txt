@@ -5230,7 +5230,18 @@ reference.
   what another runs.
   Not separated between environments: the container network (local ports,
   browser sessions) and the team-wide provider credentials from
-  `[team.X.agent_env]`.
+  `[team.X.agent_env]`. A guest can copy those provider keys (including
+  subscription tokens) and the team's Git credentials. Git write permissions
+  may allow a push that triggers production auto-deploy. A neighbouring Agent
+  Browser may expose its signed-in Odoo session through the shared network.
+  Moving a personal token into `agent_env` does not hide it from guests.
+- **Share revocation.** Revoke/Regenerate closes shared dashboard connections;
+  Logout closes that browser session's connections. Expiry is also checked on
+  idle WebSockets. Their main exec processes are scheduled for termination,
+  but detached jobs and changes to the environment's shared HOME/checkout
+  (including hooks run by later operator sessions) remain. Copied credentials,
+  Odoo sessions and the separate MCP token remain independently usable. See
+  [Sharing security](security.md#shared-single-environment-dashboard-envname).
 - **Scoped MCP access.** The team `auth_token` never enters the agent
   container. Each session injects that **environment's** scoped per-environment
   token, which grants only the dev-loop allowlist on the one environment the
@@ -6838,7 +6849,10 @@ opens **Share UI** on an environment card, which mints a link
 it exchanges the key for an HTTP-only, SameSite=Strict cookie and redirects to
 the clean `/env/<name>`, so the key leaves the address bar and browser history.
 The link stays valid until it is regenerated or revoked from the same modal;
-both act immediately on sessions already opened with it.
+both invalidate the old cookie and close its open CLI, Chat, Odoo shell and SQL
+WebSockets (1008). Local connections are signalled when the link changes; access
+is also rechecked once a second, including during idle periods, for expiry and
+changes made by another server process.
 
 A shared session may only do the following, enforced server-side as a
 default-deny allowlist (`src/oduflow/ui_scope.py`) and re-checked on every
@@ -6852,7 +6866,7 @@ request:
 - see the license banner (`GET /api/license` returns only its type, label and
   status).
 
-Everything else is out of scope: any other environment, every team-wide surface
+Other dashboard/API routes are out of scope: any other environment, every team-wide surface
 (templates, services, volumes, extra addons, credentials, productions, host
 statistics, license details and management), the provisioning actions on the
 shared environment itself (create, delete, update, recreate, switch branch, protect, save as template),
@@ -6861,21 +6875,30 @@ refused with HTTP 403 and WebSockets close with 1008; a browser *navigating* to
 another page — the full dashboard at `/`, a bookmark — is sent back to
 `/env/<name>` with a 303 instead of being shown a raw error.
 
-Leaving the shared view (**Logout**) clears the scoped cookie and returns to
-`/env/<name>`, which then explains how to get back in: reopen the full share
-link, or sign in at `/login` if you are an operator who was previewing it.
+Leaving the shared view (**Logout**) invalidates that browser's scoped cookie,
+closes its WebSockets, and returns a visitor to `/env/<name>`, which explains how
+to get back in by reopening the link or signing in at `/login`. An operator
+previewing the share returns to their full dashboard. Other visitors' sessions
+and independent operator connections stay open. Reopening the link creates a
+new session; Logout does not revoke the link itself.
 
 Agent Chat and Agent CLI run in the *per-team* agent container as the
 environment's own Linux user, so they reach only this environment's checkout,
 conversations and scoped MCP token (see
 [Coding Agent → Security model](agent.md#security-model)). Chat already runs
 commands without approval prompts, so the CLI's terminal grants nothing more.
-Both still share the team's git credentials and deploy key, the team-wide
-provider credentials and the container network, and they can read and replace
-an agent login made in this environment. So the scope of a shared link is a
-policy boundary on the dashboard — it is not the cryptographic confinement that
-the per-environment token gives on `/mcp/<env>`. Share links with people you
-would let work in the environment.
+Guests can copy the team's Git credentials/deploy key and provider credentials
+(including subscription tokens), and read or replace a login in this environment.
+With Git write permissions and permissive branch rules, a push may trigger
+production auto-deploy. The shared network exposes neighbouring local ports and
+Agent Browser sessions, including any signed-in Odoo sessions. These capabilities
+are not limited by the dashboard allowlist.
+
+Revoke closes dashboard connections and schedules termination of their main exec
+processes. Detached jobs, persistent hooks/files, copied credentials, Odoo
+sessions and the environment's separately issued MCP token are not undone or
+revoked. Share only with someone trusted for these capabilities; see
+[Sharing security and revocation limits](security.md#shared-single-environment-dashboard-envname).
 
 ## Environment WebSockets
 
@@ -12137,9 +12160,9 @@ export ODUFLOW_MCP_TOKEN="<environment-secret-key>"
 oduflow client get_environment_info
 ```
 
-Environments created before this feature carry no Secret Key (Docker labels can't
-be added to a live container); recreate the environment to issue one. Recreating
-an environment also rotates its token.
+Tokens are stored in the team's `mcp_tokens.json` registry. Recreating an
+environment preserves its token; deleting it revokes the token. Revoking a
+dashboard share link does not revoke this separate credential.
 
 ## Shared single-environment dashboard (`/env/<name>`)
 
@@ -12163,18 +12186,24 @@ page rather than an HTTP redirect: when the link is opened from another site,
 such as a webmail button, the browser treats a redirect chain as cross-site and
 withholds the Strict cookie, while a navigation started by the landing page is
 same-site. The same modal regenerates or revokes the link; both
-take effect immediately, including for sessions already opened with it, because
-the cookie carries a fingerprint of the secret it was minted from. Links have no
-expiry of their own; a session cookie lasts seven days and re-opening the link
-renews it.
+invalidate the old cookie on subsequent requests and close its open Agent CLI,
+Agent Chat, Odoo shell and SQL WebSockets with code 1008. The server signals
+local connections on Revoke/Regenerate and rechecks access once a second,
+including idle connections, for expiry or registry changes from another process.
+Logout invalidates that browser session and closes its connections; other
+visitors and independent operator sessions remain open. Links have no expiry of
+their own; a session cookie lasts seven days and reopening the link creates a
+fresh browser session. After upgrading from cookies without a session nonce,
+visitors must reopen their existing share link once; the links remain valid.
 
 A shared session sees that environment's card, logs, storage and status; can
 start, stop, restart and sync it, install and upgrade modules, open its Odoo
 shell and `psql` consoles, use Connect As, its **Agent Chat** and **Agent
-CLI**, and read its `/mcp/<env>` URL and Secret Key. Everything else is refused
-server-side by a default-deny allowlist re-checked on every request: the full
-dashboard, any other environment, all team-wide surfaces (templates, services,
-volumes, extra addons, credentials, productions, host statistics, license), the
+CLI**, and read its `/mcp/<env>` URL and Secret Key. The license banner shows
+only the license type, label and status. On every request the dashboard checks
+a default-deny allowlist. It blocks the full dashboard, other environments,
+team-wide surfaces (templates, services, volumes, extra addons, credentials,
+productions, host statistics, license details and management), the
 provisioning actions on the environment itself (create, delete, update,
 recreate, switch branch, protect, save as template), and the share routes
 themselves.
@@ -12185,14 +12214,42 @@ attachments and HOME, and only this environment's scoped MCP token. Other
 environments' checkouts, conversations and tokens are closed to them (see
 [Coding Agent → Security model](agent.md#security-model)). Chat already runs
 commands without approval prompts, so the CLI's terminal grants nothing more.
-What both still share with the rest of the team is the git credential store and
-deploy key (below), the team-wide provider credentials in
-`[team.X.agent_env]`, and the container network. Interactive agent logins
-(Claude `/login`, `codex login`, `opencode auth login`) live in the
-environment's HOME, so a visitor can read and replace a login made there. For a
-shared environment, set provider credentials in `[team.X.agent_env]` rather
-than signing in with a personal subscription. Share with people you would let
-work in the environment, and revoke when they are done.
+Sharing therefore requires trust beyond the visible dashboard:
+
+- **Provider credentials are readable and copyable.** Keys in
+  `[team.X.agent_env]` are inherited by agent processes in every environment of
+  the team. This includes `CLAUDE_CODE_OAUTH_TOKEN`; putting a subscription
+  token in that table does not protect it from guests. Interactive agent
+  logins live in the environment's HOME and can also be read or replaced.
+  Configure only credentials you are willing to disclose to these visitors.
+- **Git permissions follow the credentials.** Guests can copy the team's Git
+  credentials and deploy key. If they permit writes and the repository's branch
+  rules allow it, a guest can push to any permitted branch, including a
+  production branch. A matching production with `auto_update` enabled can then
+  deploy that push through the GitHub webhook. Dashboard restrictions do not
+  prevent it. Prefer repository-scoped read-only credentials where writes are
+  not needed; restricting just the guest command cannot hide the operator's
+  credentials in the same environment HOME.
+- **The network is shared within the agent container.** Other environments'
+  local ports and Agent Browser sessions remain reachable. If a neighbouring
+  browser is signed into Odoo, access to that browser can expose that signed-in
+  session, including administrator access. Private Unix files do not isolate
+  those network services.
+
+**Revoke is dashboard revocation, not environment cleanup.** Closing a terminal
+or chat schedules termination of its main exec process, including one still
+starting. This does not guarantee termination of detached jobs (`nohup`,
+background daemons), undo checkout/HOME changes or remove hooks that run in a
+later operator session. Guest and operator sessions in the same environment
+share a uid and HOME; Oduflow does not kill every process of that uid on Revoke.
+Already copied Git/provider credentials, Odoo sessions and the separately issued
+MCP token are not revoked by this action. The guest can read that MCP token from
+the shared dashboard or agent session. If trust is withdrawn, invalidate exposed
+credentials at their issuing systems and review or replace affected state before
+using it with privileged credentials. Recreating an environment preserves its
+MCP token and is not a substitute for revoking it.
+
+Share only with someone trusted for all of this access.
 
 Share secrets live in the team's data directory (`shares.json`, mode 0600), not
 in a container label, so environments that already exist can be shared, and a

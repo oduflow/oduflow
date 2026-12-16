@@ -12,6 +12,14 @@
 
 ### Bug Fixes
 
+- **Close live shared consoles when access ends** — Revoke and Regenerate close
+  existing Agent CLI, Agent Chat, Odoo shell and SQL connections. Logout closes
+  only that browser session; idle connections also check cookie expiry. CLI and
+  Chat use the same environment identity setup and track their main process for
+  cleanup, including when access ends while the process is starting. Existing
+  visitors reopen their unchanged share link once after upgrading to obtain an
+  individually revocable browser cookie.
+
 - The shared environment view shows the license banner. It was hidden behind a share link, so an unlicensed installation showed its clients no notice. The banner is display-only there: share-link visitors cannot open the license dialog, read the holder's email, plan or dates, or activate or refresh the license. White-label installations are unchanged.
 - `save_as_template` refuses a name in the production namespace, such as `prod/shop`, on every transport, as the other development tools do. Before, only the HTTP access check stopped it, so over stdio or `oduflow call` it could publish a production's database and filestore as a development template.
 - Team and environment checks now cover cached output, Docker volumes, database cleanup and alternate spellings of branch names. Stack checks retained storage and protected services before applying changes.
@@ -24,6 +32,14 @@
 - The coder installs and verifies each Claude Code update in a separate directory before switching new sessions to it.
 
 - **Finish large Odoo.sh imports in one run** — the import token used to expire 15 minutes after it was generated, even while the upload was running, so a large filestore failed mid-transfer with 400 and then 404. The 15 minutes now count only time without requests, up to 24 hours in total. If a token does expire, the importer says so, does not retry with it, and explains how to continue with a new command for the same template and the same options. The import resumes from the parts already uploaded. When the outcome is uncertain — an unknown token, or a finalize reply lost on the way — the importer asks you to check the Templates tab first, so a finished import is not run again. A reply cut off after HTTP 2xx is no longer taken as success, and a 401 from a proxy in front of Oduflow is no longer blamed on the token. (#412)
+
+### Documentation
+
+- **Clarify share-link access and revocation limits** — provider and Git keys
+  are copyable, Git writes can trigger configured production auto-deploy, and
+  the shared agent network exposes neighbouring ports and browser sessions.
+  Revoke does not undo saved hooks/files, terminate every detached job or
+  invalidate copied credentials and the separately issued MCP token.
 
 ## v1.96.0
 
@@ -117,9 +133,9 @@ Upgrading is recommended for every installation, especially those shared by seve
   conversations and scoped MCP token, exactly like Chat. The Share modal and
   the security docs now name what both still share with the team: its git
   credentials and deploy key, provider credentials, any agent login made in
-  the environment, and the container network. For shared environments, set
-  provider credentials in `[team.X.agent_env]` instead of signing in with a
-  personal subscription. Share links minted before this release gain the CLI
+  the environment, and the container network. Guests can copy provider
+  credentials from `[team.X.agent_env]`, including subscription tokens;
+  placing a personal token there does not protect it. Share links minted before this release gain the CLI
   too after upgrading — it grants nothing an existing link's Agent Chat did
   not already allow, but rotate or revoke a share if even that terminal form
   of the access is unwanted. (#347)

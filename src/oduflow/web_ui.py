@@ -60,6 +60,7 @@ from oduflow import (
     secret_store,
     template_import,
     ui_scope,
+    ui_sessions,
     ui_totp,
     updates,
 )
@@ -325,7 +326,11 @@ def _make_share_token(
 ) -> str:
     """Signed, timestamped scoped session token for one environment."""
     fingerprint = _share_fingerprint(_get_secret(settings), share_secret)
-    return _get_share_signer(settings).dumps([team.team_id, env_name, fingerprint])
+    # Different visitors opening the same link in the same second must not
+    # receive identical cookies: Logout invalidates only their own session.
+    return _get_share_signer(settings).dumps(
+        [team.team_id, env_name, fingerprint, secrets.token_urlsafe(16)]
+    )
 
 
 def _check_share_token(
@@ -340,10 +345,12 @@ def _check_share_token(
         data = _get_share_signer(settings).loads(token, max_age=_SESSION_MAX_AGE)
     except BadData:
         return None
-    if not (isinstance(data, list) and len(data) == 3):
+    # Legacy cookies had no nonce and could be identical in two browsers.
+    # Reopen the existing share link to obtain an individually revocable one.
+    if not (isinstance(data, list) and len(data) == 4):
         return None
-    team_id, env_name, fingerprint = data
-    if not all(isinstance(v, str) for v in (team_id, env_name, fingerprint)):
+    team_id, env_name, fingerprint = data[:3]
+    if not all(isinstance(v, str) for v in data) or not data[3]:
         return None
     team = settings.teams.get(team_id)
     if not team:
@@ -354,7 +361,16 @@ def _check_share_token(
     expected = _share_fingerprint(_get_secret(settings), str(record["secret"]))
     if not hmac.compare_digest(fingerprint, expected):
         return None
+    logged_out = record.get("logged_out_sessions", {})
+    if (
+        not isinstance(logged_out, dict)
+        or hashlib.sha256(token.encode()).hexdigest() in logged_out
+    ):
+        return None
     return (team, env_name)
+
+
+_share_connections = ui_sessions.ScopedConnections()
 
 
 def _is_cross_origin(headers: Headers) -> bool:
@@ -527,7 +543,23 @@ class UIAuthMiddleware:
                 send = accept_protocol
             scope.setdefault("state", {})["team"] = team
             scope["state"]["scoped_env"] = scoped_env
-            await self._app(scope, receive, send)
+            if scoped_env is not None and scope["type"] == "websocket":
+                share_cookie = conn.cookies[ui_scope.SHARE_COOKIE]
+                await _share_connections.run(
+                    self._app,
+                    scope,
+                    receive,
+                    send,
+                    team_dir=team.data_dir,
+                    env=scoped_env,
+                    token=share_cookie,
+                    valid=lambda: (
+                        _check_share_token(share_cookie, self._get_settings())
+                        is not None
+                    ),
+                )
+            else:
+                await self._app(scope, receive, send)
             return
 
         # Unauthenticated. Browsers get a login page (no Basic dialog); API
@@ -736,6 +768,43 @@ def _term_error(exc: Exception) -> str:
     return f"\x1b[31mError: {branding.rebrand(str(exc))}\x1b[0m\r\n"
 
 
+def _agent_session_identity(
+    settings: Settings, team: TeamSettings, branch: str, container: Any
+) -> tuple[str, str, dict[str, str]]:
+    """Prepare the same private identity and scoped MCP access for CLI and ACP.
+
+    Runs in a worker thread: identity repair and MCP refresh may call Docker.
+    Provider-specific commands/configuration belong to the individual relays.
+    """
+    from oduflow.naming import get_agent_checkout_dir
+
+    checkout = get_agent_checkout_dir(branch)
+    uid = env_ops.agent_env_uid(container, team, branch)
+    if uid is None:
+        env_ops.ensure_agent_env_checkout(settings, team, branch)
+        uid = env_ops.agent_env_uid(container, team, branch)
+    if uid is None:
+        raise PrerequisiteNotMetError(
+            "No agent checkout could be prepared for this environment. "
+            "Live-mount environments have no repo to clone; recreate the "
+            "environment or check the server logs."
+        )
+    env_ops.refresh_agent_mcp_config(container, settings, team, branch, uid)
+    try:
+        token = env_ops.get_env_token(settings, team, branch)
+    except Exception:
+        token = None
+    user, environment = env_ops.agent_exec_identity(uid)
+    environment.update(
+        {
+            "ODUFLOW_MCP_URL": env_ops.get_agent_mcp_url(settings, team, branch),
+            "ODUFLOW_MCP_TOKEN": token or "",
+            "AGENT_BROWSER_SESSION": os.path.basename(checkout),
+        }
+    )
+    return checkout, user, environment
+
+
 def _pid_reporting_argv(argv: list[str]) -> list[str]:
     """Wrap *argv* so the process first prints its own PID on a line.
 
@@ -838,13 +907,20 @@ def _finish_cleanups() -> None:
 
 
 class _ExecSession:
-    """A started TTY exec, the socket attached to it, and its PID once read.
+    """A started exec, the socket attached to it, and its PID once read.
 
     The methods block; call them off the event loop.
     """
 
     def __init__(
-        self, client: Any, container: Any, exec_id: str, sock: Any, user: str
+        self,
+        client: Any,
+        container: Any,
+        exec_id: str,
+        sock: Any,
+        user: str,
+        *,
+        tty: bool = True,
     ) -> None:
         self.client = client
         self.container = container
@@ -852,10 +928,36 @@ class _ExecSession:
         self.sock = sock
         self.raw_sock = sock._sock
         self.user = user
+        self.tty = tty
         self.pid: int | None = None
         self._pid_lock = threading.Lock()
         self._pid_read_started = False
         self._pid_read_done = threading.Event()
+
+    def read_output(self) -> bytes:
+        """Read terminal bytes, or one ACP stdout frame (logging stderr)."""
+        if self.tty:
+            data: bytes = self.raw_sock.recv(4096)
+            return data
+        from docker.utils.socket import STDERR, next_frame_header, read_exactly
+
+        while True:
+            stream, length = next_frame_header(self.raw_sock)
+            if stream == -1 or length < 0:
+                return b""
+            if not length:
+                continue
+            if length > 16 * 1024 * 1024:
+                raise ValueError("ACP frame too large")
+            payload: bytes = read_exactly(self.raw_sock, length)
+            if stream == STDERR:
+                logger.info(
+                    "acp[%s] stderr: %s",
+                    self.exec_id,
+                    payload.decode("utf-8", "replace").rstrip(),
+                )
+                continue
+            return payload
 
     def read_pid_line(self) -> bytes:
         """Consume the PID line; return whatever else arrived with it."""
@@ -866,7 +968,7 @@ class _ExecSession:
         buf = b""
         try:
             while b"\n" not in buf and len(buf) < 32:
-                data = self.raw_sock.recv(4096)
+                data = self.read_output()
                 if not data:
                     break
                 buf += data
@@ -932,6 +1034,39 @@ def _end_abandoned_exec(starting: concurrent.futures.Future[_ExecSession]) -> No
     _start_cleanup(starting.result().end)
 
 
+async def _start_exec_session(
+    client: Any, container: Any, argv: list[str], *, tty: bool, **exec_options: Any
+) -> _ExecSession:
+    """Start a tracked exec without losing its cleanup if the caller is cancelled."""
+
+    def start() -> _ExecSession:
+        exec_id = client.api.exec_create(
+            container.id,
+            _pid_reporting_argv(argv),
+            stdin=True,
+            tty=tty,
+            stdout=True,
+            stderr=True,
+            **exec_options,
+        )["Id"]
+        sock = client.api.exec_start(exec_id, detach=False, tty=tty, socket=True)
+        return _ExecSession(
+            client, container, exec_id, sock, exec_options.get("user") or "", tty=tty
+        )
+
+    # Submitted directly rather than through run_in_executor: a cancellation
+    # of this handler must not lose track of an exec that is already starting.
+    starting = _RELAY_IO.submit(start)
+    started = asyncio.wrap_future(starting)
+    try:
+        return await asyncio.shield(started)
+    except asyncio.CancelledError:
+        starting.add_done_callback(_end_abandoned_exec)
+        # Nobody awaits it any more: mark a failed start as seen.
+        started.add_done_callback(lambda f: f.cancelled() or f.exception())
+        raise
+
+
 async def _run_exec_pty(
     websocket: WebSocket,
     client: Any,
@@ -958,32 +1093,9 @@ async def _run_exec_pty(
     def offload(func: Callable[..., Any], *args: Any) -> asyncio.Future[Any]:
         return loop.run_in_executor(_RELAY_IO, func, *args)
 
-    def start() -> _ExecSession:
-        exec_id = client.api.exec_create(
-            container.id,
-            _pid_reporting_argv(argv),
-            stdin=True,
-            tty=True,
-            stdout=True,
-            stderr=True,
-            **exec_options,
-        )["Id"]
-        sock = client.api.exec_start(exec_id, detach=False, tty=True, socket=True)
-        return _ExecSession(
-            client, container, exec_id, sock, exec_options.get("user") or ""
-        )
-
-    # Submitted directly rather than through run_in_executor: a cancellation
-    # of this handler must not lose track of an exec that is already starting.
-    starting = _RELAY_IO.submit(start)
-    started = asyncio.wrap_future(starting)
-    try:
-        session: _ExecSession = await asyncio.shield(started)
-    except asyncio.CancelledError:
-        starting.add_done_callback(_end_abandoned_exec)
-        # Nobody awaits it any more: mark a failed start as seen.
-        started.add_done_callback(lambda f: f.cancelled() or f.exception())
-        raise
+    session = await _start_exec_session(
+        client, container, argv, tty=True, **exec_options
+    )
     exec_id, raw_sock = session.exec_id, session.raw_sock
 
     closed = asyncio.Event()
@@ -1895,17 +2007,30 @@ def _build_routes(
             )
         return HTMLResponse(_render_login())
 
-    def logout(request: Request) -> RedirectResponse:
+    def logout(request: Request) -> Response:
         # /logout is public, so the scoped session is read from its cookie
         # rather than request.state. When an operator opened a share link in an
         # already authenticated browser, leaving scoped mode restores that
         # operator session instead of signing it out too.
         settings = get_settings()
+        if _is_cross_origin(request.headers):
+            return JSONResponse(
+                {"ok": False, "error": "Cross-origin request blocked"}, status_code=403
+            )
         share = _check_share_token(
             request.cookies.get(ui_scope.SHARE_COOKIE, ""), settings
         )
         session = request.cookies.get(_AUTH_COOKIE, "")
         operator = _check_cookie_token(session, settings) if session else None
+        if share:
+            cookie = request.cookies[ui_scope.SHARE_COOKIE]
+            env_share.logout_session(
+                share[0],
+                share[1],
+                hashlib.sha256(cookie.encode()).hexdigest(),
+                time.time() + _SESSION_MAX_AGE,
+            )
+            _share_connections.invalidate(share[0].data_dir, share[1], cookie)
         if share and operator is not None:
             response = RedirectResponse("/", status_code=303)
             response.delete_cookie(ui_scope.SHARE_COOKIE, path="/", samesite="strict")
@@ -6156,6 +6281,13 @@ def _build_routes(
         def action(team: TeamSettings, branch: str) -> dict[str, Any] | None:
             env_ops.require_environment(get_settings(), team, branch)
             env_share.rotate(team, branch)
+            _share_connections.invalidate(
+                team.data_dir,
+                branch,
+                valid=lambda cookie: (
+                    _check_share_token(cookie, get_settings()) is not None
+                ),
+            )
             return env_share.get(team, branch)
 
         return _share_endpoint(request, action)
@@ -6163,6 +6295,13 @@ def _build_routes(
     def api_share_revoke(request: Request) -> JSONResponse:
         def action(team: TeamSettings, branch: str) -> dict[str, Any] | None:
             env_share.revoke(team, branch)
+            _share_connections.invalidate(
+                team.data_dir,
+                branch,
+                valid=lambda cookie: (
+                    _check_share_token(cookie, get_settings()) is not None
+                ),
+            )
             return None
 
         return _share_endpoint(request, action)
@@ -6719,7 +6858,6 @@ def _build_routes(
             import docker as _docker
             from oduflow.docker_ops.client import get_client as _get_client
             from oduflow.naming import (
-                get_agent_checkout_dir,
                 get_agent_container_name,
                 validate_env_name,
             )
@@ -6770,70 +6908,22 @@ def _build_routes(
                 await websocket.close(code=1011)
                 return
 
-            # The console attaches at the environment's checkout, as the
-            # environment's own uid. If either is missing (an installation
-            # upgraded to the agent feature or to per-environment identities,
-            # or a setup that failed at creation) heal it on demand from the
-            # Odoo container labels.
-            checkout = get_agent_checkout_dir(branch)
-
-            def _ready_uid() -> int | None:
-                return env_ops.agent_env_uid(container, team, branch)
-
-            uid = await _offload(_ready_uid)
-            if uid is None:
-                await _offload(
-                    lambda: env_ops.ensure_agent_env_checkout(settings, team, branch),
+            try:
+                checkout, exec_user, exec_env = await _offload(
+                    _agent_session_identity, settings, team, branch, container
                 )
-                uid = await _offload(_ready_uid)
-            if uid is None:
-                await websocket.send_text(
-                    "\x1b[31mError: no checkout at "
-                    + checkout
-                    + " — could not build it automatically (live-mount "
-                    "environments have no repo to clone); recreate the "
-                    "environment or check the server logs.\x1b[0m\r\n"
-                )
+            except PrerequisiteNotMetError as e:
+                await websocket.send_text(_term_error(e))
                 await websocket.close(code=1011)
                 return
-
-            env_uid = uid
-            # Persistent checkouts may carry an MCP URL generated by an older
-            # Oduflow version. Refresh only that generated entry before Claude
-            # reads .mcp.json; no git fetch/reset and no token is written.
-            await _offload(
-                lambda: env_ops.refresh_agent_mcp_config(
-                    container, settings, team, branch, env_uid
-                ),
-            )
-
-            # SCOPED per-env MCP credentials, injected into THIS session's exec
-            # env only (never the container env): the token grants the ADR-0028
-            # allowlist for this one environment, so a console user/agent can
-            # only ever see a credential for the environment they already hold.
-            mcp_url = env_ops.get_agent_mcp_url(settings, team, branch)
-            try:
-                mcp_token = await _offload(
-                    lambda: env_ops.get_env_token(settings, team, branch)
-                )
-            except Exception:
-                mcp_token = None
+            mcp_url = exec_env["ODUFLOW_MCP_URL"]
+            mcp_token = exec_env["ODUFLOW_MCP_TOKEN"]
             if not mcp_token:
                 await websocket.send_text(
                     "\x1b[33mWarning: this environment has no scoped MCP token "
-                    "(created before MCP Access?) — the agent cannot drive it "
-                    "over MCP. Update or recreate the environment.\x1b[0m\r\n"
+                    "— the agent cannot drive it over MCP. Update or recreate "
+                    "the environment.\x1b[0m\r\n"
                 )
-            # The environment's own uid and HOME: no other environment's
-            # session can read this exec's env (the token) or its files.
-            exec_user, exec_env = env_ops.agent_exec_identity(env_uid)
-            exec_env.update(
-                {
-                    "ODUFLOW_MCP_URL": mcp_url,
-                    "ODUFLOW_MCP_TOKEN": mcp_token or "",
-                    "AGENT_BROWSER_SESSION": os.path.basename(checkout),
-                }
-            )
 
             if agent_type == "codex":
                 # Codex has no project-scoped config; wire the Oduflow MCP
@@ -6944,16 +7034,9 @@ def _build_routes(
             return
 
         try:
-            from docker.utils.socket import (
-                STDERR,
-                next_frame_header,
-                read_exactly,
-            )
-
             import docker as _docker
             from oduflow.docker_ops.client import get_client as _get_client
             from oduflow.naming import (
-                get_agent_checkout_dir,
                 get_agent_container_name,
             )
 
@@ -6992,61 +7075,20 @@ def _build_routes(
                 await _err("agent container is not running")
                 return
 
-            checkout = get_agent_checkout_dir(branch)
-
-            def _ready_uid() -> int | None:
-                return env_ops.agent_env_uid(container, team, branch)
-
-            uid = await _offload(_ready_uid)
-            if uid is None:
-                await _offload(
-                    lambda: env_ops.ensure_agent_env_checkout(settings, team, branch),
-                )
-                uid = await _offload(_ready_uid)
-            if uid is None:
-                await _err(
-                    f"no checkout at {checkout} — could not build it "
-                    "automatically (live-mount environments have no repo to "
-                    "clone); recreate the environment or check the logs."
-                )
-                return
-
-            env_uid = uid
-            # Keep Claude ACP's project-scoped .mcp.json current for persistent
-            # checkouts. Codex/OpenCode receive the same URL through session
-            # wiring.
-            await _offload(
-                lambda: env_ops.refresh_agent_mcp_config(
-                    container, settings, team, branch, env_uid
-                ),
-            )
-
-            # SCOPED per-env MCP credentials for THIS session only (see the
-            # matching block in ws_agent_console). Claude's adapter picks them
-            # up via the ${VAR} placeholders in the checkout's .mcp.json;
-            # Codex/OpenCode ACP receive the same server through their native
-            # session request contract in browser_to_docker below.
             try:
-                mcp_token = await _offload(
-                    lambda: env_ops.get_env_token(settings, team, branch)
+                checkout, exec_user, exec_env = await _offload(
+                    _agent_session_identity, settings, team, branch, container
                 )
-            except Exception:
-                mcp_token = None
+            except PrerequisiteNotMetError as e:
+                await _err(_public_error_text(e))
+                return
+            mcp_url = exec_env["ODUFLOW_MCP_URL"]
+            mcp_token = exec_env["ODUFLOW_MCP_TOKEN"]
             if not mcp_token:
                 await _notice(
-                    "This environment has no scoped MCP token (created before "
-                    "MCP Access existed) — the agent cannot drive it over MCP. "
-                    "Update or recreate the environment."
+                    "This environment has no scoped MCP token — the agent cannot "
+                    "drive it over MCP. Update or recreate the environment."
                 )
-            mcp_url = env_ops.get_agent_mcp_url(settings, team, branch)
-            exec_user, exec_env = env_ops.agent_exec_identity(env_uid)
-            exec_env.update(
-                {
-                    "ODUFLOW_MCP_URL": mcp_url,
-                    "ODUFLOW_MCP_TOKEN": mcp_token or "",
-                    "AGENT_BROWSER_SESSION": os.path.basename(checkout),
-                }
-            )
             if agent_type == "codex":
                 # codex-acp maps this official mode to approval_policy=never
                 # and dangerFullAccess. Docker + the environment's unprivileged
@@ -7065,52 +7107,26 @@ def _build_routes(
                 if provider_warning:
                     await _notice(provider_warning)
 
-            exec_id = (
-                await _offload(
-                    client.api.exec_create,
-                    container.id,
-                    env_ops.agent_session_command(_acp_adapter_cmd(agent_type)),
-                    stdin=True,
-                    tty=False,
-                    stdout=True,
-                    stderr=True,
-                    workdir=checkout,
-                    environment=exec_env,
-                    user=exec_user,
-                )
-            )["Id"]
-            sock = await _offload(
-                client.api.exec_start, exec_id, detach=False, tty=False, socket=True
+            session = await _start_exec_session(
+                client,
+                container,
+                env_ops.agent_session_command(_acp_adapter_cmd(agent_type)),
+                tty=False,
+                workdir=checkout,
+                environment=exec_env,
+                user=exec_user,
             )
-            raw_sock = sock._sock
-
-            loop = asyncio.get_event_loop()
+            raw_sock = session.raw_sock
+            loop = asyncio.get_running_loop()
             closed = asyncio.Event()
 
             async def docker_to_browser() -> None:
                 buf = b""
                 try:
+                    payload = await loop.run_in_executor(
+                        _ACP_READERS, session.read_pid_line
+                    )
                     while not closed.is_set():
-                        stream, length = await loop.run_in_executor(
-                            _ACP_READERS, next_frame_header, raw_sock
-                        )
-                        if stream == -1 or length < 0:
-                            break
-                        if length == 0:
-                            continue
-                        if length > 16 * 1024 * 1024:
-                            raise ValueError("ACP frame too large")
-                        payload = await loop.run_in_executor(
-                            _ACP_READERS, read_exactly, raw_sock, length
-                        )
-                        if stream == STDERR:
-                            logger.info(
-                                "acp[%s/%s] stderr: %s",
-                                branch,
-                                agent_type,
-                                payload.decode("utf-8", "replace").rstrip(),
-                            )
-                            continue
                         # stdout carries NDJSON JSON-RPC. Frame boundaries do NOT
                         # align with lines, so buffer and emit one complete line
                         # (one JSON-RPC frame) per WebSocket message.
@@ -7121,14 +7137,18 @@ def _build_routes(
                             line, buf = buf.split(b"\n", 1)
                             text = line.strip()
                             if text:
-                                frame = text.decode("utf-8", "replace")
                                 frame = _annotate_acp_auth_error(
-                                    frame,
+                                    text.decode("utf-8", "replace"),
                                     agent_type,
                                     auth_mode,
                                     team.team_id,
                                 )
                                 await websocket.send_text(frame)
+                        payload = await loop.run_in_executor(
+                            _ACP_READERS, session.read_output
+                        )
+                        if not payload:
+                            break
                 except Exception:
                     pass
                 finally:
@@ -7170,31 +7190,16 @@ def _build_routes(
                 await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
             finally:
                 closed.set()
-                # Tear the exec down so it never outlives the chat. A thread
-                # parked in next_frame_header/recv is only reliably woken by
-                # shutdown() (a bare close() need not interrupt a blocked recv);
-                # dropping the socket also gives the adapter EOF on stdin so the
-                # `docker exec` process exits instead of leaking. Then cancel the
-                # still-parked coroutine (receive_text is cancellable) and reap.
-                try:
-                    raw_sock.shutdown(socket.SHUT_RDWR)
-                except Exception:
-                    pass
-                try:
-                    raw_sock.close()
-                except Exception:
-                    pass
-                try:
-                    sock.close()
-                except Exception:
-                    pass
+                if session.pid is not None:
+                    session.close_socket()
+                _start_cleanup(session.end)
                 try:
                     await websocket.close()
                 except Exception:
                     pass
                 for t in tasks:
                     t.cancel()
-                await asyncio.gather(*tasks, return_exceptions=True)
+                await asyncio.wait(tasks)
 
         except Exception:
             logger.exception("WebSocket ACP chat error for branch %s", branch)

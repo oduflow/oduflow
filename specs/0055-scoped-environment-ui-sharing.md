@@ -3,7 +3,7 @@
 **Status:** Adopted
 **Type:** Architecture / Web capability
 **First introduced:** 2026-09-02
-**Key code today:** `ui_scope.py` (default-deny allowlist, scoped cookie name), `env_share.py` (per-team `shares.json` secrets), `web_ui.py` (`scoped_env_page`, share cookie mint/verify, `UIAuthMiddleware` scoped principal, `api_share_*`), `templates/dashboard.html` (`data-scoped-env`, Share modal, scoped card rendering)
+**Key code today:** `ui_scope.py` (default-deny allowlist, scoped cookie name), `env_share.py` (per-team `shares.json` secrets and logged-out cookie digests), `ui_sessions.py` (live scoped WebSocket revocation), `web_ui.py` (`scoped_env_page`, share cookie mint/verify, `UIAuthMiddleware` scoped principal, `api_share_*`), `templates/dashboard.html` (`data-scoped-env`, Share modal, scoped card rendering)
 
 ## Context
 
@@ -37,12 +37,11 @@ key for a signed, host-only cookie and lands on the clean `/env/<name>`.
   session makes — HTTP and WebSocket — and any env-addressed path must address
   the cookie's own environment. Hiding buttons is presentation; this is the
   policy.
-- **Agent Chat yes, Agent CLI no.** Chat is the point of sharing (a client grows
-  their Odoo by talking to the agent). The CLI is a PTY in the *per-team* agent
-  container, whose `/workspace` holds a checkout of every environment of the
-  team ([[0029-agent-console-and-chat]]), so it is not a single-environment
-  surface and is denied.
-- **Secrets in a registry, not a container label.** Unlike the MCP token, the
+- **Agent Chat and Agent CLI.** Both run as the environment's own uid, with
+  its private checkout/HOME and scoped MCP token ([[0079-per-environment-agent-identities]]).
+  Both execute commands approval-free. The dashboard boundary does not hide
+  team Git/provider credentials or isolate the container's network.
+- **Secrets in a registry, not a container label.** Unlike the original MCP token, the
   share secret lives in the team's `shares.json`. Labels cannot be added to a
   live container, which would have made every pre-existing environment
   unshareable — unacceptable for a feature whose whole purpose is to share the
@@ -59,14 +58,19 @@ power to anyone holding its token.
 - **Link → session.** `/env/<name>` is outside the team login and authenticates
   itself. With `?key=`, the secret is verified against each team's share
   registry (host-matched team first), traded for a cookie signed with the
-  server secret under its own salt, and dropped from the URL by a redirect, so
+  server secret under its own salt, and dropped from the URL by a landing-page
+  navigation, so
   it does not persist in history or a `Referer`. The cookie embeds a
   fingerprint of the secret, so regenerating or revoking the link invalidates
-  live sessions at once — the same mechanism that makes a password change
-  invalidate operator cookies.
-- **Cookie → principal.** The auth middleware, having found no team credential,
-  resolves the scoped cookie to *(team, environment)* and stores both on the
-  request. Handlers keep acting as the team; the environment is the restriction.
+  the old cookies. Open scoped WebSockets are tracked and closed on
+  Revoke/Regenerate; a one-second recheck also covers expiry and registry changes
+  from another process. Each new cookie has a random session nonce. Logout
+  records its digest in `shares.json` and closes only that session's connections;
+  expired logout records are pruned on subsequent logouts. Legacy cookies without
+  a nonce require reopening the unchanged share link.
+- **Cookie → principal.** A valid scoped cookie takes precedence over an
+  operator cookie, resolving to *(team, environment)* on the request. This also
+  scopes an operator's preview. Handlers act as the team within that restriction.
 - **Policy, default-deny.** Every scoped request is matched against the
   allowlist before reaching a handler; a mismatch is a 403 (or a 1008 WebSocket
   close). Page *navigation* out of scope is recovered rather than refused: a
@@ -83,17 +87,19 @@ power to anyone holding its token.
 ## Consequences
 
 - An environment can be handed to a **non-technical client in a browser** —
-  card, logs, consoles, Connect As, Agent Chat — with no team password and no
-  reach into any other environment or team-wide resource.
-- **Revocation is real and immediate**, per environment, and does not require
-  recreating anything (contrast the MCP token, which rotates only by recreating
-  the environment).
-- **Not a cryptographic confinement.** Agent Chat runs in the per-team agent
-  container, so the agent a shared visitor drives can read other environments'
-  checkouts and the team's git credentials. The link bounds the dashboard
-  surface; it does not sandbox the agent. Making it a hard boundary would need a
-  per-share agent container — deliberately out of scope here, and documented as
-  a caveat in `docs/security.md`.
+  card, logs, consoles, Connect As, Agent Chat and CLI — with no team password.
+  Dashboard/API access to other environments and team-wide pages is denied.
+- **Revocation ends dashboard access.** Open connections close and their main
+  exec processes are scheduled for termination, including those still starting.
+  Detached jobs, persistent files/hooks and already issued credentials (including
+  the separate MCP token) remain. Recreate preserves the MCP token (ADR 0080).
+- **Not a sandbox for untrusted guests.** Guests can copy team Git/provider
+  credentials and logins made in the shared environment. Git write permissions
+  can allow production-branch pushes and configured auto-deploys. Local ports
+  and Agent Browser sessions remain reachable across environments, including
+  signed-in Odoo sessions. Per-environment uids protect neighbouring files;
+  they do not isolate these resources. Guest and operator sessions within the
+  same environment share HOME/uid. Full guest isolation is outside this decision.
 - **One scoped session per browser and host.** The cookie is single-valued, so
   opening a second share link on the same host replaces the first. Reopening
   either link restores it.
@@ -105,9 +111,8 @@ power to anyone holding its token.
 - 2026-10-17 — every environment got its own Linux uid inside the team's agent
   container ([[0079-per-environment-agent-identities]]). Agent Chat behind a
   share link now reaches only its own environment's checkout, conversations
-  and scoped MCP token, so the "can read other environments' checkouts" caveat
-  above no longer holds. It still shares the team's git credentials and deploy
-  key, the team-wide provider keys and the container network, so the link
+  and scoped MCP token, removing the original cross-checkout caveat. It still
+  shares the team's git credentials and deploy key, the team-wide provider keys and the container network, so the link
   remains a dashboard boundary, not a sandbox.
 - 2026-10-18 — the MCP token adopted this registry model (`mcp_tokens.json`),
   and recreate became identity-preserving on every surface: the dashboard
@@ -121,8 +126,8 @@ power to anyone holding its token.
   approval-free, so the PTY grants nothing Chat does not. What both share with
   the team is unchanged. One thing becomes more visible: interactive agent
   logins live in the environment's HOME, so a visitor can read or replace a
-  login made there; shared environments should use team provider credentials
-  instead of a personal subscription.
+  login made there. Team provider credentials are also readable, so moving a
+  personal subscription token into `agent_env` is not a mitigation.
 
 - 2026-12-12 — Port routing shares a host with Odoo, so the browser sends
   session cookies to Odoo as well. The server now requires an additional
@@ -152,8 +157,9 @@ power to anyone holding its token.
   close other environments' checkouts, conversations and tokens to a shared
   visitor's Agent Chat; the Share modal, `docs/web-api.md` and the scope
   rationale were brought in line afterwards.
-- 2026-10-27 — Agent CLI allowed for scoped sessions (own environment only)
-  and offered on the shared card.
+- `b65376c` ([#347](https://github.com/oduflow/oduflow/pull/347), merged
+  2026-11-19; first implemented 2026-10-27) — Agent CLI allowed on the shared
+  card, replacing the original Chat-only policy after per-environment uids.
 - `2260366` (2026-12-07, #400) — the `share_environment` MCP tool lets any caller
   with full team MCP access mint or read a link, so creating one is no longer
   operator-only. Regenerate and revoke stay in the dashboard, and scoped

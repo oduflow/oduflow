@@ -557,6 +557,19 @@ def test_share_modal_discloses_agent_workspace_access(tmp_path):
     assert "any agent login made in this environment" in dashboard.text
     assert "may read other team checkouts" not in dashboard.text
     assert "as is Agent CLI" not in dashboard.text
+    assert "Guests can copy" in dashboard.text
+    assert "subscription tokens" in dashboard.text
+    assert "production auto-deploy" in dashboard.text
+    assert (
+        "other environments' local ports and Agent Browser sessions" in dashboard.text
+    )
+    assert "It does not undo files or hooks" in dashboard.text
+    assert "including the environment's MCP token" in dashboard.text
+    assert (
+        'href="https://docs.oduflow.dev/security/#shared-single-environment-dashboard-envname"'
+        in dashboard.text
+    )
+    assert "coding agent, nothing else" not in dashboard.text
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is not installed")

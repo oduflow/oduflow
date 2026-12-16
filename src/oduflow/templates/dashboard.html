@@ -2788,9 +2788,11 @@
     </div>
     <div class="modal-body">
       <!-- This security disclosure is duplicated in docs/security.md
-           ("Scoped environment sharing"), docs/web-api.md and
+           ("Shared single-environment dashboard"), docs/web-api.md and
            specs/0055-scoped-environment-ui-sharing.md — keep them in sync. -->
-      <p class="modal-note">The dashboard link is scoped to this environment: its card, logs, consoles, module install/upgrade, Connect As, Agent Chat and Agent CLI. Other team environments and team-wide pages are unavailable. Agent Chat and Agent CLI run as this environment's own user in the team's coder container, so they cannot reach other environments' checkouts or conversations. Important: they still use the team's Git credentials and deploy key, the team-wide agent provider keys, any agent login made in this environment and the container network. Share only with someone trusted for that access. The link carries its own key, so treat it as a credential.</p>
+      <p class="modal-note">This link opens this environment's dashboard, logs, consoles, module actions, Connect As, Agent Chat and Agent CLI. Other environments' dashboard pages and team-wide APIs are unavailable.</p>
+      <p class="modal-note">Agent Chat and Agent CLI run as this environment's own user, with private checkout and conversations. Guests can copy the team's Git credentials and deploy key, team-wide provider keys (including subscription tokens), and any agent login made in this environment. Git write access can trigger production auto-deploy. The shared network also exposes other environments' local ports and Agent Browser sessions, including signed-in Odoo sessions.</p>
+      <p class="modal-note">Revoke closes shared dashboard connections. It does not undo files or hooks, stop every detached process, or revoke copied credentials, including the environment's MCP token. Share only with someone trusted for all this access. Treat the link as a credential. <!--IF-STOCK--><a href="https://docs.oduflow.dev/security/#shared-single-environment-dashboard-envname" target="_blank" rel="noopener">Sharing security details</a>.<!--/IF-STOCK--></p>
       <div class="form-group" id="share-link-group">
         <label for="share-url">Share link</label>
         <div class="copy-row">
@@ -2806,8 +2808,8 @@
       <div class="form-actions">
         <button class="btn" type="button" id="share-retry" onclick="loadShare()" style="display:none;">Retry</button>
         <button class="btn btn-create" type="button" id="share-create" onclick="shareCreate()">Create link</button>
-        <button class="btn" type="button" id="share-rotate" onclick="shareRotate()" title="Issue a new link and invalidate the old one, including sessions already opened with it">Regenerate</button>
-        <button class="btn btn-delete" type="button" id="share-revoke" onclick="shareRevoke()" title="Stop sharing: the link and any session opened with it stop working">Revoke</button>
+        <button class="btn" type="button" id="share-rotate" onclick="shareRotate()" title="Issue a new link and close dashboard connections opened with the old link">Regenerate</button>
+        <button class="btn btn-delete" type="button" id="share-revoke" onclick="shareRevoke()" title="Revoke dashboard access and close shared connections; copied credentials and saved changes remain">Revoke</button>
         <button class="btn" onclick="closeShare()">Close</button>
       </div>
     </div>
@@ -3981,7 +3983,7 @@ function renderEnvMenu(env, allStopped, dis, showAgent) {
   var access = '<button role="menuitem" title="Scoped MCP endpoint and Secret Key for this environment only" onclick="openMcpAccess(\'' + escAttr(env.branch) + '\')">MCP Access</button>' +
     (SCOPED_ENV
       ? ''
-      : '<button role="menuitem" title="Share a link to this environment only: its dashboard, consoles and coding agent, nothing else" onclick="openShare(\'' + escAttr(env.branch) + '\')">Share UI</button>');
+      : '<button role="menuitem" title="Share this environment dashboard; read the access warning in the Share dialog" onclick="openShare(\'' + escAttr(env.branch) + '\')">Share UI</button>');
   var management = SCOPED_ENV ? '' :
     '<button role="menuitem" title="' + (env.note ? 'Edit the note on this environment' : 'Add a note to this environment') + '" onclick="editNote(\'' + escAttr(env.branch) + '\')">' +
       (env.note ? 'Edit note' : 'Add note') + '</button>' +

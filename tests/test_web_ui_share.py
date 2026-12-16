@@ -563,3 +563,242 @@ def test_terminal_capacity_is_shared_by_visitors_and_released_on_close(
             assert ws.receive_text() == "ready"
     with other.websocket_connect(endpoint) as ws:
         assert ws.receive_text() == "ready"
+
+
+@pytest.fixture
+def live_execs(settings, monkeypatch):
+    """Real socket relays and handlers, without touching a Docker daemon."""
+    import dataclasses
+    import socket
+    import struct
+    import threading
+    from unittest.mock import MagicMock
+
+    settings.teams["1"] = dataclasses.replace(settings.teams["1"], agent_enabled=True)
+    monkeypatch.setattr(web_ui.ui_sessions, "RECHECK_SECONDS", 0.01)
+    docker = MagicMock()
+    container = docker.containers.get.return_value
+    container.id, container.status, container.labels = "coder", "running", {}
+    container.exec_run.return_value = (0, b"/usr/bin/psql\n")
+    monkeypatch.setattr("oduflow.docker_ops.client.get_client", lambda: docker)
+    monkeypatch.setattr(web_ui.env_ops, "agent_env_uid", lambda *a: 20001)
+    monkeypatch.setattr(web_ui.env_ops, "refresh_agent_mcp_config", lambda *a: None)
+    monkeypatch.setattr(web_ui.env_ops, "get_env_token", lambda *a: "env-token")
+    monkeypatch.setattr(
+        "oduflow.docker_ops.odoo_ops.load_credentials",
+        lambda *a, **kw: {"pg_user": "env_role", "pg_password": "env-password"},
+    )
+    lock = threading.Lock()
+    records = {}
+
+    def create(_container, argv, **options):
+        with lock:
+            identity = str(len(records) + 1)
+            peer, relay = socket.socketpair()
+            records[identity] = {
+                "peer": peer,
+                "relay": relay,
+                "argv": argv,
+                "options": options,
+                "ended": threading.Event(),
+                "pid": 40 + int(identity),
+            }
+        return {"Id": identity}
+
+    def frame(data, stream=1):
+        return struct.pack(">BxxxI", stream, len(data)) + data
+
+    def start(identity, **options):
+        record = records[identity]
+        pid = str(record["pid"]).encode()
+        if options["tty"]:
+            data = pid + b"\r\nready"
+        else:
+            # PID split across Docker frames, stderr in between, and an ACP
+            # message in the same stdout frame as the rest of the PID line.
+            data = frame(pid[:1]) + frame(b"diagnostic\n", 2)
+            data += frame(pid[1:] + b'\n{"jsonrpc":"2.0","method":"ready"}\n')
+        record["peer"].sendall(data)
+        return MagicMock(_sock=record["relay"])
+
+    def end(_client, _container, identity, pid, user):
+        record = records[identity]
+        assert pid == record["pid"]
+        assert user == record["options"].get("user", "")
+        record["ended"].set()
+
+    docker.api.exec_create.side_effect = create
+    docker.api.exec_start.side_effect = start
+    monkeypatch.setattr(web_ui, "_end_lingering_exec", end)
+    yield docker, records
+    web_ui._finish_cleanups()
+    for record in records.values():
+        record["peer"].close()
+        record["relay"].close()
+
+
+def _ready(websocket, endpoint):
+    if endpoint == "agent-acp":
+        assert websocket.receive_json()["method"] == "ready"
+    else:
+        assert websocket.receive_text() == "ready"
+
+
+@pytest.mark.parametrize("endpoint", ["terminal", "sql", "agent", "agent-acp"])
+@pytest.mark.parametrize("action", ["revoke", "rotate", "expiry", "logout"])
+def test_idle_scoped_websocket_closes_and_ends_exec(
+    app, settings, monkeypatch, live_execs, endpoint, action
+):
+    client = _visitor(app, _share_url(app))
+    with client.websocket_connect(f"/api/environments/{_ENV}/{endpoint}") as ws:
+        _ready(ws, endpoint)
+        if action == "expiry":
+            monkeypatch.setattr(web_ui, "_SESSION_MAX_AGE", -1)
+        elif action == "logout":
+            assert client.post("/logout", follow_redirects=False).status_code == 303
+        else:
+            operator = _operator(app)
+            assert (
+                operator.post(f"/api/environments/{_ENV}/share/{action}").status_code
+                == 200
+            )
+        assert ws.receive() == {"type": "websocket.close", "code": 1008}
+        record = live_execs[1]["1"]
+        assert record["ended"].wait(5)
+        if endpoint in {"agent", "agent-acp"}:
+            options = record["options"]
+            assert options["user"] == "20001:20001"
+            assert options["environment"]["HOME"] == "/home/agent/envs/20001"
+            assert options["environment"]["ODUFLOW_MCP_TOKEN"] == "env-token"
+            assert options["environment"]["ODUFLOW_MCP_URL"].endswith(f"/mcp/{_ENV}")
+
+
+def test_logout_only_closes_its_browser_sessions_and_blocks_cookie_replay(
+    app, settings, live_execs
+):
+    url = _share_url(app)
+    first, second = _visitor(app, url), _visitor(app, url)
+    old_cookie = first.cookies[ui_scope.SHARE_COOKIE]
+    assert second.cookies[ui_scope.SHARE_COOKIE] != old_cookie
+    endpoint = f"/api/environments/{_ENV}/agent"
+    with (
+        first.websocket_connect(endpoint) as one,
+        first.websocket_connect(endpoint) as another_tab,
+        second.websocket_connect(endpoint) as two,
+        _operator(app).websocket_connect(endpoint) as operator,
+    ):
+        for ws in (one, another_tab, two, operator):
+            _ready(ws, "agent")
+        first.post("/logout", follow_redirects=False)
+        assert one.receive()["code"] == another_tab.receive()["code"] == 1008
+        assert web_ui._check_share_token(old_cookie, settings) is None
+        for ws, identity in ((two, "3"), (operator, "4")):
+            live_execs[1][identity]["peer"].sendall(b"still open")
+            assert ws.receive_text() == "still open"
+            assert not live_execs[1][identity]["ended"].is_set()
+        # The link is still valid; reopening it creates a new session.
+        renewed = _visitor(app, url)
+        assert web_ui._check_share_token(
+            renewed.cookies[ui_scope.SHARE_COOKIE], settings
+        )
+
+
+def test_rotate_preserves_operator_other_environment_and_new_link_sessions(
+    app, settings, live_execs
+):
+    import urllib.parse
+
+    url = _share_url(app)
+    first, second = _visitor(app, url), _visitor(app, url)
+    other_secret = env_share.create_or_get(settings.teams["1"], "other")
+    other = _visitor(app, "http://testserver/env/other?key=" + other_secret)
+    operator = _operator(app)
+    endpoint = f"/api/environments/{_ENV}/agent"
+    with (
+        first.websocket_connect(endpoint) as one,
+        second.websocket_connect(endpoint) as two,
+        operator.websocket_connect(endpoint) as owner,
+        other.websocket_connect("/api/environments/other/agent") as neighbour,
+    ):
+        for ws in (one, two, owner, neighbour):
+            _ready(ws, "agent")
+        response = operator.post(f"/api/environments/{_ENV}/share/rotate")
+        assert response.status_code == 200
+        assert one.receive()["code"] == two.receive()["code"] == 1008
+        for ws, identity in ((owner, "3"), (neighbour, "4")):
+            live_execs[1][identity]["peer"].sendall(b"still open")
+            assert ws.receive_text() == "still open"
+        assert not env_share.verify(
+            settings.teams["1"],
+            _ENV,
+            urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)["key"][0],
+        )
+        renewed = _visitor(app, response.json()["result"]["url"])
+        with renewed.websocket_connect(endpoint) as ws:
+            _ready(ws, "agent")
+
+
+@pytest.mark.parametrize("endpoint", ["agent", "agent-acp"])
+def test_revoked_while_exec_is_starting_still_cleans_up(app, live_execs, endpoint):
+    import threading
+
+    docker, records = live_execs
+    starting, release = threading.Event(), threading.Event()
+    start = docker.api.exec_start.side_effect
+
+    def delayed_start(*args, **kwargs):
+        starting.set()
+        assert release.wait(5)
+        return start(*args, **kwargs)
+
+    docker.api.exec_start.side_effect = delayed_start
+    client = _visitor(app, _share_url(app))
+    try:
+        with client.websocket_connect(f"/api/environments/{_ENV}/{endpoint}") as ws:
+            assert starting.wait(5)
+            _operator(app).post(f"/api/environments/{_ENV}/share/revoke")
+            assert ws.receive()["code"] == 1008
+            release.set()
+            assert records["1"]["ended"].wait(5)
+    finally:
+        release.set()
+
+
+def test_logout_rejects_cross_origin_without_revoking_session(app, settings):
+    client = _visitor(app, _share_url(app))
+    cookie = client.cookies[ui_scope.SHARE_COOKIE]
+    assert (
+        client.post(
+            "/logout", headers={"Origin": "https://elsewhere.invalid"}
+        ).status_code
+        == 403
+    )
+    assert web_ui._check_share_token(cookie, settings)
+
+
+def test_registry_change_without_local_notification_closes_idle_socket(
+    app, settings, live_execs
+):
+    client = _visitor(app, _share_url(app))
+    with client.websocket_connect(f"/api/environments/{_ENV}/agent") as ws:
+        _ready(ws, "agent")
+        # A different worker / administrative path modifies the persistent file.
+        env_share.revoke(settings.teams["1"], _ENV)
+        assert ws.receive()["code"] == 1008
+        assert live_execs[1]["1"]["ended"].wait(5)
+
+
+def test_legacy_cookie_requires_reopening_existing_link(app, settings):
+    url = _share_url(app)
+    team = settings.teams["1"]
+    secret = env_share.get(team, _ENV)["secret"]
+    legacy = web_ui._get_share_signer(settings).dumps(
+        [
+            team.team_id,
+            _ENV,
+            web_ui._share_fingerprint(web_ui._get_secret(settings), secret),
+        ]
+    )
+    assert web_ui._check_share_token(legacy, settings) is None
+    visitor = _visitor(app, url)
+    assert web_ui._check_share_token(visitor.cookies[ui_scope.SHARE_COOKIE], settings)

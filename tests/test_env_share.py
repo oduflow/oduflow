@@ -206,3 +206,27 @@ def test_remove_says_nothing_about_a_team_without_a_registry():
     # No data_dir means no share to drop: a teardown must not warn about a
     # credential that cannot exist.
     assert env_share.remove(TeamSettings(team_id="1", data_dir=""), "a") is None
+
+
+def test_logout_records_survive_reload_and_prune_expired_entries(tmp_path, monkeypatch):
+    team = _team(tmp_path)
+    secret = env_share.create_or_get(team, "feature/x")
+    monkeypatch.setattr(env_share.time, "time", lambda: 100)
+    env_share.logout_session(team, "feature/x", "old-cookie-hash", 110)
+    env_share.logout_session(team, "feature/x", "live-cookie-hash", 150)
+    assert env_share.get(team, "feature/x")["logged_out_sessions"] == {
+        "old-cookie-hash": 110,
+        "live-cookie-hash": 150,
+    }
+    assert env_share.verify(team, "feature/x", secret)
+    monkeypatch.setattr(env_share.time, "time", lambda: 120)
+    env_share.logout_session(team, "feature/x", "new-cookie-hash", 170)
+    assert env_share.get(team, "feature/x")["logged_out_sessions"] == {
+        "live-cookie-hash": 150,
+        "new-cookie-hash": 170,
+    }
+    env_share.rotate(team, "feature/x")
+    assert "logged_out_sessions" not in env_share.get(team, "feature/x")
+    env_share.revoke(team, "feature/x")
+    env_share.logout_session(team, "feature/x", "late-logout", 180)
+    assert env_share.get(team, "feature/x") is None

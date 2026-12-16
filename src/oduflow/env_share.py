@@ -36,6 +36,7 @@ import os
 import secrets
 import tempfile
 import threading
+import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any, Callable, Iterator
@@ -231,6 +232,30 @@ def revoke(team: TeamSettings, env_name: str) -> bool:
 
     _mutate(team, fn)
     return removed
+
+
+def logout_session(
+    team: TeamSettings, env_name: str, cookie_digest: str, expires_at: float
+) -> None:
+    """Invalidate one browser cookie, including on other server processes.
+
+    Store only its hash, never the cookie. Expired entries are pruned on the
+    next logout; rotating/revoking the link discards the entire record.
+    """
+
+    def fn(records: dict[str, dict[str, Any]]) -> bool:
+        record = records.get(env_name)
+        if record is None:
+            return False
+        now = time.time()
+        previous = record.get("logged_out_sessions", {})
+        record["logged_out_sessions"] = {
+            digest: expiry for digest, expiry in previous.items() if expiry > now
+        }
+        record["logged_out_sessions"][cookie_digest] = expires_at
+        return True
+
+    _mutate(team, fn)
 
 
 def verify(team: TeamSettings, env_name: str, key: str) -> bool:
