@@ -12,6 +12,7 @@
 
 ### Bug Fixes
 
+- Startup migration `0013` sets memory and swap limits together so Docker accepts updates to previously unlimited services. If an update fails, Oduflow continues starting and retries missing limits on the next startup.
 - The shared environment view shows the license banner. It was hidden behind a share link, so an unlicensed installation showed its clients no notice. The banner is display-only there: share-link visitors cannot open the license dialog, read the holder's email, plan or dates, or activate or refresh the license. White-label installations are unchanged.
 - `save_as_template` refuses a name in the production namespace, such as `prod/shop`, on every transport, as the other development tools do. Before, only the HTTP access check stopped it, so over stdio or `oduflow call` it could publish a production's database and filestore as a development template.
 - Team and environment checks now cover cached output, Docker volumes, database cleanup and alternate spellings of branch names. Stack checks retained storage and protected services before applying changes.
