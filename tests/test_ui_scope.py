@@ -30,6 +30,7 @@ ENV = "feature/scope"
         ("GET", f"/api/environments/{ENV}/connect-open"),
         ("GET", f"/api/environments/{ENV}/mcp-access"),
         ("GET", f"/api/environments/{ENV}/agent-acp/info"),
+        ("GET", f"/api/environments/{ENV}/archive"),
         ("POST", f"/api/environments/{ENV}/start"),
         ("POST", f"/api/environments/{ENV}/stop"),
         ("POST", f"/api/environments/{ENV}/restart"),

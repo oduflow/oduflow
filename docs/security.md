@@ -213,8 +213,8 @@ renews it.
 
 A shared session sees that environment's card, logs, storage and status; can
 start, stop, restart and sync it, install and upgrade modules, open its Odoo
-shell and `psql` consoles, use Connect As and its **Agent Chat**, and read its
-`/mcp/<env>` URL and Secret Key. Everything else is refused server-side by a
+shell and `psql` consoles, use Connect As and its **Agent Chat**, download its
+branch as a ZIP, and read its `/mcp/<env>` URL and Secret Key. Everything else is refused server-side by a
 default-deny allowlist re-checked on every request: the full dashboard, any
 other environment, all team-wide surfaces (templates, services, volumes, extra
 addons, credentials, productions, host statistics, license), the provisioning
@@ -236,6 +236,59 @@ Share secrets live in the team's data directory (`shares.json`, mode 0600), not
 in a container label, so environments that already exist can be shared, and a
 link survives recreating the environment. Deleting an environment drops its
 share; renaming one carries it over.
+
+## Branch ZIP downloads
+
+**Download ZIP** ([Environments](environments.md#downloading-a-branch-as-zip))
+serves the environment's checked-out commit. The checkout is bind-mounted
+read-write into the Odoo container, so anyone who can write files there
+(module code, the Odoo shell, `write_file_in_odoo`) can also rewrite its
+`.git`. The download is built so that such a rewrite gains nothing:
+
+- **git only reads a private copy.** The server copies the objects it needs
+  into a scratch repository of its own and runs git there, never in the
+  checkout. Directories are opened without following symlinks, and only
+  regular loose-object files and `pack-*.pack`/`.idx` files are taken; anything
+  else in `objects/` is ignored. `HEAD` and the refs are read the same way. A
+  later change to `.git` in the container cannot point the download at another
+  checkout on the host, possibly another team's, because git never looks at
+  the checkout again.
+- **git never runs with the checkout's configuration.** A `.git/config` can
+  name programs for git to run (filter drivers, `core.fsmonitor`). The scratch
+  repository has its own config, and system and global git config are switched
+  off.
+- **Content comes from the object store, never from the working tree.** A
+  committed symlink becomes a symlink entry in the ZIP; it is not followed to
+  a file on the host. Files that sit next to the checkout in the workspace,
+  such as database credentials, `odoo.conf`, Odoo sessions and the filestore,
+  are never read.
+- **A tampered checkout is refused, not worked around.** A `.git`, `objects`
+  or object file replaced by a symlink or special file, or an
+  `objects/info/alternates` file, refuses the download (HTTP 400); recreating
+  the environment restores a clean checkout.
+- **The copy is verified before the first byte.** The commit and every object
+  it reaches must be present, so a broken checkout gives a clean refusal
+  instead of a truncated ZIP. If the checkout changes while the copy is made,
+  the server retries once and then asks you to try again.
+- **Access** is the dashboard session or a share link for that one
+  environment. Other teams' environments answer 404, and production
+  environments are refused. Requests a browser marks as coming from another
+  site or a sibling host (`Sec-Fetch-Site` other than `same-origin` or `none`)
+  are refused with 403, so another page cannot start a download with your
+  session; clients that do not send the header, such as `curl`, are not
+  affected.
+- **Limits.** An object store over 2 GiB, over 200 000 files, or one that takes
+  over 120 seconds to copy is refused; use git for very large repositories.
+  Each team runs at most two downloads at a time.
+- **Disk.** The ZIP is streamed from git as it is produced and never stored,
+  and git is stopped if the client goes away. The scratch copy lives under the
+  team's data directory and counts against its disk quota; a download that
+  does not fit is refused. The copy is removed when the download ends, and
+  leftovers older than 24 hours are swept when the server starts.
+- **Responses** carry `Cache-Control: no-store` and `X-Content-Type-Options:
+  nosniff`, so private code does not stay in browser or proxy caches.
+- Every download is logged with the team, environment, commit and whether it
+  came from the dashboard or a share link.
 
 ## Web Dashboard Auth
 

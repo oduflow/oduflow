@@ -16,6 +16,7 @@ from starlette.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 from oduflow import env_share, ui_scope, web_ui
+from oduflow.errors import NotFoundError
 from oduflow.locking import LockManager
 from oduflow.settings import Settings, TeamSettings
 
@@ -219,6 +220,26 @@ def test_other_environments_are_denied(app):
     client = _visitor(app, _share_url(app))
     assert client.get("/api/environments/other/logs").status_code == 403
     assert client.post("/api/environments/other/restart").status_code == 403
+
+
+def test_a_share_link_downloads_only_its_own_branch(app, monkeypatch):
+    requested: list[str] = []
+
+    def prepare(source, settings, team):
+        requested.append(source.env_name)
+        raise NotFoundError("stub: the handler was reached")
+
+    async def start(source):
+        raise AssertionError("prepare refused; git must not start")
+
+    monkeypatch.setattr(web_ui.branch_archive, "prepare", prepare)
+    monkeypatch.setattr(web_ui.branch_archive.ArchiveSource, "start", start)
+    client = _visitor(app, _share_url(app))
+
+    assert client.get(f"/api/environments/{_ENV}/archive").status_code == 404
+    assert client.get("/api/environments/other/archive").status_code == 403
+    assert requested == [_ENV]
+    assert web_ui.branch_archive._active == {}
 
 
 def test_a_share_link_cannot_manage_its_own_sharing(app):

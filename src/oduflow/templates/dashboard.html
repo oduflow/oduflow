@@ -3708,6 +3708,9 @@ function renderEnvMenu(env, allStopped, dis, showAgent) {
     '<button role="menuitem" title="Pick installed modules and upgrade them with odoo -u" onclick="openUpgradeModules(\'' + escAttr(env.branch) + '\')" ' + dis +
       (allStopped ? 'disabled' : '') + '>Upgrade modules</button>';
   var access = '<button role="menuitem" title="Scoped MCP endpoint and Secret Key for this environment only" onclick="openMcpAccess(\'' + escAttr(env.branch) + '\')">MCP Access</button>' +
+    (env.local_path
+      ? ''
+      : '<button role="menuitem" title="ZIP of the commit this environment runs: committed files only, without .git" onclick="downloadBranchZip(\'' + escAttr(env.branch) + '\')">Download ZIP</button>') +
     (SCOPED_ENV
       ? ''
       : '<button role="menuitem" title="Share a link to this environment only: its dashboard, consoles and Agent Chat, nothing else" onclick="openShare(\'' + escAttr(env.branch) + '\')">Share UI</button>');
@@ -4289,6 +4292,37 @@ async function saveNote() {
 
 async function deleteNote() {
   await _putNote(_noteBranch, '', 'Note deleted');
+}
+
+// The archive goes through a hidden frame so the browser's own download
+// manager receives the stream: it shows progress and the page never holds the
+// ZIP in memory. A refusal arrives before any archive byte as a document in the
+// frame instead; a download never loads a document there, so a load event
+// means the request was refused. `?errors=text` makes refusals plain text, so a
+// browser's JSON viewer cannot replace the message with its own UI. A finished
+// download leaves the frame behind, so it is dropped after the pre-header phase
+// is long over; removing it once headers arrived does not cancel the download.
+function downloadBranchZip(branch) {
+  var frame = document.createElement('iframe');
+  frame.hidden = true;
+  frame.addEventListener('load', function() {
+    var doc = frame.contentDocument;
+    if (!doc || !doc.body || doc.URL === 'about:blank') return;
+    var text = (doc.body.textContent || '').trim();
+    var error = '';
+    try {
+      var data = JSON.parse(text);
+      if (data && data.error) error = String(data.error);
+    } catch (e) { /* not JSON: the plain-text refusal itself */ }
+    if (!error && text.length >= 1 && text.length <= 300) error = text;
+    if (!error) error = 'Could not download the ZIP of ' + branch + '.';
+    showToast(error, true);
+    frame.remove();
+  });
+  frame.src = '/api/environments/' + encodeURIComponent(branch) + '/archive?errors=text';
+  document.body.appendChild(frame);
+  setTimeout(function() { frame.remove(); }, 10 * 60 * 1000);
+  showToast('Preparing ZIP of ' + branch + '…');
 }
 
 async function openMcpAccess(branch) {

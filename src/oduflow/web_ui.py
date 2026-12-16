@@ -42,6 +42,7 @@ from oduflow import (
     agent_config,
     agent_uploads,
     artifact_tokens,
+    branch_archive,
     branding,
     connect_tokens,
     env_share,
@@ -5189,6 +5190,71 @@ def _build_routes(
                 {"ok": False, "error": "Internal server error."}, status_code=500
             )
 
+    def _archive_refusal(request: Request, message: str, status_code: int) -> Response:
+        """A Download ZIP refusal: JSON, or plain text for ``?errors=text``.
+
+        The dashboard starts the download as a plain navigation; a text body
+        lets the browser show the reason instead of a JSON document.
+        """
+        if request.query_params.get("errors") == "text":
+            return Response(
+                message,
+                status_code=status_code,
+                media_type="text/plain",
+                headers={
+                    "X-Content-Type-Options": "nosniff",
+                    "Cache-Control": "no-store",
+                },
+            )
+        return JSONResponse({"ok": False, "error": message}, status_code=status_code)
+
+    async def api_branch_archive(request: Request) -> Response:
+        """Download ZIP: the environment's checked-out commit, streamed as a ZIP.
+
+        Refusals (missing environment, live mount, busy, oversized) come before
+        any archive byte; see oduflow.branch_archive for why git never reads the
+        checkout itself.
+        """
+        try:
+            branch = _validate_dev_env_name(request.path_params["branch"])
+            team = _get_ui_team(request)
+            # The session cookie is SameSite=Strict, but same-site sibling hosts
+            # (the tenant's own Odoo pages) would still send it.
+            fetch_site = request.headers.get("sec-fetch-site")
+            if fetch_site is not None and fetch_site not in ("same-origin", "none"):
+                return _archive_refusal(
+                    request, "Download ZIP must be started from the dashboard.", 403
+                )
+            # The slot comes first so a busy team costs no object copy.
+            source = branch_archive.reserve(team.team_id, branch)
+            try:
+                await _offload(branch_archive.prepare, source, get_settings(), team)
+                await source.start()
+            except BaseException:
+                await source.aclose()
+                raise
+        except branch_archive.DownloadsBusyError as e:
+            return _archive_refusal(request, _public_flow_error(e), 429)
+        except FlowError as e:
+            return _archive_refusal(
+                request,
+                _public_flow_error(e, context="Download ZIP"),
+                _flow_error_status(e),
+            )
+        except ValueError as e:
+            return _archive_refusal(request, _public_error_text(e), 400)
+        except Exception:
+            logger.exception("Unexpected error in api_branch_archive")
+            return _archive_refusal(request, "Internal server error.", 500)
+        logger.info(
+            "Branch ZIP download: team=%s env=%s commit=%s via=%s",
+            team.team_id,
+            branch,
+            source.commit,
+            "share link" if getattr(request.state, "scoped_env", None) else "dashboard",
+        )
+        return branch_archive.ArchiveResponse(source)
+
     def _public_base_url(
         request: Request, settings: Settings, team: TeamSettings
     ) -> str:
@@ -7268,6 +7334,11 @@ def _build_routes(
         Route(
             "/api/environments/{branch:path}/mcp-access",
             api_mcp_access,
+            methods=["GET"],
+        ),
+        Route(
+            "/api/environments/{branch:path}/archive",
+            api_branch_archive,
             methods=["GET"],
         ),
         Route(

@@ -2796,6 +2796,29 @@ oduflow call get_environment_logs feature-login
 oduflow call get_environment_logs feature-login 500
 ```
 
+## Downloading a Branch as ZIP
+
+**More → Access → Download ZIP** on an environment card downloads the code the
+environment runs: the commit checked out in its managed git checkout, as
+`<env>-<sha12>.zip` with everything under one `<env>-<sha12>/` folder. The
+commit id in the name says exactly which revision you got.
+
+The archive holds committed files only. It leaves out `.git`, uncommitted edits
+and untracked files in the checkout (for example `.po` files written by
+`export_module_translations`), paths marked `export-ignore` in
+`.gitattributes`, submodule contents, and extra addons repositories. A commit
+pushed to the branch but not yet pulled with **Sync** is not included until the
+environment picks it up.
+
+The item is hidden for live-mounted environments (`local_path`): their code is
+a directory on your own machine, not an Oduflow-managed branch. Shared
+environment links can download their own environment's ZIP. Each team runs at
+most two downloads at a time; a third is refused with HTTP 429 until one finishes.
+Repositories whose git object store exceeds 2 GiB are refused; use git for
+very large repositories.
+How the archive is protected from a tampered checkout is described in
+[Security → Branch ZIP downloads](security.md#branch-zip-downloads).
+
 ## Installing and Upgrading Modules
 
 ```bash
@@ -5215,7 +5238,8 @@ HTTP mode serves the dashboard at `/`. It manages environments, templates,
 services, volumes, extra addons, credentials, licenses, usage/quotas, and—when
 enabled—coding agents and productions. Environment cards also expose logs,
 Odoo/SQL terminals, Connect As, notes, protection, scoped MCP access,
-single-environment share links, and save-as-template actions.
+single-environment share links, a ZIP download of the branch, and
+save-as-template actions.
 
 Server configuration is not edited here: the deployment-wide
 [Server settings console](admin.md) at `/admin` has its own password and its
@@ -5273,6 +5297,7 @@ than a JSON API. Production routes are registered only when
 | `POST` | `/api/environments/{branch}/note` | Store the body `note` on the environment |
 | `POST` | `/api/environments/{branch}/storage/refresh` | Refresh cached DB/workspace sizes |
 | `GET` | `/api/environments/{branch}/mcp-access` | Return the scoped MCP URL and per-environment token |
+| `GET` | `/api/environments/{branch}/archive` | Download ZIP: stream the commit the environment runs as `<env>-<sha12>.zip` (committed files only, no `.git`). Refusals come before any archive byte as JSON `{"ok": false, "error": ...}`, or as `text/plain` with `?errors=text`: 404 for a missing environment or one without a managed checkout; 400 for a live-mounted environment, a tampered `.git`, an object store over 2 GiB, a checkout that kept changing during preparation, or not enough disk space or quota; 403 for a request a browser marks as cross-site (`Sec-Fetch-Site` other than `same-origin`/`none`; clients without the header are allowed); 429 when the team already runs two downloads; 500 when git cannot start or fails before the first byte. See [Downloading a branch as ZIP](environments.md#downloading-a-branch-as-zip) |
 | `GET` | `/api/environments/{branch}/share` | Return the environment's share link status: `shared`, `url` (with its key) and `created_at` |
 | `POST` | `/api/environments/{branch}/share` | Start sharing the environment, or return the existing link |
 | `POST` | `/api/environments/{branch}/share/rotate` | Issue a new link; the previous one and every session opened with it stop working |
@@ -5307,6 +5332,7 @@ request:
 - start, stop, restart and sync it, and install or upgrade modules;
 - open its Odoo shell and `psql` consoles, use Connect As, and read its scoped
   MCP endpoint and Secret Key;
+- download its branch as a ZIP;
 - use **Agent Chat**.
 
 Everything else is out of scope: any other environment, every team-wide surface
@@ -10158,8 +10184,8 @@ renews it.
 
 A shared session sees that environment's card, logs, storage and status; can
 start, stop, restart and sync it, install and upgrade modules, open its Odoo
-shell and `psql` consoles, use Connect As and its **Agent Chat**, and read its
-`/mcp/<env>` URL and Secret Key. Everything else is refused server-side by a
+shell and `psql` consoles, use Connect As and its **Agent Chat**, download its
+branch as a ZIP, and read its `/mcp/<env>` URL and Secret Key. Everything else is refused server-side by a
 default-deny allowlist re-checked on every request: the full dashboard, any
 other environment, all team-wide surfaces (templates, services, volumes, extra
 addons, credentials, productions, host statistics, license), the provisioning
@@ -10181,6 +10207,59 @@ Share secrets live in the team's data directory (`shares.json`, mode 0600), not
 in a container label, so environments that already exist can be shared, and a
 link survives recreating the environment. Deleting an environment drops its
 share; renaming one carries it over.
+
+## Branch ZIP downloads
+
+**Download ZIP** ([Environments](environments.md#downloading-a-branch-as-zip))
+serves the environment's checked-out commit. The checkout is bind-mounted
+read-write into the Odoo container, so anyone who can write files there
+(module code, the Odoo shell, `write_file_in_odoo`) can also rewrite its
+`.git`. The download is built so that such a rewrite gains nothing:
+
+- **git only reads a private copy.** The server copies the objects it needs
+  into a scratch repository of its own and runs git there, never in the
+  checkout. Directories are opened without following symlinks, and only
+  regular loose-object files and `pack-*.pack`/`.idx` files are taken; anything
+  else in `objects/` is ignored. `HEAD` and the refs are read the same way. A
+  later change to `.git` in the container cannot point the download at another
+  checkout on the host, possibly another team's, because git never looks at
+  the checkout again.
+- **git never runs with the checkout's configuration.** A `.git/config` can
+  name programs for git to run (filter drivers, `core.fsmonitor`). The scratch
+  repository has its own config, and system and global git config are switched
+  off.
+- **Content comes from the object store, never from the working tree.** A
+  committed symlink becomes a symlink entry in the ZIP; it is not followed to
+  a file on the host. Files that sit next to the checkout in the workspace,
+  such as database credentials, `odoo.conf`, Odoo sessions and the filestore,
+  are never read.
+- **A tampered checkout is refused, not worked around.** A `.git`, `objects`
+  or object file replaced by a symlink or special file, or an
+  `objects/info/alternates` file, refuses the download (HTTP 400); recreating
+  the environment restores a clean checkout.
+- **The copy is verified before the first byte.** The commit and every object
+  it reaches must be present, so a broken checkout gives a clean refusal
+  instead of a truncated ZIP. If the checkout changes while the copy is made,
+  the server retries once and then asks you to try again.
+- **Access** is the dashboard session or a share link for that one
+  environment. Other teams' environments answer 404, and production
+  environments are refused. Requests a browser marks as coming from another
+  site or a sibling host (`Sec-Fetch-Site` other than `same-origin` or `none`)
+  are refused with 403, so another page cannot start a download with your
+  session; clients that do not send the header, such as `curl`, are not
+  affected.
+- **Limits.** An object store over 2 GiB, over 200 000 files, or one that takes
+  over 120 seconds to copy is refused; use git for very large repositories.
+  Each team runs at most two downloads at a time.
+- **Disk.** The ZIP is streamed from git as it is produced and never stored,
+  and git is stopped if the client goes away. The scratch copy lives under the
+  team's data directory and counts against its disk quota; a download that
+  does not fit is refused. The copy is removed when the download ends, and
+  leftovers older than 24 hours are swept when the server starts.
+- **Responses** carry `Cache-Control: no-store` and `X-Content-Type-Options:
+  nosniff`, so private code does not stay in browser or proxy caches.
+- Every download is logged with the team, environment, commit and whether it
+  came from the dashboard or a share link.
 
 ## Web Dashboard Auth
 

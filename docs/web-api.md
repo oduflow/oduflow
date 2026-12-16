@@ -8,7 +8,8 @@ HTTP mode serves the dashboard at `/`. It manages environments, templates,
 services, volumes, extra addons, credentials, licenses, usage/quotas, and—when
 enabled—coding agents and productions. Environment cards also expose logs,
 Odoo/SQL terminals, Connect As, notes, protection, scoped MCP access,
-single-environment share links, and save-as-template actions.
+single-environment share links, a ZIP download of the branch, and
+save-as-template actions.
 
 Server configuration is not edited here: the deployment-wide
 [Server settings console](admin.md) at `/admin` has its own password and its
@@ -66,6 +67,7 @@ than a JSON API. Production routes are registered only when
 | `POST` | `/api/environments/{branch}/note` | Store the body `note` on the environment |
 | `POST` | `/api/environments/{branch}/storage/refresh` | Refresh cached DB/workspace sizes |
 | `GET` | `/api/environments/{branch}/mcp-access` | Return the scoped MCP URL and per-environment token |
+| `GET` | `/api/environments/{branch}/archive` | Download ZIP: stream the commit the environment runs as `<env>-<sha12>.zip` (committed files only, no `.git`). Refusals come before any archive byte as JSON `{"ok": false, "error": ...}`, or as `text/plain` with `?errors=text`: 404 for a missing environment or one without a managed checkout; 400 for a live-mounted environment, a tampered `.git`, an object store over 2 GiB, a checkout that kept changing during preparation, or not enough disk space or quota; 403 for a request a browser marks as cross-site (`Sec-Fetch-Site` other than `same-origin`/`none`; clients without the header are allowed); 429 when the team already runs two downloads; 500 when git cannot start or fails before the first byte. See [Downloading a branch as ZIP](environments.md#downloading-a-branch-as-zip) |
 | `GET` | `/api/environments/{branch}/share` | Return the environment's share link status: `shared`, `url` (with its key) and `created_at` |
 | `POST` | `/api/environments/{branch}/share` | Start sharing the environment, or return the existing link |
 | `POST` | `/api/environments/{branch}/share/rotate` | Issue a new link; the previous one and every session opened with it stop working |
@@ -100,6 +102,7 @@ request:
 - start, stop, restart and sync it, and install or upgrade modules;
 - open its Odoo shell and `psql` consoles, use Connect As, and read its scoped
   MCP endpoint and Secret Key;
+- download its branch as a ZIP;
 - use **Agent Chat**.
 
 Everything else is out of scope: any other environment, every team-wide surface

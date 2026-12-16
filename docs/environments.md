@@ -503,6 +503,29 @@ oduflow call get_environment_logs feature-login
 oduflow call get_environment_logs feature-login 500
 ```
 
+## Downloading a Branch as ZIP
+
+**More → Access → Download ZIP** on an environment card downloads the code the
+environment runs: the commit checked out in its managed git checkout, as
+`<env>-<sha12>.zip` with everything under one `<env>-<sha12>/` folder. The
+commit id in the name says exactly which revision you got.
+
+The archive holds committed files only. It leaves out `.git`, uncommitted edits
+and untracked files in the checkout (for example `.po` files written by
+`export_module_translations`), paths marked `export-ignore` in
+`.gitattributes`, submodule contents, and extra addons repositories. A commit
+pushed to the branch but not yet pulled with **Sync** is not included until the
+environment picks it up.
+
+The item is hidden for live-mounted environments (`local_path`): their code is
+a directory on your own machine, not an Oduflow-managed branch. Shared
+environment links can download their own environment's ZIP. Each team runs at
+most two downloads at a time; a third is refused with HTTP 429 until one finishes.
+Repositories whose git object store exceeds 2 GiB are refused; use git for
+very large repositories.
+How the archive is protected from a tampered checkout is described in
+[Security → Branch ZIP downloads](security.md#branch-zip-downloads).
+
 ## Installing and Upgrading Modules
 
 ```bash

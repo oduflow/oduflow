@@ -2415,10 +2415,11 @@ const rootHtml = full.slice(rootStart).split('</div><div class="env-menu-page"',
 assert.deepEqual(buttons(rootHtml).map(item => item.text.replace('&#8250;', '')),
   ['Info', 'Consoles', 'Modules', 'Access', 'Management', 'Data', 'Delete']);
 for (const action of ['Info', 'Delete', 'Open console', 'Open SQL console', 'Agent CLI',
-  'Install modules', 'Upgrade modules', 'MCP Access', 'Share UI', 'Add note',
+  'Install modules', 'Upgrade modules', 'MCP Access', 'Download ZIP', 'Share UI', 'Add note',
   'Switch branch', 'Protect', 'Update', 'Auto-refresh data: On', 'New Template',
   'Promote to Production', 'Recreate']) button(full, action);
 assert.match(button(full, 'Open console').attrs, /openConsole\('feature\/test'\)/);
+assert.match(button(full, 'Download ZIP').attrs, /downloadBranchZip\('feature\/test'\)/);
 assert.match(button(full, 'Delete').attrs, /doDelete\('feature\/test'\)/);
 assert.ok(render({note: 'deploy carefully'}).includes('Edit note'));
 
@@ -2430,6 +2431,7 @@ for (const absent of ['Management', 'Data', 'Delete', 'Share UI', 'Agent CLI', '
   assert.equal(buttons(shared).some(item => item.text.includes(absent)), false, `scoped menu includes ${absent}`);
 }
 assert.ok(button(shared, 'MCP Access'));
+assert.ok(button(shared, 'Download ZIP'));
 assert.equal(buttons(shared).filter(item => /class="env-menu-group"/.test(item.attrs)).length, 3);
 assert.ok(scoped.includes('Agent CLI'));
 
@@ -2437,6 +2439,7 @@ SCOPED_ENV = '';
 productionEnabled = false;
 const local = render({local_path: '/workspace'});
 assert.equal(buttons(local).some(item => item.text.includes('Switch branch')), false);
+assert.equal(buttons(local).some(item => item.text.includes('Download ZIP')), false);
 assert.equal(buttons(local).some(item => item.text.includes('Promote to Production')), false);
 assert.ok(button(local, 'Protect'));
 
@@ -2676,6 +2679,88 @@ assert.equal(closed, 2);
 assert.equal(document.activeElement, more, 'Tab close restores focus to More before default navigation');
 assert.equal(tab.prevented, false, 'Tab must not be trapped');
 assert.equal(tab.stopped, false, 'Tab must continue normally');
+console.log(JSON.stringify({ok: true}));
+"""
+    )
+    assert _run_node(harness) == {"ok": True}
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is not installed")
+def test_download_branch_zip_reports_refusals_and_drops_its_frame():
+    # The archive streams into a hidden frame. A refusal loads a document there
+    # (plain text via ?errors=text, or an auth middleware's JSON); a successful
+    # download never does, so a timer must drop the frame instead.
+    dashboard = _DASHBOARD.read_text(encoding="utf-8")
+    harness = (
+        _js_function(dashboard, "downloadBranchZip")
+        + r"""
+const assert = require('node:assert/strict');
+var toasts = [];
+function showToast(message, isError) { toasts.push([message, !!isError]); }
+var timers = [];
+function setTimeout(fn, ms) { timers.push({fn: fn, ms: ms}); }
+var frames = [];
+var document = {
+  body: {appendChild: function (el) { el.attached = true; }},
+  createElement: function (tag) {
+    assert.equal(tag, 'iframe');
+    var frame = {
+      listeners: {}, removed: 0, contentDocument: null,
+      addEventListener: function (type, fn) { this.listeners[type] = fn; },
+      remove: function () { this.removed += 1; }
+    };
+    frames.push(frame);
+    return frame;
+  }
+};
+function refuse(body, url) {
+  downloadBranchZip('feature/x y');
+  var frame = frames[frames.length - 1];
+  frame.contentDocument = {
+    URL: url || 'http://host' + frame.src, body: {textContent: body}
+  };
+  frame.listeners.load();
+  return frame;
+}
+
+// Success path: no load event; the timer is the only thing that cleans up.
+downloadBranchZip('feature/x y');
+var ok = frames[0];
+assert.equal(ok.src, '/api/environments/feature%2Fx%20y/archive?errors=text');
+assert.equal(ok.hidden, true);
+assert.equal(ok.attached, true);
+assert.equal(timers.length, 1);
+assert.equal(timers[0].ms, 10 * 60 * 1000);
+assert.equal(ok.removed, 0);
+timers[0].fn();
+assert.equal(ok.removed, 1);
+assert.deepEqual(toasts, [['Preparing ZIP of feature/x y…', false]]);
+
+// The initial about:blank load is not a refusal.
+toasts = [];
+var blank = refuse('', 'about:blank');
+assert.equal(blank.removed, 0);
+assert.deepEqual(toasts, [['Preparing ZIP of feature/x y…', false]]);
+
+// Plain-text refusal: the body itself is the message.
+toasts = [];
+var text = refuse('\n  Environment is busy: try again later.\n');
+assert.equal(text.removed, 1);
+assert.deepEqual(toasts.pop(), ['Environment is busy: try again later.', true]);
+
+// JSON refusal (auth middleware): its error field is the message.
+var json = refuse('{"ok":false,"error":"Authentication required"}');
+assert.equal(json.removed, 1);
+assert.deepEqual(toasts.pop(), ['Authentication required', true]);
+
+// Empty or oversized bodies fall back to the generic message.
+refuse('   ');
+assert.deepEqual(toasts.pop(), ['Could not download the ZIP of feature/x y.', true]);
+refuse('x'.repeat(301));
+assert.deepEqual(toasts.pop(), ['Could not download the ZIP of feature/x y.', true]);
+
+// Removing the frame again after a refusal is harmless.
+timers[timers.length - 1].fn();
 console.log(JSON.stringify({ok: true}));
 """
     )

@@ -3,8 +3,8 @@
 The UI counterpart of the scoped MCP endpoint (see ``oduflow.scoped_access``
 and ``specs/0028-scoped-environment-mcp-access.md``): an operator shares one
 environment with a client, who gets the normal dashboard reduced to that
-environment — its card, logs, dev-loop actions, consoles and Agent Chat — and
-nothing else of the team.
+environment — its card, logs, dev-loop actions, consoles, Agent Chat and a ZIP
+download of its branch — and nothing else of the team.
 
 Two pieces cooperate, both in ``web_ui``:
 
@@ -69,6 +69,9 @@ _ENV_ALLOWED: dict[str, frozenset[str]] = {
             "connect-open",
             "mcp-access",
             "agent-acp/info",
+            # Download ZIP of the environment's commit. Not a new disclosure:
+            # the same code is readable from the console and Agent Chat.
+            "archive",
         }
     ),
     "POST": frozenset(

@@ -34,6 +34,7 @@ from fastmcp.server.dependencies import get_access_token, get_http_request
 from oduflow import (
     activity,
     artifact_tokens,
+    branch_archive,
     branding,
     bundled_upgrade,
     git_ops,
@@ -8622,6 +8623,7 @@ def _run_cli() -> None:
             postgres_migration.upgrade(_settings)
             _ensure_initialized(_settings)
             quotas.apply_all(_settings)
+            branch_archive.sweep_stale_scratch(_settings)
             if args.stack_manifest:
                 from oduflow.stack_loader import load_stack, stack_environ
                 from oduflow.stack_ops import apply_stack, format_plan
