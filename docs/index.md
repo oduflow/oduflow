@@ -148,4 +148,4 @@ The agent writes code, installs the module, reads the traceback, fixes the error
 - **REST API** — full JSON API for programmatic control from any HTTP client
 - **CLI tools** — call every MCP tool locally via `oduflow call` or remotely via
   the schema-driven `oduflow client`
-- **Dual transport** — stdio (default, for local MCP clients) and HTTP (Streamable HTTP, for remote/multi-user)
+- **Dual transport** — Streamable HTTP by default, with explicit stdio support for clients that launch their own process

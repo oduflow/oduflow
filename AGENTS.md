@@ -34,11 +34,11 @@ way; bump the filename if you ever upgrade them.)
 # Install from source (editable)
 pip install -e .
 
-# Run the server (stdio transport by default)
+# Run the HTTP server (default transport)
 oduflow
 
-# Run in HTTP mode (for remote/multi-user)
-oduflow --transport http
+# Run in stdio mode for an MCP client that starts its own process
+oduflow --transport stdio
 
 # Lint
 ruff check src/oduflow tests

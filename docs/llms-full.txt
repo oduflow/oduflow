@@ -123,11 +123,10 @@ oduflow reload-template default --source /backups/prod-latest/
 ### Start the MCP server
 
 ```bash
-oduflow --transport http
-# or: oduflow -t http
+oduflow
 ```
 
-For HTTP mode, the server starts on `http://0.0.0.0:8000`. MCP endpoint: `http://<host>:8000/mcp`; send `Authorization: Bearer <auth_token>` using the value from `oduflow.toml`. The Web Dashboard is at `http://<host>:8000/`; sign in as `admin` with `ui_password`.
+For a local MCP client that launches its own process, use `oduflow --transport stdio`. By default the HTTP server listens on `http://0.0.0.0:8000`. MCP endpoint: `http://<host>:8000/mcp`; send `Authorization: Bearer <auth_token>` using the value from `oduflow.toml`. The Web Dashboard is at `http://<host>:8000/`; sign in as `admin` with `ui_password`.
 
 ## MCP Client Configuration
 
@@ -388,7 +387,7 @@ The agent writes code, installs the module, reads the traceback, fixes the error
 - **REST API** — full JSON API for programmatic control from any HTTP client
 - **CLI tools** — call every MCP tool locally via `oduflow call` or remotely via
   the schema-driven `oduflow client`
-- **Dual transport** — stdio (default, for local MCP clients) and HTTP (Streamable HTTP, for remote/multi-user)
+- **Dual transport** — Streamable HTTP by default, with explicit stdio support for clients that launch their own process
 
 ---
 
@@ -435,53 +434,13 @@ sudo grep -E 'auth_token|ui_password' /etc/oduflow/oduflow.toml 2>/dev/null \
   || grep -E 'auth_token|ui_password' ~/.oduflow/conf/oduflow.toml
 ```
 
-## Single-user mode (stdio)
-
-Stdio is the default transport — Oduflow communicates with the MCP client over stdin/stdout. The client starts and manages the Oduflow process directly. No network port is needed.
-
-```bash
-# These are all equivalent:
-uvx oduflow
-oduflow
-oduflow --transport stdio
-```
-
-Add to your MCP client config (Claude Desktop, Windsurf, etc.):
-
-```json
-{
-  "mcpServers": {
-    "oduflow": {
-      "command": "uvx",
-      "args": ["oduflow"]
-    }
-  }
-}
-```
-
-If Oduflow is installed globally (`uv tool install oduflow`), you can use the shorter form:
-
-```json
-{
-  "mcpServers": {
-    "oduflow": {
-      "command": "oduflow"
-    }
-  }
-}
-```
-
 ## Server mode (HTTP)
 
-HTTP transport starts a persistent server with Streamable HTTP, a Web Dashboard, and a REST API. Suitable for remote and multi-user deployments.
+By default, Oduflow starts a persistent HTTP server with Streamable HTTP, a Web Dashboard, and a REST API. Suitable for remote and multi-user deployments.
 
 ```bash
-# Start the HTTP server:
-uvx oduflow --transport http
-uvx oduflow -t http
-# or, if installed:
-oduflow --transport http
-oduflow -t http
+oduflow       # installed command
+uvx oduflow   # run without installing
 ```
 
 The server starts on `http://0.0.0.0:8000` by default (configurable via `[server]` section in `oduflow.toml`). The MCP endpoint is at `/mcp`.
@@ -653,6 +612,36 @@ window) and start it again. The Oduflow tools then appear in the tools menu.
 
 When running in HTTP mode, a web dashboard is available at the root URL (`http://your-server:8000/`). Sign in as `admin` with the `ui_password` from `oduflow.toml`. It provides environment management, service controls, a WebSocket terminal, and more. See [Web Dashboard & REST API](web-api.md) for details.
 
+## Single-user mode (stdio)
+
+Use `--transport stdio` when the MCP client starts and manages its own Oduflow process. The client communicates over stdin/stdout.
+
+Add to your MCP client config (Claude Desktop, Windsurf, etc.):
+
+```json
+{
+  "mcpServers": {
+    "oduflow": {
+      "command": "uvx",
+      "args": ["oduflow", "--transport", "stdio"]
+    }
+  }
+}
+```
+
+If Oduflow is installed globally (`uv tool install oduflow`), you can use the shorter form:
+
+```json
+{
+  "mcpServers": {
+    "oduflow": {
+      "command": "oduflow",
+      "args": ["--transport", "stdio"]
+    }
+  }
+}
+```
+
 ## Next steps
 
 - **Set up a template** — `oduflow init-template` (see [Template Management](templates.md))
@@ -727,9 +716,8 @@ source fails outright.
 With [uv](https://docs.astral.sh/uv/) you can run Oduflow directly — no installation step needed. `uvx` downloads the package into a temporary environment and runs it:
 
 ```bash
-uvx oduflow                      # stdio mode (default)
-uvx oduflow --transport http     # HTTP server mode
-uvx oduflow -t http              # HTTP server mode (short form)
+uvx oduflow                      # HTTP server (default)
+uvx oduflow --transport stdio    # local MCP client over stdin/stdout
 ```
 
 This is the quickest way to try Oduflow or use it in CI pipelines.
@@ -10759,15 +10747,13 @@ traceback.
 ## Running the Server
 
 ```bash
-# Single-user / stdio mode (default — for local MCP clients)
+# HTTP server (default)
 oduflow
 uvx oduflow
 
-# Server / HTTP mode (for remote and multi-user deployments)
-oduflow --transport http
-oduflow -t http
-uvx oduflow --transport http
-uvx oduflow -t http
+# Local MCP client that launches its own process
+oduflow --transport stdio
+uvx oduflow -t stdio
 ```
 
 Shared infrastructure (Docker network, PostgreSQL, team directories) is initialized automatically on startup.

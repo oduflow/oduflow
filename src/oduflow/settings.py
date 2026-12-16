@@ -26,9 +26,8 @@ _LEGACY_AGENT_IMAGE = "oduist/oduflow-coder:latest"
 # validation and live apply, and one warning per process is enough.
 _warned_retired_keys: set[str] = set()
 
-# Active MCP transport for the running server ("stdio" | "http").
-# Set in server.main() before the server starts. Mostly informational;
-# local_path is gated by the allow_local_path setting.
+# Local CLI calls share the stdio access context. Server startup sets this
+# to the selected transport before serving MCP requests.
 TRANSPORT: str = "stdio"
 
 

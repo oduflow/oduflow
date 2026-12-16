@@ -63,9 +63,8 @@ source fails outright.
 With [uv](https://docs.astral.sh/uv/) you can run Oduflow directly — no installation step needed. `uvx` downloads the package into a temporary environment and runs it:
 
 ```bash
-uvx oduflow                      # stdio mode (default)
-uvx oduflow --transport http     # HTTP server mode
-uvx oduflow -t http              # HTTP server mode (short form)
+uvx oduflow                      # HTTP server (default)
+uvx oduflow --transport stdio    # local MCP client over stdin/stdout
 ```
 
 This is the quickest way to try Oduflow or use it in CI pipelines.

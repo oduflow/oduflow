@@ -41,53 +41,13 @@ sudo grep -E 'auth_token|ui_password' /etc/oduflow/oduflow.toml 2>/dev/null \
   || grep -E 'auth_token|ui_password' ~/.oduflow/conf/oduflow.toml
 ```
 
-## Single-user mode (stdio)
-
-Stdio is the default transport — Oduflow communicates with the MCP client over stdin/stdout. The client starts and manages the Oduflow process directly. No network port is needed.
-
-```bash
-# These are all equivalent:
-uvx oduflow
-oduflow
-oduflow --transport stdio
-```
-
-Add to your MCP client config (Claude Desktop, Windsurf, etc.):
-
-```json
-{
-  "mcpServers": {
-    "oduflow": {
-      "command": "uvx",
-      "args": ["oduflow"]
-    }
-  }
-}
-```
-
-If Oduflow is installed globally (`uv tool install oduflow`), you can use the shorter form:
-
-```json
-{
-  "mcpServers": {
-    "oduflow": {
-      "command": "oduflow"
-    }
-  }
-}
-```
-
 ## Server mode (HTTP)
 
-HTTP transport starts a persistent server with Streamable HTTP, a Web Dashboard, and a REST API. Suitable for remote and multi-user deployments.
+By default, Oduflow starts a persistent HTTP server with Streamable HTTP, a Web Dashboard, and a REST API. Suitable for remote and multi-user deployments.
 
 ```bash
-# Start the HTTP server:
-uvx oduflow --transport http
-uvx oduflow -t http
-# or, if installed:
-oduflow --transport http
-oduflow -t http
+oduflow       # installed command
+uvx oduflow   # run without installing
 ```
 
 The server starts on `http://0.0.0.0:8000` by default (configurable via `[server]` section in `oduflow.toml`). The MCP endpoint is at `/mcp`.
@@ -258,6 +218,36 @@ window) and start it again. The Oduflow tools then appear in the tools menu.
 ### Web Dashboard
 
 When running in HTTP mode, a web dashboard is available at the root URL (`http://your-server:8000/`). Sign in as `admin` with the `ui_password` from `oduflow.toml`. It provides environment management, service controls, a WebSocket terminal, and more. See [Web Dashboard & REST API](web-api.md) for details.
+
+## Single-user mode (stdio)
+
+Use `--transport stdio` when the MCP client starts and manages its own Oduflow process. The client communicates over stdin/stdout.
+
+Add to your MCP client config (Claude Desktop, Windsurf, etc.):
+
+```json
+{
+  "mcpServers": {
+    "oduflow": {
+      "command": "uvx",
+      "args": ["oduflow", "--transport", "stdio"]
+    }
+  }
+}
+```
+
+If Oduflow is installed globally (`uv tool install oduflow`), you can use the shorter form:
+
+```json
+{
+  "mcpServers": {
+    "oduflow": {
+      "command": "oduflow",
+      "args": ["--transport", "stdio"]
+    }
+  }
+}
+```
 
 ## Next steps
 
