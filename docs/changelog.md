@@ -5,27 +5,56 @@
 ### Upgrade notes
 
 - Running `oduflow` or `uvx oduflow` now starts the HTTP server (default listener `0.0.0.0:8000`). Before upgrading a local MCP client that launches Oduflow over stdio, append `"--transport", "stdio"` to its existing `args`. Minimal examples are `"args": ["--transport", "stdio"]` for `"command": "oduflow"` and `"args": ["oduflow", "--transport", "stdio"]` for `"command": "uvx"`.
-- When re-enabling [production hosting](production.md), Oduflow resumes only applications recorded as running before shutdown. If an older installation has no record, start the desired applications manually with `start_production`.
-- Review [team IDs and service permissions](security.md) before restarting. Ambiguous team IDs are rejected. Host networking, external volumes, privileged mode and added capabilities require explicit team permissions. Images with reserved Oduflow or Traefik labels must be rebuilt without those labels.
-- In port routing mode, sign in again or reopen your shared link. [API clients](web-api.md) must keep the `X-Oduflow-Session` header alongside the session cookie. OAuth refresh tokens expire after 90 days without rotation.
-- Service command execution requires `timeout` with the `-k` option in the image. Commands have a one-hour limit.
-- Publish the pinned coder image through the main branch workflow before deploying this release. Rotating Git credentials may restart the coder.
 
 ### Bug Fixes
 
 - Startup migration `0013` sets memory and swap limits together so Docker accepts updates to previously unlimited services. If an update fails, Oduflow continues starting and retries missing limits on the next startup.
 - The shared environment view shows the license banner. It was hidden behind a share link, so an unlicensed installation showed its clients no notice. The banner is display-only there: share-link visitors cannot open the license dialog, read the holder's email, plan or dates, or activate or refresh the license. White-label installations are unchanged.
 - `save_as_template` refuses a name in the production namespace, such as `prod/shop`, on every transport, as the other development tools do. Before, only the HTTP access check stopped it, so over stdio or `oduflow call` it could publish a production's database and filestore as a development template.
-- Team and environment checks now cover cached output, Docker volumes, database cleanup and alternate spellings of branch names. Stack checks retained storage and protected services before applying changes.
-- Backup pruning stops when it cannot verify snapshot references. Point-in-time recovery checks WAL history and requests a fresh base backup after recovery.
-- Restoring from a snapshot or environment records the actual filestore file count so the next backup can detect a missing mount.
-- Interrupted Odoo tests report an error and retain the log tail within the byte limit. Failed file reads and searches discard partial output.
-- Environment recreation preserves the agent login, checkout and conversation. Deleting an environment retires its identity. Only startup migration 0012 imports legacy MCP tokens from Docker labels.
-- Production Odoo configuration files and retune backups are private from creation. Cluster restore starts all previously running productions before waiting on their health checks.
-- Template imports through CLI and MCP can stage downloads while unrelated environments are busy. S3 credential rotation also applies to unchanged archives. Scheduled sync reports cleanup failures in its log, checks cron file ownership and monitors workers independently of template mutations.
-- The coder installs and verifies each Claude Code update in a separate directory before switching new sessions to it.
 
-- **Finish large Odoo.sh imports in one run** — the import token used to expire 15 minutes after it was generated, even while the upload was running, so a large filestore failed mid-transfer with 400 and then 404. The 15 minutes now count only time without requests, up to 24 hours in total. If a token does expire, the importer says so, does not retry with it, and explains how to continue with a new command for the same template and the same options. The import resumes from the parts already uploaded. When the outcome is uncertain — an unknown token, or a finalize reply lost on the way — the importer asks you to check the Templates tab first, so a finished import is not run again. A reply cut off after HTTP 2xx is no longer taken as success, and a 401 from a proxy in front of Oduflow is no longer blamed on the token. (#412)
+## v1.97.0
+
+Upgrading is recommended for every installation, especially those shared by several teams. Read the upgrade notes first: several changes need action from the operator.
+
+### Upgrade notes
+
+- When re-enabling [production hosting](production.md), Oduflow resumes only applications recorded as running before shutdown. If an older installation has no record, start the desired applications manually with `start_production`.
+- Review [team IDs and service permissions](security.md) before restarting. Ambiguous team IDs are rejected. Host networking, external volumes, privileged mode and added capabilities require explicit team permissions. Images with reserved Oduflow or Traefik labels must be rebuilt without those labels.
+- In port routing mode, sign in again or reopen your shared link. [API clients](web-api.md) must keep the `X-Oduflow-Session` header alongside the session cookie. OAuth refresh tokens expire after 90 days without rotation.
+- Service command execution requires `timeout` with the `-k` option in the image. Commands have a one-hour limit.
+- This release pins the coder image `oduist/oduflow-coder:0.4.2`; make sure the host can pull it. Rotating Git credentials may restart the coder.
+- Checking Git credentials with `repo_url` now returns `unverified`, because a public repository can be readable anonymously. Only a successful provider API check, requested with `host` and no `repo_url`, returns `authenticated`. Token-first repository checks require HTTPS.
+- Partial Odoo.sh transfers staged by an older version in the shared staging area are not resumed; run the import again.
+
+### Security
+
+- **Enforce team and environment boundaries everywhere** — web sessions, OAuth, MCP, PostgreSQL, Docker services, volumes, cached output and database cleanup now check the team and environment, including alternate spellings of branch names. Production Odoo configuration files and retune backups are private from creation. (#431)
+- **Serialize resource claims across processes** — two processes can no longer claim the same production database, admit a service past its limits or publish competing public routes. Service containers stay out of environment cleanup, routing labels and Docker names are validated, and credentials embedded in URLs are redacted. (#432)
+- **Protect saved Git credentials** — a new token is verified in an isolated temporary credential store before it replaces the saved one. Inherited Git helpers are reset, custom ports are preserved and token-only usernames stay out of credential lists. (#437)
+- **Bound tenant file reads** — reads stop at 4 MiB plus one byte from the verified descriptor, so a file that grows after the size check is still rejected before decoding. (#429)
+
+### Bug Fixes
+
+- **Keep backups and recovery trustworthy** — pruning stops when the snapshot inventory is incomplete or references cannot be verified, backups fail on unreadable files, and a production stays stopped if its filestore rollback cannot be verified. Point-in-time recovery selects the base backup from WAL timeline history and requests a fresh base backup afterwards. Restores record the actual filestore file count so the next backup can detect a missing mount, and cluster restore starts every previously running production before waiting on health checks. (#428, #431)
+- **Protect environment data during teardown, recreation and cleanup** — activity, protection and container identity are rechecked under lock before an environment is stopped or deleted. A failed database drop keeps the workspace, a failed container removal stops a rename, and recreation checks quota, routing and mount policy first. Recreation preserves the agent login, checkout and conversation, and automatic deletion counts from the latest container stop. (#428, #431, #434)
+- **Keep template data recoverable** — dumps are staged before an existing template is invalidated, mounted lower layers are never replaced, and orphan databases are checked before a rename. Import staging is isolated per method, extracted dumps are replaced atomically, and failed tar streams and rotated Odoo.sh backups are detected. Scheduled refreshes verify transfers by checksum, upgrade modules before the swap and require an explicit boolean for a destructive refresh. (#435, #436)
+- **Finish large Odoo.sh imports in one run** — the import token used to expire 15 minutes after it was generated, even while the upload was running, so a large filestore failed mid-transfer with 400 and then 404. The 15 minutes now count only time without requests, up to 24 hours in total. If a token does expire, the importer says so, does not retry with it, and explains how to continue with a new command for the same template and the same options. The import resumes from the parts already uploaded. When the outcome is uncertain — an unknown token, or a finalize reply lost on the way — the importer asks you to check the Templates tab first, so a finished import is not run again. A reply cut off after HTTP 2xx is no longer taken as success, and a 401 from a proxy in front of Oduflow is no longer blamed on the token. (#412, #417)
+- **Import exactly the addons Git tracks** — Odoo.sh imports keep tracked addon files that match ignore rules and include initialized nested submodules, while ignored untracked files and Git metadata stay out of the upload. Upload acknowledgements are validated and partial ranges resume. (#428, #437)
+- **Deploy the right commit from webhooks** — GitHub.com repository paths match case-insensitively, branch deletions are ignored and the production is rechecked after its lock is taken, so a delayed request cannot replace the current target with a stale one. A failed production refresh rolls back. (#428, #437)
+- **Upgrade modules when their data changes** — the decision to upgrade compares complete field assignments and manifest dependencies. (#437)
+- **Keep shared checkouts** — a checkout is kept when Git cannot inspect it, and a repository referenced by a registered production cannot be deleted, even while its containers are absent. (#437)
+- **Validate server configuration before applying it** — invalid authentication flags, lifecycle thresholds, ports, hostnames, upstream URLs and unsupported PostgreSQL image tags are rejected. Console writes, live reloads and restarts are serialized, and drafts survive a failed save. (#433)
+- **Make service changes safe** — hostnames and volumes are checked before removal, a service keeps its slot and is recreated from the image already pulled. Preset writes are serialized, multi-label hostnames are preserved and Stack drift checks ignore volumes Docker created. Stack checks retained storage and protected services before applying changes. (#428, #431)
+- **Report interrupted work honestly** — interrupted Odoo tests report an error and keep the log tail within the byte limit, and failed file reads and searches discard partial output. (#431)
+- **Install several apt packages per line** — `.oduflow/apt_packages.txt` accepts whitespace-separated packages on one line; every package is validated before apt runs. (#429)
+- **Keep disk quotas in place** — XFS project assignments are preserved and disabled quotas are cleared. (#432)
+- **Update Claude Code safely in the coder** — each update is installed and verified in a separate directory before new sessions switch to it. (#431)
+
+### Dashboard
+
+- **Buy a commercial license in one click** — when no commercial license is installed, the license dialog leads with **Buy commercial license** and keeps the key field visible. (#427)
+- **Stay responsive while creating environments** — extra-addon branch checks run off the event loop, so other requests are not stalled. (#430)
+- **Show unhealthy restores and rollbacks** — and block chat submissions while the session changes, so a cancelled prompt is not sent. (#428)
 
 ## v1.96.0
 
