@@ -1,5 +1,24 @@
 # Changelog
 
+## v1.99.0
+
+### Upgrade notes
+
+- Manual template sync requests are now refused when the sync's cron job is missing, has unsafe permissions or no longer matches the saved configuration. If **Run now** reports this, save the sync configuration again to reinstall the job. (#449)
+
+### Security
+
+- **Revoke environment access before teardown** — sign-in links are issued and redeemed only for an environment with a stored token. Deletion stops before teardown if the share or token registry cannot confirm revocation, and creating or rotating a dashboard share link is serialized with deletion, so a link cannot outlive its environment. (#449)
+
+### Bug Fixes
+
+- **Recover S3 credentials together with template publication** — S3 credential changes are staged in the team secret store, and the publication journal records only the transaction ID. Recovery commits or discards the credentials together with the template, including credential-only updates to an unchanged archive. Recovery and publication take the team lock, while unrelated environments keep working during downloads. (#449)
+- **Validate the sync job before a manual run** — the Templates tab reports a missing, unsafe or outdated cron job instead of queuing a run that never starts. (#449)
+
+### Dashboard
+
+- **Search internal and portal users in Connect As** — type any part of a name or login, case-insensitive. Typing clears the previous selection, and Connect uses the login you confirm with the mouse or keyboard. Admin stays preselected when available. Matches render in batches of 100 as you scroll or use the arrow keys, so databases with thousands of portal users stay responsive. (#450)
+
 ## v1.98.0
 
 ### Upgrade notes
