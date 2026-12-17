@@ -223,6 +223,27 @@ def test_import_from_odoo_ignores_another_template_s_lock(tmp_path):
     import_from_odoo.assert_called_once()
 
 
+def test_dashboard_overwrite_only_locks_team_during_publication(tmp_path):
+    client, _, team, locks = _client_with_locks(tmp_path)
+
+    def importer(*args, lock, **kwargs):
+        from oduflow.errors import BusyError
+
+        with locks.env_lock("unrelated", team.team_id):
+            pass
+        with lock():
+            with pytest.raises(BusyError), locks.env_lock("unrelated", team.team_id):
+                pytest.fail("environment mutation overlapped publication")
+        return _result()
+
+    with patch("oduflow.web_ui.system_ops.import_template", side_effect=importer):
+        response = client.post(
+            "/api/templates/import-from-odoo",
+            json=_payload(source="s3://bucket/shop", master_pwd="", overwrite=True),
+        )
+    assert response.status_code == 200
+
+
 def test_import_from_odoo_does_not_block_dashboard_reads(tmp_path):
     client, _settings, _team, _locks = _client_with_locks(tmp_path)
     operation_started = Event()

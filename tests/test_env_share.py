@@ -128,12 +128,14 @@ def test_registry_file_is_not_world_readable(tmp_path):
         assert "feature/x" in json.load(f)
 
 
-def test_malformed_registry_fails_closed(tmp_path):
+@pytest.mark.parametrize("malformed", ["null", '{"interrupted":'])
+def test_malformed_registry_fails_closed(tmp_path, malformed):
     team = _team(tmp_path)
     with open(env_share.shares_path(team), "w") as f:
-        f.write("null")
+        f.write(malformed)
     assert env_share.get(team, "feature/x") is None
     assert not env_share.verify(team, "feature/x", "anything")
+    assert env_share.remove(team, "feature/x")
     # And can still be written over.
     secret = env_share.create_or_get(team, "feature/x")
     assert env_share.verify(team, "feature/x", secret)
@@ -180,9 +182,8 @@ def test_reads_fail_closed_on_an_unreadable_registry(tmp_path):
     assert env_share.verify(team, "a", secret)
 
 
-def test_cleanup_stays_non_fatal_on_an_unreadable_registry(tmp_path):
-    """Deleting or renaming an environment must not fail on the registry, but
-    a failed revoke has to be reported back."""
+def test_remove_reports_an_unreadable_registry(tmp_path):
+    """The caller must be able to stop teardown when revocation fails."""
     team = _team(tmp_path)
     secret = env_share.create_or_get(team, "a")
     with _unreadable(env_share.shares_path(team)):

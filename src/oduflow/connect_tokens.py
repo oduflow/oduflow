@@ -55,8 +55,7 @@ class LinkGrant:
     ``env_token`` identifies the environment itself: its scoped MCP token, which
     is revoked on delete and moves with a rename. :func:`discard_env_links` only
     reaches this process's store; comparing the token at redemption also catches
-    an environment replaced by another process (``oduflow call``). ``None`` when
-    the environment has no token.
+    an environment replaced by another process (``oduflow call``). Grants require a stored token.
     """
 
     team_id: str
@@ -64,7 +63,7 @@ class LinkGrant:
     user: str
     login: str
     uid: int
-    env_token: str | None = field(default=None, repr=False, compare=False)
+    env_token: str = field(repr=False)
 
 
 @dataclass
@@ -139,6 +138,8 @@ def issue_link(
     now: float | None = None,
 ) -> str:
     """Issue a deferred grant. Zero disables the corresponding limit."""
+    if not grant.env_token:
+        raise ValueError("A sign-in link requires an environment token")
     if expires_in < 0 or max_uses < 0:
         raise ValueError("expires_in and max_uses must be non-negative")
     return _put(env_host, grant, expires_in, now, max_uses)

@@ -418,7 +418,12 @@ def test_encoded_parameter_name_is_honoured_by_the_landing_and_masked(tmp_path):
     token = connect_tokens.issue_link(
         host,
         connect_tokens.LinkGrant(
-            team_id="1", env_name="18.0", user="", login="admin", uid=2
+            team_id="1",
+            env_name="18.0",
+            user="",
+            login="admin",
+            uid=2,
+            env_token="test-identity",
         ),
     )
     target = f"/oduflow-connect?tok%65n={token}"

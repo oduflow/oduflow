@@ -109,6 +109,19 @@ def test_share_link_keeps_the_scheme_the_client_used(app, proto, origin):
     assert resp.json()["result"]["url"].startswith(f"{origin}/env/{_ENV}?key=")
 
 
+@pytest.mark.parametrize("suffix", ["", "/rotate"])
+def test_share_cannot_be_issued_during_deletion(settings, suffix, monkeypatch):
+    locks = LockManager()
+    app = Starlette()
+    web_ui.mount_web_ui(app, lambda: settings, locks)
+    monkeypatch.setattr(web_ui.env_ops, "require_environment", lambda *_: None)
+    client = _operator(app)
+    with locks.env_lock(_ENV, "1", operation="delete_environment"):
+        response = client.post(f"/api/environments/{_ENV}/share{suffix}")
+        assert response.status_code == 409
+        assert env_share.get(settings.teams["1"], _ENV) is None
+
+
 def test_share_status_round_trip(app):
     client = _operator(app)
     assert client.get(f"/api/environments/{_ENV}/share").json()["result"] == {

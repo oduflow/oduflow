@@ -279,7 +279,7 @@ def test_attach_rename_and_scheduled_ssh_refresh(remote, monkeypatch):
         assert template_generations.data_snapshot(team, "receiver") == "orchard-02"
         assert "CONTENT: next orchard snapshot" in _attachment(target, show)
         _attachment(target, lookup + "a.write({'raw': b'local edit after sync'})")
-        template_sync.request_run(team, "weekly")
+        template_sync.request_run(settings, team, "weekly")
         same = template_sync.run(settings, team, "weekly", pending=True)
         assert same["status"] == "success" and same["updated_envs"] == [], same
         assert "CONTENT: local edit after sync" in _attachment(target, show)

@@ -2400,6 +2400,7 @@ class TestConnectLinkTool:
                 "oduflow.docker_ops.env_ops.get_env_base_url", return_value=self._BASE
             ),
             patch("oduflow.docker_ops.odoo_ops.connect_as_user") as mint,
+            patch("oduflow.server.env_tokens.get", return_value="test-identity"),
         ):
             self.mint = mint
             yield
@@ -2436,6 +2437,7 @@ class TestConnectLinkTool:
             user="jane@acme.com",
             login="jane@acme.com",
             uid=7,
+            env_token="test-identity",
         )
         assert connect_tokens.peek_link(token, "other.dev.example.com") is None
         # A link nobody opens must leave no live Odoo session behind.
@@ -2448,6 +2450,15 @@ class TestConnectLinkTool:
             pytest.raises(ToolError, match="non-negative"),
         ):
             _get_tool_fn("connect_link")(env_name="feature", **{arg: -1})
+        wake.assert_not_called()
+
+    def test_missing_identity_refuses_link_before_wake(self):
+        with (
+            patch("oduflow.server.env_tokens.get", return_value=None),
+            patch("oduflow.server._wake_for_work") as wake,
+            pytest.raises(ToolError, match="stored MCP token"),
+        ):
+            _get_tool_fn("connect_link")(env_name="feature")
         wake.assert_not_called()
 
     def test_result_is_structured_for_programs(self):

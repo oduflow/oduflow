@@ -3622,10 +3622,7 @@ class TestDeleteEnvironment:
         mock_drop_role,
         mock_docker_client,
     ):
-        """An unwritable credential registry must not abort a teardown that has
-        already destroyed the environment — but the operator has to hear about
-        it, because the stale share link and MCP token would otherwise open a
-        future environment of this name."""
+        """A registry failure leaves the environment intact for a retry."""
         container = MagicMock()
         container.labels = {"oduflow.team": "1"}
         mock_docker_client.containers.get.return_value = container
@@ -3635,13 +3632,15 @@ class TestDeleteEnvironment:
             patch("oduflow.docker_ops.env_ops.env_share.revoke", side_effect=denied),
             patch("oduflow.docker_ops.env_ops.env_tokens.revoke", side_effect=denied),
         ):
-            warnings = env_ops.delete_environment(
-                TEST_SETTINGS, TEST_TEAM, "feature/payments"
-            )
+            with pytest.raises(FlowError) as error:
+                env_ops.delete_environment(TEST_SETTINGS, TEST_TEAM, "feature/payments")
 
+        container.remove.assert_not_called()
+        mock_rmtree.assert_not_called()
+        assert "share link of 'feature/payments'" in str(error.value)
+        assert "MCP token of 'feature/payments'" in str(error.value)
+        env_ops.delete_environment(TEST_SETTINGS, TEST_TEAM, "feature/payments")
         container.remove.assert_called_once()
-        assert any("share link of 'feature/payments'" in w for w in warnings)
-        assert any("MCP token of 'feature/payments'" in w for w in warnings)
 
     @patch("oduflow.docker_ops.env_ops.release_port")
     @patch("oduflow.docker_ops.env_ops._exec_sql")

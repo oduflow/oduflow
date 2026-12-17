@@ -103,7 +103,7 @@ def _file_lock(path: str) -> Iterator[None]:
             os.close(fd)
 
 
-def _read(path: str) -> dict[str, dict[str, Any]]:
+def _read(path: str, *, strict: bool = False) -> dict[str, dict[str, Any]]:
     """The stored records. Only a missing file is an empty registry; an
     unreadable one raises OSError (never checked with os.path.isfile, which
     also answers False when the file cannot be reached)."""
@@ -113,10 +113,17 @@ def _read(path: str) -> dict[str, dict[str, Any]]:
     except FileNotFoundError:
         return {}
     except ValueError as e:
+        if strict:
+            raise
         # Unparseable (a truncated write, a hand-edit). Treat as "no shares"
         # and let a mutation write over it.
         logger.warning("Ignoring malformed share registry %s: %s", path, e)
         return {}
+    if strict and (
+        not isinstance(data, dict)
+        or not all(isinstance(v, dict) for v in data.values())
+    ):
+        raise ValueError("Malformed access registry")
     if not isinstance(data, dict):
         # Valid JSON of the wrong shape, e.g. `null`. Same treatment.
         logger.warning("Ignoring malformed share registry %s", path)
@@ -153,7 +160,10 @@ def _save(path: str, records: dict[str, dict[str, Any]]) -> None:
 
 
 def _mutate(
-    team: TeamSettings, fn: Callable[[dict[str, dict[str, Any]]], bool]
+    team: TeamSettings,
+    fn: Callable[[dict[str, dict[str, Any]]], bool],
+    *,
+    strict: bool = False,
 ) -> None:
     """Run ``fn(records)`` under the lock; save when it returns True.
 
@@ -166,7 +176,7 @@ def _mutate(
         raise ValueError("Team data_dir is required for environment sharing.")
     path = shares_path(team)
     with _file_lock(path):
-        records = _read(path)
+        records = _read(path, strict=strict)
         if fn(records):
             _save(path, records)
 
@@ -229,7 +239,7 @@ def revoke(team: TeamSettings, env_name: str) -> bool:
         removed = bool(names)
         return removed
 
-    _mutate(team, fn)
+    _mutate(team, fn, strict=True)
     return removed
 
 
@@ -244,13 +254,7 @@ def verify(team: TeamSettings, env_name: str, key: str) -> bool:
 
 
 def remove(team: TeamSettings, env_name: str) -> str | None:
-    """Drop the record of a deleted environment.
-
-    Non-fatal: by the time this runs the environment is already gone, so a
-    failure must not abort the teardown. It is not invisible either — the
-    returned message is surfaced to the operator, because a surviving record
-    would make a future environment of this name reachable with the old link.
-    """
+    """Revoke idempotently and return a sanitized error for the caller to surface."""
     if not team.data_dir:
         # The team keeps no registry, so there is nothing to drop and nothing
         # to warn about (same answer as get()).
