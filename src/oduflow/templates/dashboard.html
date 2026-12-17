@@ -667,6 +667,24 @@
     box-shadow: var(--shadow-modal);
   }
   .modal-sm { max-width: 460px; }
+  #connect-modal .form-group { position: relative; }
+  #connect-modal .modal-body { overflow: visible; }
+  .connect-options {
+    position: absolute; z-index: var(--z-dropdown); inset-inline: 0;
+    max-height: min(12rem, 24vh); overflow-y: auto;
+    background: var(--surface-raised); border: 1px solid var(--border-raised);
+    border-radius: var(--radius-sm); box-shadow: var(--shadow-menu);
+    font-size: var(--text-sm);
+  }
+  .connect-options > div { padding: 6px 10px; overflow-wrap: anywhere; }
+  .connect-options [role="option"] { cursor: pointer; }
+  .connect-options [role="option"]:hover,
+  .connect-options [aria-selected="true"] { background: var(--subtle); }
+  .connect-options [aria-selected="true"] { outline: 1px solid var(--accent); outline-offset: -1px; }
+  @media (max-height: 480px) {
+    #connect-modal .modal-body { overflow-y: auto; }
+    .connect-options { position: static; }
+  }
   .modal-md { max-width: 520px; }
   #oca-import-modal .modal { max-height: 92vh; }
   .oca-toolbar { display: flex; gap: 12px; flex-wrap: wrap; align-items: end; }
@@ -2852,11 +2870,15 @@
     <div class="modal-body">
       <div class="form-group">
         <label for="connect-user-internal">Internal user</label>
-        <select id="connect-user-internal" aria-label="Internal user to log in as"></select>
+        <input id="connect-user-internal" role="combobox" aria-autocomplete="list" aria-expanded="false"
+          aria-controls="connect-user-internal-options" autocomplete="off" spellcheck="false">
+        <div id="connect-user-internal-options" class="connect-options" role="listbox" aria-label="Internal user" hidden></div>
       </div>
       <div class="form-group">
         <label for="connect-user-portal">Portal user</label>
-        <select id="connect-user-portal" aria-label="Portal user to log in as"></select>
+        <input id="connect-user-portal" role="combobox" aria-autocomplete="list" aria-expanded="false"
+          aria-controls="connect-user-portal-options" autocomplete="off" spellcheck="false">
+        <div id="connect-user-portal-options" class="connect-options" role="listbox" aria-label="Portal user" hidden></div>
       </div>
       <div class="form-actions">
         <button class="btn" onclick="closeConnect()">Close</button>
@@ -4801,71 +4823,155 @@ function copyMcpField(id, label) {
 
 var _connectBranch = '';
 
-// Populate the Internal and Portal selects. They are mutually exclusive:
-// picking a value in one clears the other; submitConnect uses whichever is set.
-function fillConnectSelects(users, errMsg) {
-  var internalSel = document.getElementById('connect-user-internal');
-  var portalSel = document.getElementById('connect-user-portal');
-  if (errMsg) showToast(errMsg, true);
-  var opt = function(u, selected) {
-    var label = u.name ? (u.name + ' — ' + u.login) : u.login;
-    return '<option value="' + escHtmlAttr(u.login) + '"' +
-      (selected ? ' selected' : '') + '>' + esc(label) + '</option>';
+// Keep the confirmed login separate from the editable search text.
+var connectLogin = '';
+function makeConnectPicker(group) {
+  const input = document.getElementById('connect-user-' + group);
+  const list = document.getElementById(input.getAttribute('aria-controls'));
+  const submit = document.getElementById('connect-submit');
+  let users = [];
+  let matches = [];
+  let active = -1;
+  let committed = false;
+
+  function close() {
+    matches = [];
+    list.hidden = true;
+    list.replaceChildren();
+    input.setAttribute('aria-expanded', 'false');
+    input.removeAttribute('aria-activedescendant');
+    active = -1;
+  }
+  function clear() {
+    committed = false;
+    input.value = '';
+    close();
+  }
+  function choose(login, label) {
+    for (const picker of connectPickers) picker.clear();
+    committed = true;
+    input.value = label;
+    if (document.activeElement === input) input.select();
+    connectLogin = login;
+    submit.disabled = false;
+  }
+  function appendPage() {
+    const start = list.childElementCount;
+    const end = Math.min(start + 100, matches.length);
+    const rows = document.createDocumentFragment();
+    for (let index = start; index < end; index++) {
+      const user = matches[index];
+      const row = document.createElement('div');
+      row.id = input.id + '-option-' + index;
+      row.setAttribute('role', 'option');
+      row.setAttribute('aria-posinset', index + 1);
+      row.setAttribute('aria-setsize', matches.length);
+      row.dataset.login = user.login;
+      row.textContent = user.label;
+      rows.append(row);
+    }
+    list.append(rows);
+  }
+  function render() {
+    const query = committed ? '' : input.value.trim().toLowerCase();
+    matches = query ? users.filter(user => user.search.includes(query)) : users;
+    list.replaceChildren();
+    if (matches.length) {
+      appendPage();
+    } else {
+      const empty = document.createElement('div');
+      empty.setAttribute('role', 'status');
+      empty.textContent = 'No matching users';
+      list.append(empty);
+    }
+    list.scrollTop = 0;
+    active = -1;
+    input.removeAttribute('aria-activedescendant');
+    list.hidden = false;
+    input.setAttribute('aria-expanded', 'true');
+  }
+  input.onfocus = () => { input.select(); render(); };
+  input.onclick = () => { if (list.hidden) { input.select(); render(); } };
+  input.onblur = close;
+  input.oninput = () => {
+    committed = false;
+    connectLogin = '';
+    submit.disabled = true;
+    for (const picker of connectPickers) if (picker.input !== input) picker.clear();
+    render();
   };
-  var internal = users.filter(function(u) { return !u.share; });
-  var portal = users.filter(function(u) { return u.portal; });
-  // Internal select: preselect admin (common case = one click). Always keep a
-  // "— None —" entry so it can be reset when a portal user is picked. Fall back
-  // to a bare admin option when the list is empty or failed to load.
-  if (internal.length) {
-    internalSel.innerHTML = '<option value="">— None —</option>' +
-      internal.map(function(u) { return opt(u, u.login === 'admin'); }).join('');
-    internalSel.disabled = false;
-  } else {
-    internalSel.innerHTML = '<option value="admin" selected>admin</option>';
-    internalSel.disabled = false;
+  list.onscroll = () => {
+    if (list.childElementCount < matches.length && list.scrollTop + list.clientHeight >= list.scrollHeight - 1) appendPage();
+  };
+  list.onmousedown = e => e.preventDefault(); // Keep focus until the click selects a row.
+  list.onclick = e => {
+    const row = e.target.closest('[role="option"]');
+    if (row) choose(row.dataset.login, row.textContent);
+  };
+  input.onkeydown = e => {
+    if (e.isComposing) return;
+    if (e.key === 'Escape' && !list.hidden) {
+      e.stopPropagation();
+      close();
+    } else if (e.key === 'Enter' && active >= 0) {
+      const row = list.children[active];
+      choose(row.dataset.login, row.textContent);
+      e.preventDefault();
+    } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (list.hidden) render();
+      if (!matches.length) return;
+      if (e.key === 'ArrowDown' && active + 1 === list.childElementCount && active + 1 < matches.length) appendPage();
+      if (active >= 0) list.children[active].removeAttribute('aria-selected');
+      const last = list.childElementCount - 1;
+      active = e.key === 'ArrowDown' ? Math.min(last, active + 1) : Math.max(0, active - 1);
+      const row = list.children[active];
+      row.setAttribute('aria-selected', 'true');
+      input.setAttribute('aria-activedescendant', row.id);
+      row.scrollIntoView({block: 'nearest'});
+    }
+  };
+  function load(records, placeholder) {
+    clear();
+    users = records.map(u => {
+      const label = u.name ? u.name + ' — ' + u.login : u.login;
+      return {login: u.login, label, search: label.toLowerCase()};
+    });
+    input.disabled = !users.length;
+    input.placeholder = placeholder;
+    return users;
   }
-  // Portal select: always starts unselected; disabled when there are none.
-  if (portal.length) {
-    portalSel.innerHTML = '<option value="">— None —</option>' +
-      portal.map(function(u) { return opt(u, false); }).join('');
-    portalSel.disabled = false;
-  } else {
-    portalSel.innerHTML = '<option value="">— No portal users —</option>';
-    portalSel.disabled = true;
-  }
-  internalSel.onchange = function() { if (internalSel.value) portalSel.value = ''; };
-  portalSel.onchange = function() { if (portalSel.value) internalSel.value = ''; };
+  return {input, load, clear, choose};
 }
 
+var connectPickers = ['internal', 'portal'].map(makeConnectPicker);
 var _openConnectSeq = 0;
 async function openConnect(branch) {
   var seq = ++_openConnectSeq;
   _connectBranch = branch;
   document.getElementById('connect-title').textContent = 'Connect As — ' + branch;
-  var internalSel = document.getElementById('connect-user-internal');
-  var portalSel = document.getElementById('connect-user-portal');
-  var submit = document.getElementById('connect-submit');
-  internalSel.innerHTML = '<option>Loading users…</option>';
-  portalSel.innerHTML = '<option>Loading users…</option>';
-  internalSel.disabled = true;
-  portalSel.disabled = true;
-  submit.disabled = true;
+  connectLogin = '';
+  connectPickers.forEach(p => p.load([], 'Loading users…'));
+  document.getElementById('connect-submit').disabled = true;
+  let users = [];
   showModal('connect-modal');
   try {
     var r = await fetch(API + '/' + encodeURIComponent(branch) + '/users');
     var data = await readResult(r);
     if (seq !== _openConnectSeq) return;
-    if (!data.ok) {
-      fillConnectSelects([], data.error || 'Failed to load users');
-    } else {
-      fillConnectSelects((data.result && data.result.users) || []);
-    }
+    if (!data.ok) showToast(data.error || 'Failed to load users', true);
+    else users = (data.result && data.result.users) || [];
   } catch (e) {
     if (seq !== _openConnectSeq) return;
-    fillConnectSelects([], 'Connection error: ' + e.message);
+    showToast('Connection error: ' + e.message, true);
   }
-  submit.disabled = false;
+  const internal = users.filter(u => !u.share);
+  const portal = users.filter(u => u.portal);
+  const placeholder = 'Search by name or login';
+  const internalOptions = connectPickers[0].load(internal.length ? internal : [{login: 'admin'}], placeholder);
+  connectPickers[1].load(portal, portal.length ? placeholder : 'No portal users');
+  const admin = internalOptions.find(u => u.login === 'admin');
+  if (admin) connectPickers[0].choose(admin.login, admin.label);
 }
 
 function closeConnect(event) {
@@ -4880,8 +4986,7 @@ function closeConnect(event) {
 // window.open in the click handler — no popup-blocker fight, no cookie handling
 // in the browser.
 function submitConnect() {
-  var user = document.getElementById('connect-user-internal').value ||
-    document.getElementById('connect-user-portal').value;
+  var user = connectLogin;
   if (!user) { showToast('Select an internal or portal user', true); return; }
   var url = API + '/' + encodeURIComponent(_connectBranch) + '/connect-open?user=' + encodeURIComponent(user);
   if (window.oduflowProof) {
