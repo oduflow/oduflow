@@ -1,16 +1,28 @@
 # Changelog
 
-## Unreleased
+## v1.98.0
 
 ### Upgrade notes
 
-- Running `oduflow` or `uvx oduflow` now starts the HTTP server (default listener `0.0.0.0:8000`). Before upgrading a local MCP client that launches Oduflow over stdio, append `"--transport", "stdio"` to its existing `args`. Minimal examples are `"args": ["--transport", "stdio"]` for `"command": "oduflow"` and `"args": ["oduflow", "--transport", "stdio"]` for `"command": "uvx"`.
+- **`oduflow` now starts the HTTP server by default** (listener `0.0.0.0:8000`, dashboard at `/`, MCP at `/mcp`). Before upgrading a local MCP client that launches Oduflow over stdio, append `"--transport", "stdio"` to its existing `args`. Minimal examples are `"args": ["--transport", "stdio"]` for `"command": "oduflow"` and `"args": ["oduflow", "--transport", "stdio"]` for `"command": "uvx"`. (#448)
+
+### Security
+
+- **Revoke environment credentials under every spelling of the name** — `feature/x` and `feature-x` address the same environment, so deleting or renaming one now drops its MCP token and share secret under every spelling. A new environment no longer inherits an old client's access. (#440)
+- **Keep the production namespace out of `save_as_template`** — a name such as `prod/shop` is refused on every transport. Before, over stdio or `oduflow call`, it could publish a production's database and filestore as a development template. (#439)
+- **Never lose share links and MCP tokens on a read error** — an unreadable `shares.json` or `mcp_tokens.json` no longer counts as empty when a credential is created, rotated or revoked, so other environments' credentials are not wiped and a revoked link stays revoked. (#443)
 
 ### Bug Fixes
 
-- Startup migration `0013` sets memory and swap limits together so Docker accepts updates to previously unlimited services. If an update fails, Oduflow continues starting and retries missing limits on the next startup.
-- The shared environment view shows the license banner. It was hidden behind a share link, so an unlicensed installation showed its clients no notice. The banner is display-only there: share-link visitors cannot open the license dialog, read the holder's email, plan or dates, or activate or refresh the license. White-label installations are unchanged.
-- `save_as_template` refuses a name in the production namespace, such as `prod/shop`, on every transport, as the other development tools do. Before, only the HTTP access check stopped it, so over stdio or `oduflow call` it could publish a production's database and filestore as a development template.
+- **Keep refresh databases in the team's own namespace** — environment refresh staging databases now carry the team's prefix, so they count against its quota, and `oduflow cleanup` removes orphans left by a crashed refresh while never touching one an unfinished refresh still needs. (#442)
+- **Finish the December review** — retention skips retired corrupt revisions instead of stalling, a deploy waits up to 30 minutes for the backup store before taking its restore point, a complete restore rollback restarts the production, snapshot listings skip unreadable manifests and name them, database-only templates keep their directory and symlinked template directories are listed again. (#444)
+- **Apply service memory limits in migration 0013** — memory and swap are set together so Docker accepts the update for previously unlimited services; a failed update no longer blocks startup and is retried on the next start. (#447)
+
+### Dashboard
+
+- **Show the license banner in shared environment views** — share-link visitors see the installation's license label, display-only: no dialog, no holder email, plan or dates, no license actions. White label is unchanged. (#445)
+- **Keep the chat usable after a failed "New conversation"** — Send is no longer stuck disabled. (#444)
+- **Return an existing share link while the environment is busy** — `share_environment` hands back a ready link without waiting for a running test or upgrade. (#441)
 
 ## v1.97.0
 
