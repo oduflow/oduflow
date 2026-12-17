@@ -3162,7 +3162,7 @@ def _build_routes(
                 if request.method == "DELETE":
                     template_sync.remove_config(settings, team, name)
                 elif request.url.path.endswith("/sync-now"):
-                    template_sync.request_run(team, name)
+                    template_sync.request_run(settings, team, name)
                 else:
                     body = await request.json()
                     if not isinstance(body, dict):
@@ -3272,12 +3272,8 @@ def _build_routes(
                     system_ops.import_template,
                     get_settings(),
                     team,
-                    lock=lambda: (
-                        locks.team_lock_blocking(
-                            team.team_id, 300, operation="import_template"
-                        )
-                        if overwrite or refresh
-                        else contextlib.nullcontext()
+                    lock=lambda: locks.team_lock_blocking(
+                        team.team_id, 300, operation="import_template"
                     ),
                     source=source,
                     master_pwd=master_pwd,
@@ -6146,17 +6142,19 @@ def _build_routes(
 
     def api_share_create(request: Request) -> JSONResponse:
         def action(team: TeamSettings, branch: str) -> dict[str, Any] | None:
-            env_ops.require_environment(get_settings(), team, branch)
-            env_share.create_or_get(team, branch)
-            return env_share.get(team, branch)
+            with locks.env_lock(branch, team.team_id, operation="share_environment"):
+                env_ops.require_environment(get_settings(), team, branch)
+                env_share.create_or_get(team, branch)
+                return env_share.get(team, branch)
 
         return _share_endpoint(request, action)
 
     def api_share_rotate(request: Request) -> JSONResponse:
         def action(team: TeamSettings, branch: str) -> dict[str, Any] | None:
-            env_ops.require_environment(get_settings(), team, branch)
-            env_share.rotate(team, branch)
-            return env_share.get(team, branch)
+            with locks.env_lock(branch, team.team_id, operation="share_environment"):
+                env_ops.require_environment(get_settings(), team, branch)
+                env_share.rotate(team, branch)
+                return env_share.get(team, branch)
 
         return _share_endpoint(request, action)
 
@@ -6354,10 +6352,7 @@ def _build_routes(
     ) -> str:
         """Blocking half of a link redemption: wake, mint, wait. Returns the sid."""
         env_name = grant.env_name
-        if (
-            grant.env_token is not None
-            and env_tokens.get(team, env_name) != grant.env_token
-        ):
+        if not grant.env_token or env_tokens.get(team, env_name) != grant.env_token:
             # Deleted or renamed by another process (`oduflow call`), which
             # cannot reach this process's token store.
             raise NotFoundError("The original environment no longer exists")

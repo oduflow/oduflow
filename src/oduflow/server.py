@@ -1849,14 +1849,8 @@ def import_template(
         without_filestore=without_filestore,
         overwrite=overwrite,
         refresh=refresh,
-        lock=lambda: (
-            # Wait for running environment operations rather than discarding
-            # a fully staged download.
-            _locks.team_lock_blocking(
-                team.team_id, ATTACH_SWAP_LOCK_TIMEOUT, operation="import_template"
-            )
-            if overwrite or refresh
-            else contextlib.nullcontext()
+        lock=lambda: _locks.team_lock_blocking(
+            team.team_id, ATTACH_SWAP_LOCK_TIMEOUT, operation="import_template"
         ),
         s3_endpoint=s3_endpoint,
         s3_access_key=s3_access_key,
@@ -4507,6 +4501,11 @@ def connect_link(
     # from the container's labels and doubles as the "environment exists"
     # check, and the user lookup runs on the shared DB container.
     base_url, env_host = env_ops.get_env_base_url(settings, team, env_name)
+    env_token = env_tokens.get(team, env_name)
+    if not env_token:
+        raise PrerequisiteNotMetError(
+            "connect_link requires a stored MCP token for this environment."
+        )
     who = odoo_ops.resolve_env_user(settings, team, env_name, user)
     woke = _wake_for_work(settings, team, env_name, "so the link opens right away")
     note = woke.strip()
@@ -4523,7 +4522,7 @@ def connect_link(
             user=user.strip(),
             login=who["login"],
             uid=who["uid"],
-            env_token=env_tokens.get(team, env_name),
+            env_token=env_token,
         ),
         expires_in=expires_in,
         max_uses=max_uses,
@@ -8211,12 +8210,8 @@ def _run_import_template(
         without_filestore=without_filestore,
         overwrite=overwrite,
         refresh=refresh,
-        lock=lambda: (
-            _cli_locks(settings).team_lock_blocking(
-                team.team_id, ATTACH_SWAP_LOCK_TIMEOUT, operation="import_template"
-            )
-            if overwrite or refresh
-            else contextlib.nullcontext()
+        lock=lambda: _cli_locks(settings).team_lock_blocking(
+            team.team_id, ATTACH_SWAP_LOCK_TIMEOUT, operation="import_template"
         ),
         s3_endpoint=s3_endpoint,
         s3_access_key=s3_access_key,

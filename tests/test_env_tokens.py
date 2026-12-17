@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import builtins
 import contextlib
-import json
 import logging
 import os
 import pathlib
@@ -289,14 +288,16 @@ def test_team_token_wins_over_registry(tmp_path):
     assert env_tokens.resolve_token(s, "team-tok-1") == ("1", None)
 
 
-def test_malformed_registry_fails_closed(tmp_path):
+@pytest.mark.parametrize("malformed", ["null", '{"interrupted":'])
+def test_malformed_registry_fails_closed(tmp_path, malformed):
     s = _settings(tmp_path)
     team = s.teams["1"]
     os.makedirs(team.data_dir, exist_ok=True)
     with open(env_tokens.tokens_path(team), "w") as f:
-        json.dump(None, f)
+        f.write(malformed)
     assert env_tokens.get(team, "main") is None
     assert env_tokens.resolve_token(s, "anything") is None
+    assert env_tokens.remove(team, "main")
 
 
 def test_no_data_dir_is_tokenless(tmp_path):
@@ -347,9 +348,8 @@ def test_lookups_fail_closed_on_an_unreadable_registry(tmp_path):
     assert env_tokens.resolve_token(s, token) == ("1", "a")
 
 
-def test_cleanup_stays_non_fatal_on_an_unreadable_registry(tmp_path):
-    """Deleting or renaming an environment must not fail on the registry, but
-    a failed revoke has to be reported back."""
+def test_remove_reports_an_unreadable_registry(tmp_path):
+    """The caller must be able to stop teardown when revocation fails."""
     s = _settings(tmp_path)
     team = s.teams["1"]
     token = env_tokens.create_or_get(team, "a")

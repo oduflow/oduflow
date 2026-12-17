@@ -25,6 +25,7 @@ import os
 import re
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 from typing import Any
 
 from oduflow.errors import ConflictError, NotFoundError, PrerequisiteNotMetError
@@ -160,54 +161,105 @@ def _write_lock(team: TeamSettings) -> Iterator[None]:
             yield
 
 
+@dataclass(frozen=True)
+class TemplateSecretChange:
+    """Set a managed key or pin the reference used to download the template."""
+
+    name: str
+    value: str | None = field(default=None, repr=False)
+    require_new: bool = False
+    expected: str | None = field(default=None, repr=False)
+    retire: str = ""
+
+
+def _check_available(data: dict[str, Any], name: str, *, reading: bool = False) -> None:
+    for change in data.get("template_publications", {}).values():
+        # Different templates may read the same operator-supplied credential.
+        writing = change["value"] is not None
+        if change["retire"] == name or (
+            change["name"] == name and (writing or not reading)
+        ):
+            raise ConflictError(f"Secret '{name}' is reserved by a template import")
+
+
+def stage_template_secret(
+    team: TeamSettings, transaction: str, change: TemplateSecretChange
+) -> None:
+    """Keep the pending value private and the current value usable until commit."""
+    validate_secret_name(change.name)
+    with _write_lock(team):
+        data = _load(team)
+        _check_available(data, change.name, reading=change.value is None)
+        if change.retire:
+            _check_available(data, change.retire)
+        if change.value is None:
+            current = data["secrets"].get(change.name)
+            if not current or current.get("value") != change.expected:
+                raise ConflictError(
+                    f"Secret '{change.name}' changed during import. Retry the import."
+                )
+        if change.require_new and change.name in data["secrets"]:
+            raise ConflictError(f"Secret name '{change.name}' is already in use")
+        data.setdefault("template_publications", {})[transaction] = {
+            "name": change.name,
+            "value": change.value,
+            "retire": change.retire,
+        }
+        _save(team, data)
+
+
+def finish_template_secret(
+    team: TeamSettings, transaction: str, *, commit: bool
+) -> None:
+    """Apply or forget a staged change atomically, including on repeated recovery."""
+    with _write_lock(team):
+        data = _load(team)
+        pending = data.get("template_publications", {})
+        change = pending.pop(transaction, None)
+        if change is None:
+            return
+        if not pending:
+            del data["template_publications"]
+        if commit:
+            if change["retire"]:
+                data["secrets"].pop(change["retire"], None)
+            if change["value"] is not None:
+                _set_record(data, change["name"], change["value"], "text")
+        _save(team, data)
+
+
+def _set_record(
+    data: dict[str, Any], name: str, value: str, value_type: str | None
+) -> None:
+    existing = data["secrets"].get(name)
+    if value_type is None:
+        value_type = _value_type(existing) if existing else "text"
+    if value_type == "json":
+        _parse_json(value)
+    now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    data["secrets"][name] = {
+        "value": value,
+        "value_type": value_type,
+        "created_at": existing.get("created_at", now) if existing else now,
+        "updated_at": now,
+    }
+
+
 def set_secret(
     team: TeamSettings, name: str, value: str, value_type: str | None = None
 ) -> dict[str, Any]:
-    with staged_secret(team, name, value, value_type) as result:
-        return result
-
-
-@contextmanager
-def staged_secret(
-    team: TeamSettings,
-    name: str,
-    value: str,
-    value_type: str | None = None,
-    *,
-    require_new: bool = False,
-) -> Iterator[dict[str, Any]]:
-    """Publish a value while committing its reference; restore the record on error."""
     validate_secret_name(name)
     if not isinstance(value, str) or not value:
         raise ValueError("A secret value must be a non-empty string.")
     if value_type is not None and value_type not in ("text", "json"):
         raise ValueError("value_type must be 'text' or 'json'.")
-    now = datetime.datetime.now(datetime.timezone.utc).isoformat()
     with _write_lock(team):
         data = _load(team)
-        existing = data["secrets"].get(name)
-        if require_new and existing is not None:
-            raise ConflictError(f"Secret name '{name}' is already in use")
-        if value_type is None:
-            value_type = _value_type(existing) if existing else "text"
-        if value_type == "json":
-            _parse_json(value)
-        data["secrets"][name] = {
-            "value": value,
-            "value_type": value_type,
-            "created_at": existing.get("created_at", now) if existing else now,
-            "updated_at": now,
-        }
+        _check_available(data, name)
+        created = name not in data["secrets"]
+        _set_record(data, name, value, value_type)
         _save(team, data)
-        try:
-            yield {"name": name, "created": existing is None}
-        except BaseException:
-            if existing is None:
-                del data["secrets"][name]
-            else:
-                data["secrets"][name] = existing
-            _save(team, data)
-            raise
+    return {"name": name, "created": created}
 
 
 def backfill_value_types(team: TeamSettings) -> list[str]:
@@ -278,6 +330,7 @@ def update_secret_json(
             )
     with _write_lock(team):
         data = _load(team)
+        _check_available(data, name)
         record = data["secrets"].get(name)
         if record is None:
             raise NotFoundError(f"Secret '{name}' not found.")
@@ -317,6 +370,7 @@ def delete_secret(team: TeamSettings, name: str) -> None:
     validate_secret_name(name)
     with _write_lock(team):
         data = _load(team)
+        _check_available(data, name)
         if name not in data["secrets"]:
             raise NotFoundError(f"Secret '{name}' not found.")
         del data["secrets"][name]

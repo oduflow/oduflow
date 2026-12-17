@@ -258,10 +258,35 @@ def require_unconfigured(team: TeamSettings, name: str) -> None:
         )
 
 
-def request_run(team: TeamSettings, name: str) -> None:
+def _cron_error(
+    settings: Settings, team: TeamSettings, name: str, config: dict[str, Any]
+) -> str:
+    path = _cron_path(settings, team, name)
+    if not _cron_installed(path):
+        if not os.path.lexists(path):
+            return (
+                "Template sync cron file is missing. Save the sync configuration again."
+            )
+        return "Cron requires a root-owned regular file without group or public write permission"
+    # Even a disabled schedule needs the minute job that consumes manual requests.
+    try:
+        expected = cron_text(settings, team, name, config).encode()
+        with path.open("rb") as handle:
+            if handle.read(len(expected) + 1) == expected:
+                return ""
+    except (OSError, ValueError, KeyError, PrerequisiteNotMetError):
+        pass
+    return "Template sync cron job is invalid. Save the sync configuration again."
+
+
+def request_run(settings: Settings, team: TeamSettings, name: str) -> None:
     directory = job_dir(team, name)
-    if not _read(directory / "config.json"):
+    config = _read(directory / "config.json")
+    if not config:
         raise PrerequisiteNotMetError("Save an SSH sync configuration first")
+    error = _cron_error(settings, team, name, config)
+    if error:
+        raise PrerequisiteNotMetError(error)
     atomic_write_private_text(str(directory / "pending"), _now())
 
 
@@ -295,18 +320,14 @@ def inspect_job(settings: Settings, team: TeamSettings, name: str) -> dict[str, 
                 "status": "interrupted",
                 "error": "Worker exited without recording completion; inspect the log before retrying.",
             }
-    cron = _cron_path(settings, team, name)
-    installed = _cron_installed(cron)
+    config = _read(directory / "config.json")
+    error = _cron_error(settings, team, name, config) if config else ""
     return {
-        "config": _read(directory / "config.json"),
+        "config": config,
         "state": state,
         "pending": (directory / "pending").exists(),
-        "cron_installed": installed,
-        "cron_error": (
-            "Cron requires a root-owned regular file without group or public write permission"
-            if not installed and os.path.lexists(cron)
-            else ""
-        ),
+        "cron_installed": bool(config) and not error,
+        "cron_error": error,
         "log": log,
     }
 

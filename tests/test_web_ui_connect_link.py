@@ -40,12 +40,15 @@ _MINT = {
 
 
 def _settings(tmp_path, **team):
-    return Settings(
+    team.setdefault("data_dir", str(tmp_path))
+    settings = Settings(
         routing_mode="traefik",
         routing_tls=False,
         base_data_dir=str(tmp_path),
         teams={"1": TeamSettings(team_id="1", hostname="dev.example.com", **team)},
     )
+    env_tokens.adopt(settings.teams["1"], "18.0", "test-identity")
+    return settings
 
 
 def _client(settings, locks=None):
@@ -58,7 +61,12 @@ def _issue(user="", login="boss@acme.com", team_id="1", host=_ENV_HOST, **limits
     return connect_tokens.issue_link(
         host,
         connect_tokens.LinkGrant(
-            team_id=team_id, env_name="18.0", user=user, login=login, uid=2
+            team_id=team_id,
+            env_name="18.0",
+            user=user,
+            login=login,
+            uid=2,
+            env_token="test-identity",
         ),
         **limits,
     )

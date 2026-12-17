@@ -27,7 +27,7 @@ from typing import Any
 
 import docker
 from docker import DockerClient
-from oduflow import image_builds, pg_hba, service_database_credentials
+from oduflow import image_builds, pg_hba, secret_store, service_database_credentials
 from oduflow import settings as settings_module
 from oduflow.docker_ops import build_ops, image_cleanup, pgvector
 from oduflow.docker_ops.client import (
@@ -126,7 +126,6 @@ def _update_template_sizes(
     template_name: str,
     metadata: dict[str, Any] | None = None,
     *,
-    publishing: contextlib.AbstractContextManager[None] | None = None,
     persist: bool = True,
 ) -> dict[str, Any]:
     """Compute filestore/dump sizes and persist them into template metadata."""
@@ -152,8 +151,7 @@ def _update_template_sizes(
     # environment's env vars, which may hold plaintext values (migration 0007
     # brings pre-existing files forward).
     if persist:
-        with publishing or contextlib.nullcontext():
-            atomic_write_private_json(metadata_path, metadata, sort_keys=False)
+        atomic_write_private_json(metadata_path, metadata, sort_keys=False)
     return metadata
 
 
@@ -5334,6 +5332,8 @@ def _rollback_template_publication(
     client: DockerClient, settings: Settings, team: TeamSettings, state: dict[str, Any]
 ) -> None:
     name = state["template"]
+    if transaction := state.get("secret_transaction"):
+        secret_store.finish_template_secret(team, transaction, commit=False)
     directory = _template_publication_dir(team, name)
     live_dir = pathlib.Path(team.get_template_dir(name))
     for part, source, existed in reversed(state["parts"]):
@@ -5369,6 +5369,8 @@ def _finish_template_publication(
     client: DockerClient, settings: Settings, team: TeamSettings, state: dict[str, Any]
 ) -> None:
     directory = _template_publication_dir(team, state["template"])
+    if transaction := state.get("secret_transaction"):
+        secret_store.finish_template_secret(team, transaction, commit=True)
     if state["reload_db"]:
         _, previous = _template_scratch_databases(team, state["template"])
         _discard_import_database(
@@ -5395,9 +5397,14 @@ def _recover_template_publication(
         raise ConflictError(f"Unexpected publication journal for template {name!r}.")
     from oduflow.docker_ops import env_ops
 
-    with env_ops.remount_template_overlays(
-        client, settings, team, name, interrupted=state.get("overlays", {})
-    ) as remount:
+    overlays = (
+        contextlib.nullcontext(env_ops.RemountResult([]))
+        if state.get("metadata_only")
+        else env_ops.remount_template_overlays(
+            client, settings, team, name, interrupted=state.get("overlays", {})
+        )
+    )
+    with overlays as remount:
         if remount.failures:
             raise ConflictError(
                 f"Could not unmount all overlays for template {name!r}."
@@ -5470,6 +5477,8 @@ def publish_imported_template(
     filestore: str | None,
     receipt: str | None = None,
     result: dict[str, object] | None = None,
+    credentials: secret_store.TemplateSecretChange | None = None,
+    metadata_only: bool = False,
 ) -> Iterator[Any]:
     """Promote DB and files, with the old snapshot available for rollback."""
     from oduflow.docker_ops import env_ops
@@ -5480,7 +5489,11 @@ def publish_imported_template(
         ".incomplete": None,
         ".publishing": None,
     }
-    if filestore or not (live_dir / "filestore").is_dir():
+    if metadata_only:
+        if reload_db or dump or filestore:
+            raise ValueError("A metadata update cannot replace template data")
+        sources = {"metadata.json": None}
+    elif filestore or not (live_dir / "filestore").is_dir():
         sources["filestore"] = filestore
     if dump is not None:
         for part in (
@@ -5528,7 +5541,12 @@ def publish_imported_template(
             "replacing": bool(previous_oid),
             "previous_oid": previous_oid,
             "committed": False,
+            "metadata_only": metadata_only,
         }
+        # The journal owns the transaction before any secret can be staged.
+        # Only the team secret store ever contains the pending value.
+        if credentials:
+            state["secret_transaction"] = secrets.token_hex(16)
         atomic_write_private_json(str(journal), state)
 
         def record_overlays(overlays: dict[str, bool]) -> None:
@@ -5538,9 +5556,14 @@ def publish_imported_template(
         rolled_back = False
         remount = None
         try:
-            with env_ops.remount_template_overlays(
-                client, settings, team, name, before_unmount=record_overlays
-            ) as remount:
+            overlays = (
+                contextlib.nullcontext(env_ops.RemountResult([]))
+                if metadata_only
+                else env_ops.remount_template_overlays(
+                    client, settings, team, name, before_unmount=record_overlays
+                )
+            )
+            with overlays as remount:
                 if remount.failures:
                     raise ConflictError(
                         f"Could not unmount all overlays for template {name!r}."
@@ -5560,6 +5583,10 @@ def publish_imported_template(
                             live_db,
                             incoming,
                             previous if previous_oid else "",
+                        )
+                    if credentials:
+                        secret_store.stage_template_secret(
+                            team, state["secret_transaction"], credentials
                         )
                     yield remount
                     if receipt is not None:
@@ -7421,6 +7448,13 @@ def import_template(
             "source is required (http(s):// Odoo URL, s3://bucket/prefix, "
             "or a local path) unless refresh=true."
         )
+    # The caller holds the template key throughout. Recovery can remount
+    # existing environments even when this invocation requests a fresh import.
+    if template_publication_pending(team, template_name):
+        with lock():
+            recover_template_publication(settings, team, template_name)
+    if not overwrite:
+        lock = contextlib.nullcontext
     if source.startswith("s3://"):
         # A key naming an archive is one object to unpack; anything else is a
         # prefix holding the raw layout.

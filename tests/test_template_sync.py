@@ -89,7 +89,7 @@ def test_cron_jobs_and_remove_leave_unrelated_jobs(setup):
     assert cron.stat().st_mode & 0o777 == 0o600
     sync.save_config(settings, team, "prod", config(enabled=False))
     assert "0 3 * * *" not in cron.read_text()
-    sync.request_run(team, "prod")
+    sync.request_run(settings, team, "prod")
     inbox = sync.job_dir(team, "prod") / "inbox"
     (inbox / "filestore").mkdir(parents=True)
     (sync.job_dir(team, "prod") / "run.log").write_text("kept")
@@ -147,6 +147,28 @@ def test_api_only_queues_and_observes_files(setup, monkeypatch):
         assert client.delete("/api/templates/prod/sync").status_code == 409
     assert client.delete("/api/templates/prod/sync").status_code == 200
     spawn.assert_not_called()
+
+
+@pytest.mark.parametrize("problem", ["missing", "unsafe", "truncated", "invalid_tail"])
+def test_manual_sync_requires_a_working_cron_job(setup, monkeypatch, problem):
+    settings, team = setup
+    sync.save_config(settings, team, "prod", config())
+    cron = sync._cron_path(settings, team, "prod")
+    if problem == "missing":
+        cron.unlink()
+    elif problem == "unsafe":
+        monkeypatch.setattr(sync, "_cron_installed", lambda path: False)
+    elif problem == "invalid_tail":
+        cron.write_text(cron.read_text() + "incomplete entry")
+    else:
+        cron.write_text("# no worker")
+    app = Starlette()
+    mount_web_ui(app, lambda: settings, LockManager())
+    response = TestClient(app).post("/api/templates/prod/sync-now")
+    assert response.status_code >= 400
+    assert "cron" in response.json()["error"].lower()
+    status = sync.inspect_job(settings, team, "prod")
+    assert not status["pending"] and not status["cron_installed"]
 
 
 def test_api_sync_head_is_read_only_even_while_locked(setup):
@@ -328,7 +350,7 @@ def test_transfer_failure_never_touches_template_or_envs(setup, monkeypatch):
 def test_concurrent_job_preserves_pending_request(setup, monkeypatch):
     mock_worker(setup, monkeypatch)
     settings, team = setup
-    sync.request_run(team, "prod")
+    sync.request_run(settings, team, "prod")
     manager = LockManager(str(Path(settings.base_data_dir) / ".locks"))
     with manager.env_lock(template_lock_key("1", "prod")):
         assert sync.run(settings, team, "prod", pending=True) == {"status": "busy"}
@@ -353,7 +375,7 @@ def test_busy_team_after_transfer_requeues_the_request(setup, monkeypatch):
     importer, _, pin = mock_worker(setup, monkeypatch)
     settings, team = setup
     monkeypatch.setattr(sync, "TEAM_LOCK_TIMEOUT", 0.05)
-    sync.request_run(team, "prod")
+    sync.request_run(settings, team, "prod")
     manager = LockManager(str(Path(settings.base_data_dir) / ".locks"))
     with manager.env_lock("dev", "1"):
         result = sync.run(settings, team, "prod", pending=True)

@@ -182,6 +182,9 @@ def resolve_source_credentials(
             access_key=access_key or stored_access_key,
             secret_key=_resolve_secret_value(team, secret_key),
             secret_ref=secret_key,
+            secret_managed=bool(
+                carried.get("source_secret_managed") and secret_key == stored_ref
+            ),
         )
     if secret_key:
         # Keep writing into the secret this template already owns, so rotating
@@ -234,23 +237,31 @@ def credential_metadata(creds: SourceCredentials) -> dict[str, Any]:
     }
 
 
-@contextlib.contextmanager
-def _publishing_credentials(
-    team: TeamSettings, creds: SourceCredentials, previous: dict[str, Any]
-) -> Iterator[None]:
-    if not creds.store_value:
-        yield
-    else:
-        name = secret_store.secret_ref_name(creds.secret_ref)
-        owned = (
-            previous.get("source_secret_managed")
-            and previous.get("source_secret_key") == creds.secret_ref
+def _credential_change(
+    creds: SourceCredentials, previous: dict[str, Any]
+) -> secret_store.TemplateSecretChange | None:
+    old_ref = str(previous.get("source_secret_key") or "")
+    owned = previous.get("source_secret_managed") and secret_store.is_secret_ref(
+        old_ref
+    )
+    if creds.store_value:
+        return secret_store.TemplateSecretChange(
+            secret_store.secret_ref_name(creds.secret_ref),
+            creds.store_value,
+            require_new=not (owned and old_ref == creds.secret_ref),
         )
-        with secret_store.staged_secret(
-            team, name, creds.store_value, "text", require_new=not owned
-        ):
-            yield
-    release_replaced_secret(team, creds, previous)
+    if not creds.secret_ref:
+        return None
+    retire = (
+        secret_store.secret_ref_name(old_ref)
+        if owned and old_ref != creds.secret_ref
+        else ""
+    )
+    return secret_store.TemplateSecretChange(
+        secret_store.secret_ref_name(creds.secret_ref),
+        expected=creds.secret_key,
+        retire=retire,
+    )
 
 
 def delete_managed_secret(team: TeamSettings, metadata: object) -> None:
@@ -286,19 +297,6 @@ def public_source_view(metadata: object) -> dict[str, Any] | None:
         "dump": str(metadata.get("source_db") or ""),
         "synced_at": str(metadata.get("snapshot_at") or ""),
     }
-
-
-def release_replaced_secret(
-    team: TeamSettings, creds: SourceCredentials, previous: dict[str, Any] | None
-) -> None:
-    """Drop the managed secret a completed import no longer references.
-
-    Called only after the new metadata is on disk: until then the template
-    still points at the old reference, and removing it early would leave a
-    dangling one behind if the import failed.
-    """
-    if previous and str(previous.get("source_secret_key") or "") != creds.secret_ref:
-        delete_managed_secret(team, previous)
 
 
 def _make_source_client(
@@ -889,7 +887,7 @@ def _promote_and_reload(
     dump_name: str,
     metadata: dict[str, Any],
     overwrite: bool,
-    credentials: contextlib.AbstractContextManager[None] | None = None,
+    credentials: secret_store.TemplateSecretChange | None = None,
 ) -> dict[str, Any]:
     """Swap the staged tree into the live template under the remount guard,
     reload the template DB when the dump changed, and finalize metadata.
@@ -929,13 +927,14 @@ def _promote_and_reload(
         reload_db=reload_db,
         dump=staged_dump if reload_db else None,
         filestore=staging_fs if syncing_filestore else None,
+        credentials=credentials,
     ) as remount:
         os.makedirs(live_fs, exist_ok=True)
         if metadata.get("odoo_image") and syncing_filestore:
             _chown_filestore(client, str(metadata["odoo_image"]), live_fs)
         metadata["includes_filestore"] = system_ops._filestore_present(live_fs)
         metadata = system_ops._update_template_sizes(
-            team, settings, template_name, metadata, publishing=credentials
+            team, settings, template_name, metadata
         )
     shutil.rmtree(staging, ignore_errors=True)
 
@@ -1262,7 +1261,7 @@ def import_from_s3_prefix(
             dump_name=_canonical_dump_name(dump.name),
             metadata=metadata,
             overwrite=overwrite,
-            credentials=_publishing_credentials(team, creds, carried),
+            credentials=_credential_change(creds, carried),
         )
     return _import_result(
         final,
@@ -1349,9 +1348,22 @@ def import_from_s3_archive(
         changes = {**credential_metadata(creds), "source_region": region}
         if creds.store_value or any(carried.get(k) != v for k, v in changes.items()):
             path = team.get_template_metadata_path(template_name)
-            with lock(), open(path, encoding="utf-8") as handle:
-                current = json.load(handle)
-                with _publishing_credentials(team, creds, carried):
+            from oduflow.docker_ops import system_ops
+
+            with lock():
+                with open(path, encoding="utf-8") as handle:
+                    current = json.load(handle)
+                with system_ops.publish_imported_template(
+                    client,
+                    settings,
+                    team,
+                    template_name,
+                    reload_db=False,
+                    dump=None,
+                    filestore=None,
+                    credentials=_credential_change(creds, carried),
+                    metadata_only=True,
+                ):
                     atomic_write_private_json(path, {**current, **changes})
         logger.info("%s unchanged since the last sync; skipped reload", source_url)
         return {
@@ -1433,7 +1445,7 @@ def import_from_s3_archive(
                 dump_name=_ZIP_DUMP_NAME,
                 metadata=metadata,
                 overwrite=overwrite,
-                credentials=_publishing_credentials(team, creds, carried),
+                credentials=_credential_change(creds, carried),
             )
     except BaseException:
         if not prepared:

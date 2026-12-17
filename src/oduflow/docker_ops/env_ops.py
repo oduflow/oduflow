@@ -3199,6 +3199,7 @@ def create_environment(
     *,
     _preflight_port: PortReservation | None = None,
     _image_id: str | None = None,
+    _preserve_access: bool = False,
 ) -> dict[str, Any]:
     """Allocate routing state, then provision the environment itself.
 
@@ -3343,6 +3344,7 @@ def create_environment(
                 preflight_port=_preflight_port,
                 rollback=rollback,
                 image_id=_image_id,
+                preserve_access=_preserve_access,
             )
             rollback.pop_all()
             return result
@@ -3386,6 +3388,7 @@ def _create_environment_impl(
     *,
     rollback: contextlib.ExitStack,
     image_id: str | None,
+    preserve_access: bool,
 ) -> dict[str, Any]:
     env_name = env_name or branch
     if is_prod_env_name(env_name):
@@ -3562,6 +3565,9 @@ def _create_environment_impl(
     # Until CREATE DATABASE succeeds this operation owns only the workspace.
     # A concurrent collision at CREATE must never trigger a DROP.
     rollback.callback(shutil.rmtree, workspace_path, ignore_errors=True)
+    if not preserve_access:
+        # An interrupted recreate may have left credentials for this free name.
+        _revoke_environment_access(team, env_name)
 
     branch_created = False
     if local_mount:
@@ -4930,6 +4936,13 @@ def _require_canonical_name(
         )
 
 
+def _revoke_environment_access(team: TeamSettings, env_name: str) -> None:
+    # Both removals are idempotent. Try both even if one registry is unavailable.
+    errors = (env_share.remove(team, env_name), env_tokens.remove(team, env_name))
+    if any(errors):
+        raise FlowError(" ".join(error for error in errors if error))
+
+
 def delete_environment(
     settings: Settings,
     team: TeamSettings,
@@ -5042,6 +5055,9 @@ def delete_environment(
 
     warnings: list[str] = []
 
+    if not preserve_access:
+        # Keep the container and workspace available for retry on registry errors.
+        _revoke_environment_access(team, env_name)
     connect_tokens.discard_env_links(team.team_id, env_name)
 
     logger.info("Deleting environment", extra={"env_name": env_name})
@@ -5117,16 +5133,6 @@ def delete_environment(
         collect_best_effort(team)
 
     activity.remove(team, env_name)
-    if not preserve_access:
-        # Non-fatal (the environment is already gone), but reported: a record
-        # left behind would hand a future environment of this name to whoever
-        # still holds the old link or token.
-        for access_warning in (
-            env_share.remove(team, env_name),
-            env_tokens.remove(team, env_name),
-        ):
-            if access_warning:
-                warnings.append(access_warning)
     invalidate_cache()
     logger.info("Environment deleted", extra={"env_name": env_name})
     return warnings
@@ -5357,6 +5363,7 @@ def recreate_environment(
             sanitize=sanitize,
             _preflight_port=reservation,
             _image_id=image_id,
+            _preserve_access=True,
         )
     except BaseException:
         # The old environment is gone and its replacement never appeared, so
@@ -5366,10 +5373,11 @@ def recreate_environment(
         _rollback_env_port(team, env_name, reservation)
         if team.hostname_registry_path or team.data_dir:
             release_hostname(_hostname_registry_path(team), env_name)
-        env_share.remove(team, env_name)
-        env_tokens.remove(team, env_name)
-        invalidate_cache()
-        _forget_agent_environment(client, settings, team, env_name)
+        try:
+            _revoke_environment_access(team, env_name)
+        finally:
+            invalidate_cache()
+            _forget_agent_environment(client, settings, team, env_name)
         raise
     if clear_hostname and (team.hostname_registry_path or team.data_dir):
         try:

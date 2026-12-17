@@ -18,7 +18,7 @@ import pytest
 
 from oduflow import secret_store, template_import
 from oduflow.docker_ops import system_ops
-from oduflow.errors import PrerequisiteNotMetError
+from oduflow.errors import ConflictError, PrerequisiteNotMetError
 from oduflow.naming import validate_secret_name
 from oduflow.settings import Settings, TeamSettings
 
@@ -67,6 +67,13 @@ def test_names_that_normalize_alike_do_not_collide():
 # --- resolution precedence ---------------------------------------------------
 
 
+def _commit_credentials(team, creds, previous):
+    change = template_import._credential_change(creds, previous)
+    if change:
+        secret_store.stage_template_secret(team, "test", change)
+        secret_store.finish_template_secret(team, "test", commit=True)
+
+
 def test_raw_key_is_stored_under_the_managed_name(env):
     team, _settings = env
     creds = template_import.resolve_source_credentials(
@@ -78,8 +85,7 @@ def test_raw_key_is_stored_under_the_managed_name(env):
     assert creds.store_value == "RAW"
     # Nothing is written until the caller persists it.
     assert _names(team) == set()
-    with template_import._publishing_credentials(team, creds, {}):
-        pass
+    _commit_credentials(team, creds, {})
     assert _names(team) == {"s3-template-acme"}
 
 
@@ -173,8 +179,7 @@ def test_rotating_the_key_reuses_the_same_managed_secret(env):
         team, "acme", access_key="AK", secret_key="ROTATED", carried=carried
     )
     assert creds.secret_ref == "secret:s3-template-acme"
-    with template_import._publishing_credentials(team, creds, carried):
-        pass
+    _commit_credentials(team, creds, carried)
     # One secret, holding the new value — no orphan left behind.
     assert _names(team) == {"s3-template-acme"}
     assert (
@@ -195,8 +200,30 @@ def test_switching_to_an_operator_secret_releases_the_managed_one(env):
     creds = template_import.resolve_source_credentials(
         team, "acme", access_key="AK", secret_key="secret:shared-s3", carried=carried
     )
-    template_import.release_replaced_secret(team, creds, carried)
+    _commit_credentials(team, creds, carried)
     assert _names(team) == {"shared-s3"}
+
+
+@pytest.mark.parametrize("old_managed", [True, False])
+def test_external_secret_is_revalidated_and_reserved_until_commit(env, old_managed):
+    team, _ = env
+    secret_store.set_secret(team, "old", "old-value")
+    secret_store.set_secret(team, "external", "shared")
+    previous = {"source_secret_managed": old_managed, "source_secret_key": "secret:old"}
+    creds = template_import.resolve_source_credentials(
+        team, "acme", access_key="AK", secret_key="secret:external", carried=previous
+    )
+    change = template_import._credential_change(creds, previous)
+    secret_store.delete_secret(team, "external")
+    with pytest.raises(ConflictError, match="changed during import"):
+        secret_store.stage_template_secret(team, "test", change)
+    assert _names(team) == {"old"}
+    secret_store.set_secret(team, "external", "shared")
+    secret_store.stage_template_secret(team, "test", change)
+    with pytest.raises(ConflictError, match="reserved"):
+        secret_store.delete_secret(team, "external")
+    secret_store.finish_template_secret(team, "test", commit=True)
+    assert _names(team) == ({"external"} if old_managed else {"old", "external"})
 
 
 def test_an_unmanaged_secret_is_never_deleted(env):
@@ -209,8 +236,8 @@ def test_an_unmanaged_secret_is_never_deleted(env):
     creds = template_import.resolve_source_credentials(
         team, "acme", access_key="AK", secret_key="RAW"
     )
-    template_import.release_replaced_secret(team, creds, carried)
-    assert _names(team) == {"shared-s3"}
+    _commit_credentials(team, creds, carried)
+    assert _names(team) == {"shared-s3", "s3-template-acme"}
 
 
 # --- lifetime inside a real import ------------------------------------------
@@ -363,7 +390,7 @@ def test_failed_fresh_import_leaves_no_orphan_secret(monkeypatch, env):
 
 @pytest.mark.parametrize("existing", [False, True])
 def test_metadata_write_failure_restores_prior_secret(env, existing):
-    team, _ = env
+    team, settings = env
     previous = {}
     if existing:
         secret_store.set_secret(team, "s3-template-acme", "original")
@@ -375,7 +402,17 @@ def test_metadata_write_failure_restores_prior_secret(env, existing):
         team, "acme", access_key="AK", secret_key="new", carried=previous
     )
     with pytest.raises(OSError, match="metadata write"):
-        with template_import._publishing_credentials(team, creds, previous):
+        with system_ops.publish_imported_template(
+            MagicMock(),
+            settings,
+            team,
+            "acme",
+            reload_db=False,
+            dump=None,
+            filestore=None,
+            metadata_only=True,
+            credentials=template_import._credential_change(creds, previous),
+        ):
             raise OSError("metadata write failed")
     if existing:
         assert secret_store.resolve_env_secrets(team, {"K": creds.secret_ref}) == {
