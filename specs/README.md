@@ -111,6 +111,7 @@ precursors).
 | [0088](0088-loopback-access-to-traefik-environments.md) | 2026-11-23 | Stable loopback ports for host-local agents alongside public Traefik environment URLs |
 | [0089](0089-production-wal-availability.md) | 2026-11-26 | Keep production available during archive storage outages while retaining WAL locally |
 | [0090](0090-http-default-transport.md) | 2026-12-16 | HTTP server by default, explicit stdio for client-managed processes |
+| [0091](0091-host-maintenance-schedule.md) | 2026-12-13 | Schedule host maintenance in the server console while retaining host cron and the shared lock |
 
 ## Design docs
 
