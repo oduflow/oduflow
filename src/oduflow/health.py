@@ -260,7 +260,9 @@ def _self_mount_verdict(client: Any, settings: Settings) -> tuple[str, str, str]
     if not in_container():
         return "off", "not running in a container", ""
     try:
-        me = find_own_container(client)
+        me = find_own_container(
+            client, mount_paths=(settings.base_data_dir, settings.etc_dir)
+        )
     except Exception as exc:  # noqa: BLE001 - diagnostics must not raise
         return "off", "cannot inspect own container", str(exc)[:200]
     if me is None:

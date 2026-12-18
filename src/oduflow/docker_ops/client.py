@@ -51,9 +51,55 @@ def _own_container_id() -> str:
     return ""
 
 
-def find_own_container(client: DockerClient) -> Container | None:
-    """The container this process runs in, or None when it cannot be identified."""
+def _mounts_paths(container: Container, paths: tuple[str, ...]) -> bool:
+    destinations = [
+        os.path.normpath(mount["Destination"])
+        for mount in container.attrs.get("Mounts") or []
+        if mount.get("Destination")
+    ]
+    return all(
+        any(
+            path == dest or path.startswith(dest.rstrip("/") + "/")
+            for dest in destinations
+        )
+        for path in paths
+    )
+
+
+def _resolve_namespace_member(
+    client: DockerClient, owner: Container, paths: tuple[str, ...]
+) -> Container | None:
+    """Resolve container: mode when /proc names the namespace owner's mounts."""
+    modes = {
+        f"container:{owner.id}",
+        f"container:{owner.short_id}",
+        f"container:{owner.name}",
+        f"container:/{owner.name}",
+    }
+    members = [
+        member
+        for member in client.containers.list(sparse=True)
+        if (member.attrs.get("HostConfig") or {}).get("NetworkMode") in modes
+        and _mounts_paths(member, paths)
+    ]
+    if not members:
+        return owner
+    if len(members) != 1 or _mounts_paths(owner, paths):
+        # Both the owner and a member can bind the same directories. Avoid
+        # attaching another container to a network if identity is ambiguous.
+        return None
+    try:
+        return client.containers.get(members[0].id)
+    except docker.errors.NotFound:
+        return None
+
+
+def find_own_container(
+    client: DockerClient, *, mount_paths: tuple[str, ...] = ()
+) -> Container | None:
+    """Identify this process, using its mounts to disambiguate a namespace owner."""
     seen: set[str] = set()
+    paths = tuple(os.path.normpath(path) for path in mount_paths if path)
     for name in (
         _own_container_id(),
         os.environ.get("HOSTNAME", ""),
@@ -63,9 +109,12 @@ def find_own_container(client: DockerClient) -> Container | None:
             continue
         seen.add(name)
         try:
-            return client.containers.get(name)
+            container = client.containers.get(name)
         except docker.errors.NotFound:
             continue
+        if paths:
+            return _resolve_namespace_member(client, container, paths)
+        return container
     return None
 
 

@@ -475,6 +475,45 @@ class TestSelfMountCheck:
         assert result["status"] == "off"
         assert "not verified" in result["detail"]
 
+    @pytest.mark.parametrize("both_mount_paths", [False, True])
+    def test_identifies_member_when_mountinfo_names_the_namespace_owner(
+        self, settings, both_mount_paths
+    ):
+        owner_id = "a" * 64
+        member_id = "b" * 64
+        owner = MagicMock(id=owner_id, short_id=owner_id[:12])
+        owner.name = "project-sidecar-1"
+        owner.attrs = {"Mounts": None}
+        member = MagicMock(id=member_id)
+        member.attrs = {
+            "HostConfig": {"NetworkMode": f"container:{owner_id}"},
+            "Mounts": [
+                _same_path_bind(settings.base_data_dir),
+                _same_path_bind(settings.etc_dir),
+            ],
+        }
+        if both_mount_paths:
+            owner.attrs["Mounts"] = member.attrs["Mounts"]
+        unrelated = MagicMock(id="c" * 64)
+        unrelated.attrs = {
+            "HostConfig": member.attrs["HostConfig"],
+            "Mounts": [_same_path_bind(settings.etc_dir)],
+        }
+        client = MagicMock()
+        client.containers.get.side_effect = {
+            owner_id: owner,
+            member_id: member,
+        }.__getitem__
+        client.containers.list.return_value = [owner, unrelated, member]
+        with patch.object(docker_client, "_own_container_id", return_value=owner_id):
+            result = health._check_self_mounts(client, settings)
+        if both_mount_paths:
+            assert result["status"] == "off"
+            client.containers.get.assert_called_once_with(owner_id)
+        else:
+            assert result["status"] == "ok"
+            client.containers.get.assert_called_with(member_id)
+
     def test_off_when_inspecting_own_container_raises(self, settings):
         client = MagicMock()
         client.containers.get.side_effect = RuntimeError("daemon gone")

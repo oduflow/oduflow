@@ -662,7 +662,10 @@ On a native Linux installation with a local Docker bridge, Traefik reaches the
 Oduflow HTTP backend at the IPv4 gateway of `oduflow-net`. At startup the HTTP server
 reconciles tagged `iptables` INPUT rules scoped to the shared bridge, that
 gateway address and the backend TCP port. It also covers HTTP ports explicitly
-configured as host-local targets under `[route.*]`. The rules are restored at
+configured under `[route.*]` that use the shared gateway, including plain HTTP
+loopback targets rewritten to that gateway. An explicit `host.docker.internal`
+uses the address configured by Docker and follows the operator's firewall
+policy. The rules are restored at
 boot when Oduflow starts as a service. If `iptables` is unavailable or rejects
 the update, Oduflow logs a warning.
 

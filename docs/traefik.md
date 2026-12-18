@@ -195,7 +195,10 @@ Notes:
   A native Linux install with a local Docker bridge uses the `oduflow-net`
   gateway. Other layouts use `host.docker.internal`. The backend on port 3000
   in `http://127.0.0.1:3000` must listen on the selected gateway address or all
-  host interfaces. Use the real IP/hostname for anything off the host.
+  host interfaces. An explicit `http://host.docker.internal:3000` keeps Docker's
+  host-gateway address. Use that address for a backend that listens only on
+  `docker0`, and allow access to it through the host firewall as needed.
+  Use the real IP/hostname for anything off the host.
   An `https://localhost` upstream is **not** rewritten
   (that would break backend TLS certificate verification) — for a TLS backend on
   the host, use its real hostname or a drop-in dynamic file with a
@@ -203,11 +206,13 @@ Notes:
 - `url` must be `http://…` or `https://…`; `host` must be a plain hostname (no
   path) and unique across all routes and team hostnames.
 - The HTTP server regenerates the routes and reconciles host firewall rules
-  on startup. Standalone `oduflow stack apply` and `--transport stdio` leave
-  the generated file and firewall rules intact. On a fresh deployment they
-  provision Traefik and generate only the configured `[route.*]` routes.
-  Until the HTTP server starts, local targets use `host.docker.internal` and
-  require an existing host firewall policy that permits access.
+  on startup. Standalone `oduflow stack apply` and `--transport stdio` provision
+  Traefik and refresh configured `[route.*]` routes on static-only deployments.
+  These routes use `host.docker.internal` for host loopback targets and rely
+  on the operator's firewall policy. If the generated file already contains
+  HTTP dashboard routes, the commands preserve both the file and the existing
+  proxy settings. Apply changes to TLS or ACME, or restore a missing Traefik
+  container for that file, by starting Oduflow in HTTP mode.
 
 ### 2. Drop-in Traefik dynamic files
 

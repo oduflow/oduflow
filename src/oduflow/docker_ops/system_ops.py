@@ -557,7 +557,7 @@ def _resolve_upstream_url(url: str, host_gateway: str = _DOCKER_HOST_GATEWAY) ->
     file with a ``serversTransport``. Non-loopback upstreams pass through.
     """
     return re.sub(
-        r"^http://(127\.0\.0\.1|localhost|host\.docker\.internal)(?=[:/]|$)",
+        r"^http://(127\.0\.0\.1|localhost)(?=[:/]|$)",
         f"http://{host_gateway}",
         url,
     )
@@ -565,7 +565,9 @@ def _resolve_upstream_url(url: str, host_gateway: str = _DOCKER_HOST_GATEWAY) ->
 
 def _own_traefik_upstream(client: DockerClient, settings: Settings) -> str:
     """Reach a containerized Oduflow over Docker DNS on the shared bridge."""
-    container = find_own_container(client)
+    container = find_own_container(
+        client, mount_paths=(settings.base_data_dir, settings.etc_dir)
+    )
     if container is None:
         logger.warning(
             "Cannot identify the Oduflow container for direct Traefik routing; "
@@ -575,11 +577,14 @@ def _own_traefik_upstream(client: DockerClient, settings: Settings) -> str:
         return _DOCKER_HOST_GATEWAY
     name = container.name
     host_config = container.attrs.get("HostConfig") or {}
+    network_mode = host_config.get("NetworkMode") or ""
     if (
         not isinstance(name, str)
         or not name
-        or host_config.get("NetworkMode") == "host"
+        or network_mode == "host"
+        or network_mode.startswith("container:")
     ):
+        # A container sharing a network namespace cannot join another network.
         return _DOCKER_HOST_GATEWAY
 
     networks = container.attrs.get("NetworkSettings", {}).get("Networks") or {}
@@ -663,7 +668,7 @@ def _write_traefik_dynamic_config(
     upstream_host: str | None = _DOCKER_HOST_GATEWAY,
     host_gateway: str = _DOCKER_HOST_GATEWAY,
 ) -> None:
-    """Render the HTTP server's routes or seed only static routes without one."""
+    """Render the HTTP server's routes or only static routes without one."""
     routers: dict[str, Any] = {}
     services: dict[str, Any] = {}
     if upstream_host is not None:
@@ -709,9 +714,6 @@ def _write_traefik_dynamic_config(
             }
         }
 
-    if not routers:
-        return
-
     config = {"http": {"routers": routers, "services": services}}
 
     # Written to a ``.yml`` file: Traefik's file provider only accepts
@@ -720,43 +722,86 @@ def _write_traefik_dynamic_config(
     parent = os.path.dirname(config_path)
     if parent:
         os.makedirs(parent, exist_ok=True)
-    # Traefik watches the directory. Publish a complete file and let a racing
-    # HTTP server win even if it starts during a standalone Stack apply.
+    # Traefik watches the directory. Publish a complete file in one operation
+    # while the caller holds the lock shared by HTTP startup and standalone CLI.
     temporary = pathlib.Path(f"{config_path}.{uuid.uuid4().hex}.tmp")
     try:
-        with temporary.open("x") as f:
+        with temporary.open("x", encoding="utf-8") as f:
             json.dump(config, f, indent=2)
-        if upstream_host is None:
-            try:
-                os.link(temporary, config_path)
-            except FileExistsError:
-                return
-        else:
-            os.replace(temporary, config_path)
+        os.replace(temporary, config_path)
     finally:
         temporary.unlink(missing_ok=True)
     logger.info("Traefik dynamic config written to %s", config_path)
 
 
+def _can_refresh_static_traefik_config(config_path: str) -> bool:
+    """Standalone CLI can own a fresh file or one generated for static routes."""
+    try:
+        with open(config_path, encoding="utf-8") as f:
+            config = json.load(f)
+    except FileNotFoundError:
+        return True
+    except ValueError:
+        return False
+
+    if not isinstance(config, dict) or set(config) != {"http"}:
+        return False
+    config = config["http"]
+    if not isinstance(config, dict) or set(config) != {"routers", "services"}:
+        return False
+    routers, services = config["routers"], config["services"]
+    return (
+        isinstance(routers, dict)
+        and isinstance(services, dict)
+        and routers.keys() == services.keys()
+        and all(name.startswith("oduflow-route-") for name in routers)
+    )
+
+
 def _ensure_traefik(
     client: DockerClient, settings: Settings, *, serving_http: bool = True
 ) -> None:
-    # Only the HTTP server can identify its own upstream and reconcile host
-    # firewall rules (including clearing them after a switch to port mode).
-    upstream_host = None
-    host_gateway = _DOCKER_HOST_GATEWAY
-    if serving_http:
-        upstream_host, host_gateway = _traefik_upstream_hosts(client, settings)
     if settings.routing_mode != "traefik":
+        if serving_http:
+            # Clear managed host rules after a switch to port mode.
+            _traefik_upstream_hosts(client, settings)
+        return
+
+    dynamic_dir = pathlib.Path(settings.etc_dir) / "traefik-dynamic"
+    dynamic_dir.mkdir(parents=True, exist_ok=True)
+    # Serialize the ownership check, route publication and container drift check
+    # across processes. The lock is in the same shared directory as the config.
+    with (dynamic_dir / ".oduflow.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        _reconcile_traefik(client, settings, dynamic_dir, serving_http=serving_http)
+
+
+def _reconcile_traefik(
+    client: DockerClient,
+    settings: Settings,
+    dynamic_dir: pathlib.Path,
+    *,
+    serving_http: bool,
+) -> None:
+    config_path = str(dynamic_dir / "oduflow.yml")
+    if not serving_http and not _can_refresh_static_traefik_config(config_path):
+        # Keep the HTTP server's route file and Traefik command in sync. A
+        # standalone run may start that same container, but cannot recreate it
+        # with new entrypoints, TLS or forwarded-header settings.
+        try:
+            existing = client.containers.get(settings.traefik_container)
+        except docker.errors.NotFound:
+            logger.warning(
+                "Traefik is missing while the HTTP route file exists. "
+                "Start Oduflow in HTTP mode to recreate Traefik."
+            )
+        else:
+            if existing.status != "running":
+                existing.start()
         return
 
     system_labels = {settings.managed_label: "true", settings.system_label: "true"}
-
-    # Only a deployment with a declared resolver has a certificate store to
-    # persist: without acme_email nothing can issue, so no volume is needed.
-    # An existing store is deliberately never removed here — disabling ACME
-    # just stops mounting it, keeping issued certificates and the account key
-    # for a later re-enable.
+    # Keep the certificate store when the resolver is disabled.
     if settings.acme_enabled:
         try:
             client.volumes.get(settings.traefik_acme_volume)
@@ -764,25 +809,16 @@ def _ensure_traefik(
             client.volumes.create(settings.traefik_acme_volume, labels=system_labels)
             logger.info("Created volume %s", settings.traefik_acme_volume)
 
-    # Host path for the dynamic config, bind-mounted into the container below.
-    # Use the config dir (``[storage].etc_dir``, default: the loaded
-    # oduflow.toml's directory) so it works without root on macOS and the
-    # operator can place it where the Docker daemon sees it — same placement
-    # as postgresql.conf. We mount a
-    # whole directory (not a single file) so operators can drop their own
-    # ``*.yml`` dynamic-config files alongside Oduflow's generated ``oduflow.yml``
-    # (Traefik watches the directory); Oduflow only ever writes/overwrites
-    # ``oduflow.yml`` and never touches the operator's files.
-    traefik_dynamic_dir = os.path.join(settings.etc_dir, "traefik-dynamic")
-    os.makedirs(traefik_dynamic_dir, exist_ok=True)
-    config_path = os.path.join(traefik_dynamic_dir, "oduflow.yml")
-    if serving_http or not os.path.exists(config_path):
+    if serving_http:
+        upstream_host, host_gateway = _traefik_upstream_hosts(client, settings)
         _write_traefik_dynamic_config(
             settings,
             config_path,
             upstream_host=upstream_host,
             host_gateway=host_gateway,
         )
+    else:
+        _write_traefik_dynamic_config(settings, config_path, upstream_host=None)
 
     try:
         t = client.containers.get(settings.traefik_container)
@@ -849,7 +885,7 @@ def _ensure_traefik(
 
     volumes = {
         "/var/run/docker.sock": {"bind": "/var/run/docker.sock", "mode": "ro"},
-        traefik_dynamic_dir: {"bind": "/etc/traefik/dynamic", "mode": "ro"},
+        str(dynamic_dir): {"bind": "/etc/traefik/dynamic", "mode": "ro"},
     }
     command = [
         "--log.level=INFO",

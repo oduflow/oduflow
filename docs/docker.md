@@ -189,6 +189,12 @@ in [Traefik routing](traefik.md#setup). Use the same Compose file with the
 public entrypoints and reaches the Oduflow container by its Docker DNS name
 on `oduflow-net`. Leave the service attached to this network.
 
+With host networking or a shared namespace configured through
+`network_mode: service:<name>`, Traefik reaches the backend through
+`host.docker.internal`. Make the backend port reachable through that host
+address. In a shared namespace, port bindings belong to the service that
+owns the namespace.
+
 On an existing Compose installation, apply the edited file with
 `docker compose up -d` to recreate the Oduflow container and remove the old
 binding. For `docker run`, recreate the container with its original mounts
