@@ -19,7 +19,11 @@ from oduflow.chunkstore.format import (
     encode_chunk,
     ensure_config,
 )
-from oduflow.chunkstore.prune import parse_keep, select_revisions_to_keep
+from oduflow.chunkstore.prune import (
+    _COLLECTION_MIN_AGE,
+    parse_keep,
+    select_revisions_to_keep,
+)
 from oduflow.chunkstore.storage import CountingStorage, LocalStorage
 
 # Small chunk parameters so tests work on kilobytes, not megabytes.
@@ -815,6 +819,62 @@ class TestPruneKeepRevisions:
         # The healthy latest revision still restores.
         dst = tmp_path / "dst"
         chunkstore.restore(storage, "erp", 3, str(dst))
+
+    def test_retired_corrupt_revision_does_not_wedge_the_sweep(
+        self, small_config_storage, tmp_path
+    ):
+        """The sweep scanned every revision and stopped at a corrupt one even
+        after the manifests had retired it. Once a collection matured, every
+        later prune skipped collection and storage grew without limit."""
+        rng = random.Random(29)
+        storage = small_config_storage
+        src = tmp_path / "src"
+
+        def backup() -> None:
+            _make_tree(str(src), {"a.bin": rng.randbytes(20_000)})
+            chunkstore.backup(str(src), storage, "erp")
+
+        for _ in range(4):
+            backup()
+        storage.put("snapshots/erp/2", b"\x00garbage not json")
+
+        now = datetime.datetime.now(datetime.timezone.utc)
+        first = chunkstore.prune(storage, keep_revisions={"erp": {3}}, now=now)
+        assert first.collections_written == 1
+        assert list_revisions(storage, "erp") == [2, 3, 4]
+
+        # The producer moves past the collection, which then matures.
+        backup()
+        later = now + _COLLECTION_MIN_AGE + datetime.timedelta(minutes=1)
+        second = chunkstore.prune(storage, keep_revisions={"erp": {5}}, now=later)
+
+        assert second.collections_deleted == 1
+        assert second.deleted_revisions == ["erp/3", "erp/4"]
+        # The corrupt file is still never deleted blindly.
+        assert list_revisions(storage, "erp") == [2, 5]
+        chunkstore.restore(storage, "erp", 5, str(tmp_path / "dst"))
+
+    def test_kept_corrupt_revision_still_blocks_the_sweep(
+        self, small_config_storage, tmp_path
+    ):
+        rng = random.Random(31)
+        storage = small_config_storage
+        src = tmp_path / "src"
+        for _ in range(3):
+            _make_tree(str(src), {"a.bin": rng.randbytes(20_000)})
+            chunkstore.backup(str(src), storage, "erp")
+        now = datetime.datetime.now(datetime.timezone.utc)
+        chunkstore.prune(storage, keep_revisions={"erp": {2}}, now=now)
+        _make_tree(str(src), {"a.bin": rng.randbytes(20_000)})
+        chunkstore.backup(str(src), storage, "erp")
+        storage.put("snapshots/erp/2", b"\x00garbage not json")
+
+        later = now + _COLLECTION_MIN_AGE + datetime.timedelta(minutes=1)
+        result = chunkstore.prune(storage, keep_revisions={"erp": {2}}, now=later)
+
+        # A surviving manifest may still need revision 2's chunks.
+        assert result.collections_deleted == 0
+        assert result.deleted_chunks == 0
 
     def test_prune_requires_a_policy(self, small_config_storage):
         with pytest.raises(ValueError, match="keep"):

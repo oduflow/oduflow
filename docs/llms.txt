@@ -123,11 +123,10 @@ oduflow reload-template default --source /backups/prod-latest/
 ### Start the MCP server
 
 ```bash
-oduflow --transport http
-# or: oduflow -t http
+oduflow
 ```
 
-For HTTP mode, the server starts on `http://0.0.0.0:8000`. MCP endpoint: `http://<host>:8000/mcp`; send `Authorization: Bearer <auth_token>` using the value from `oduflow.toml`. The Web Dashboard is at `http://<host>:8000/`; sign in as `admin` with `ui_password`.
+For a local MCP client that launches its own process, use `oduflow --transport stdio`. By default the HTTP server listens on `http://0.0.0.0:8000`. MCP endpoint: `http://<host>:8000/mcp`; send `Authorization: Bearer <auth_token>` using the value from `oduflow.toml`. The Web Dashboard is at `http://<host>:8000/`; sign in as `admin` with `ui_password`.
 
 ## MCP Client Configuration
 

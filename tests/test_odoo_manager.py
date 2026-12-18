@@ -3569,7 +3569,9 @@ class TestDeleteEnvironment:
         mock_docker_client.containers.get.return_value = container
 
         with (
-            patch("oduflow.docker_ops.env_ops.env_share.remove") as remove_share,
+            patch(
+                "oduflow.docker_ops.env_ops.env_share.remove", return_value=None
+            ) as remove_share,
             patch.object(env_ops, "_forget_agent_environment") as forget_agent,
         ):
             env_ops.delete_environment(
@@ -3597,6 +3599,48 @@ class TestDeleteEnvironment:
                 TEST_TEAM.port_registry_path, "feature/payments"
             )
             remove_share.assert_called_once_with(TEST_TEAM, "feature/payments")
+
+    @patch("oduflow.docker_ops.env_ops._drop_pg_role")
+    @patch(
+        "oduflow.docker_ops.env_ops.load_credentials",
+        return_value={"pg_user": "u_1_feature-payments", "pg_password": "test-pw"},
+    )
+    @patch("oduflow.docker_ops.env_ops.release_port")
+    @patch("oduflow.docker_ops.env_ops._exec_sql")
+    @patch("oduflow.docker_ops.env_ops.shutil.rmtree")
+    @patch(
+        "oduflow.docker_ops.env_ops.os.path.exists",
+        side_effect=lambda p: os.fspath(p).endswith("/feature-payments"),
+    )
+    def test_delete_reports_a_failed_access_revoke(
+        self,
+        mock_exists,
+        mock_rmtree,
+        mock_sql,
+        mock_release,
+        mock_load_creds,
+        mock_drop_role,
+        mock_docker_client,
+    ):
+        """A registry failure leaves the environment intact for a retry."""
+        container = MagicMock()
+        container.labels = {"oduflow.team": "1"}
+        mock_docker_client.containers.get.return_value = container
+        denied = PermissionError(13, "Permission denied")
+
+        with (
+            patch("oduflow.docker_ops.env_ops.env_share.revoke", side_effect=denied),
+            patch("oduflow.docker_ops.env_ops.env_tokens.revoke", side_effect=denied),
+        ):
+            with pytest.raises(FlowError) as error:
+                env_ops.delete_environment(TEST_SETTINGS, TEST_TEAM, "feature/payments")
+
+        container.remove.assert_not_called()
+        mock_rmtree.assert_not_called()
+        assert "share link of 'feature/payments'" in str(error.value)
+        assert "MCP token of 'feature/payments'" in str(error.value)
+        env_ops.delete_environment(TEST_SETTINGS, TEST_TEAM, "feature/payments")
+        container.remove.assert_called_once()
 
     @patch("oduflow.docker_ops.env_ops.release_port")
     @patch("oduflow.docker_ops.env_ops._exec_sql")

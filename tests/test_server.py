@@ -112,13 +112,23 @@ def test_setup_repo_auth_reports_only_confirmed_access(
 
 
 class TestCLIInitDestroy:
-    def test_cli_transport_short_flag_starts_http(self, tmp_path, monkeypatch):
+    @pytest.mark.parametrize(
+        ("flags", "expected"),
+        [
+            ([], "http"),
+            (["--transport", "http"], "http"),
+            (["-t", "http"], "http"),
+            (["--transport", "stdio"], "stdio"),
+            (["-t", "stdio"], "stdio"),
+        ],
+    )
+    def test_cli_server_transport(self, tmp_path, monkeypatch, flags, expected):
         from oduflow import server
 
-        monkeypatch.setattr(server.settings_module, "TRANSPORT", "stdio")
+        monkeypatch.setattr(server.settings_module, "TRANSPORT", "unset")
         settings = replace(TEST_SETTINGS, base_data_dir=str(tmp_path))
         with (
-            patch.object(sys, "argv", ["oduflow", "--no-telemetry", "-t", "http"]),
+            patch.object(sys, "argv", ["oduflow", "--no-telemetry", *flags]),
             patch.object(server, "find_toml"),
             patch.object(server, "_get_settings", return_value=settings),
             patch("oduflow.docker_ops.client.wait_for_docker") as mock_wait_for_docker,
@@ -132,10 +142,13 @@ class TestCLIInitDestroy:
         ):
             server._run_cli()
 
-        mock_stdio.assert_not_called()
-        mock_http.assert_called_once_with()
+        selected, other = (
+            (mock_http, mock_stdio) if expected == "http" else (mock_stdio, mock_http)
+        )
+        selected.assert_called_once_with()
+        other.assert_not_called()
         mock_wait_for_docker.assert_called_once_with()
-        assert server.settings_module.TRANSPORT == "http"
+        assert server.settings_module.TRANSPORT == expected
 
     @patch("oduflow.docker_ops.system_ops.destroy_system")
     def test_cli_destroy(self, mock_destroy):
@@ -960,6 +973,164 @@ class TestShareEnvironment:
     def test_requires_http(self):
         with pytest.raises(ToolError, match="team HTTP MCP endpoint"):
             _call_tool("share_environment", env_name="demo")
+
+    @staticmethod
+    def _request() -> Request:
+        return Request(
+            {
+                "type": "http",
+                "scheme": "http",
+                "path": "/mcp",
+                "headers": [(b"host", b"dashboard:8000")],
+            }
+        )
+
+    def test_existing_link_is_served_while_the_environment_is_busy(self, tmp_path):
+        """Handing back a link writes nothing, so a long operation cannot block
+        it: the agent that asked for the link during a test run gets it."""
+        from oduflow import env_share, server
+
+        team = replace(TEST_TEAM, data_dir=str(tmp_path))
+        secret = env_share.create_or_get(team, "demo")
+        server._locks.acquire_env("demo", team.team_id, operation="run_odoo_tests")
+        try:
+            with (
+                patch.object(server, "_resolve_team", return_value=team),
+                patch.object(server, "get_http_request", return_value=self._request()),
+                patch.object(server.env_ops, "require_environment") as require,
+            ):
+                result = _call_tool("share_environment", env_name="demo")
+        finally:
+            server._locks.release_env("demo")
+        require.assert_called_once_with(TEST_SETTINGS, team, "demo")
+        assert result == {"url": f"http://dashboard:8000/env/demo?key={secret}"}
+
+    def test_first_link_is_refused_while_the_environment_is_busy(self, tmp_path):
+        """Minting one writes, so it stays behind the lock: a concurrent
+        delete_environment drops the record a lock-free write would re-add."""
+        from oduflow import env_share, server
+
+        team = replace(TEST_TEAM, data_dir=str(tmp_path))
+        server._locks.acquire_env("demo", team.team_id, operation="run_odoo_tests")
+        try:
+            with (
+                patch.object(server, "_resolve_team", return_value=team),
+                patch.object(server, "get_http_request", return_value=self._request()),
+                patch.object(server.env_ops, "require_environment"),
+                pytest.raises(ToolError, match="run_odoo_tests.*is in progress"),
+            ):
+                _call_tool("share_environment", env_name="demo")
+        finally:
+            server._locks.release_env("demo")
+        assert env_share.get(team, "demo") is None
+
+    @pytest.mark.parametrize(
+        ("holder", "message"),
+        [
+            # recreate_environment holds the lock while the container is gone;
+            # the share record survives it. "Busy" is the honest answer —
+            # "does not exist" invites creating the environment a second time.
+            ("recreate_environment", "is in progress"),
+            (None, "does not exist"),
+        ],
+    )
+    def test_share_record_whose_container_is_missing(self, tmp_path, holder, message):
+        from oduflow import env_share, server
+        from oduflow.errors import NotFoundError
+
+        team = replace(TEST_TEAM, data_dir=str(tmp_path))
+        secret = env_share.create_or_get(team, "demo")
+        if holder:
+            server._locks.acquire_env("demo", team.team_id, operation=holder)
+        try:
+            with (
+                patch.object(server, "_resolve_team", return_value=team),
+                patch.object(server, "get_http_request", return_value=self._request()),
+                patch.object(
+                    server.env_ops,
+                    "require_environment",
+                    side_effect=NotFoundError("Environment 'demo' does not exist."),
+                ),
+                pytest.raises(ToolError, match=message),
+            ):
+                _call_tool("share_environment", env_name="demo")
+        finally:
+            if holder:
+                server._locks.release_env("demo")
+        assert env_share.get(team, "demo")["secret"] == secret
+
+    def test_rejects_a_production_that_has_a_share_record(self, tmp_path):
+        """The production guard runs before the record is read, so a leftover
+        record cannot hand out a dev link into the production namespace."""
+        from oduflow import env_share, server
+
+        team = replace(TEST_TEAM, data_dir=str(tmp_path))
+        env_share.create_or_get(team, "prod-shop")
+        with (
+            patch.object(server, "_resolve_team", return_value=team),
+            patch.object(server, "get_http_request", return_value=self._request()),
+            patch.object(server.env_ops, "require_environment") as require,
+            pytest.raises(ToolError, match="is a production environment"),
+        ):
+            _call_tool("share_environment", env_name="prod-shop")
+        require.assert_not_called()
+
+    def test_link_regenerated_during_the_existence_check_is_the_one_returned(
+        self, tmp_path
+    ):
+        """The secret is read after the Docker lookup, so an operator's
+        Regenerate that lands meanwhile is not answered with the dead link."""
+        from oduflow import env_share, server
+
+        team = replace(TEST_TEAM, data_dir=str(tmp_path))
+        stale = env_share.create_or_get(team, "demo")
+        with (
+            patch.object(server, "_resolve_team", return_value=team),
+            patch.object(server, "get_http_request", return_value=self._request()),
+            patch.object(
+                server.env_ops,
+                "require_environment",
+                side_effect=lambda *_: env_share.rotate(team, "demo") and None,
+            ),
+        ):
+            result = _call_tool("share_environment", env_name="demo")
+        fresh = env_share.get(team, "demo")["secret"]
+        assert fresh != stale
+        assert result == {"url": f"http://dashboard:8000/env/demo?key={fresh}"}
+
+    def test_rejects_an_empty_name(self, tmp_path):
+        from oduflow import activity, server
+
+        team = replace(TEST_TEAM, data_dir=str(tmp_path))
+        with (
+            patch.object(server, "_resolve_team", return_value=team),
+            patch.object(server, "get_http_request", return_value=self._request()),
+            patch.object(server.env_ops, "require_environment") as require,
+            pytest.raises(ToolError, match="env_name is required"),
+        ):
+            _call_tool("share_environment", env_name="")
+        require.assert_not_called()
+        assert activity.get_all(team) == {}
+        assert server._locks.active_operations() == []
+
+    def test_releases_the_environment_lock(self, tmp_path):
+        from oduflow import server
+        from oduflow.errors import NotFoundError
+
+        team = replace(TEST_TEAM, data_dir=str(tmp_path))
+        with (
+            patch.object(server, "_resolve_team", return_value=team),
+            patch.object(server, "get_http_request", return_value=self._request()),
+            patch.object(server.env_ops, "require_environment") as require,
+        ):
+            _call_tool("share_environment", env_name="demo")
+            assert server._locks.active_operations() == []
+            # The record now exists but the container does not, so this call
+            # takes the lock too and fails inside it.
+            require.side_effect = NotFoundError("missing")
+            with pytest.raises(ToolError, match="missing"):
+                _call_tool("share_environment", env_name="demo")
+        assert server._locks.active_operations() == []
 
 
 class TestListEnvironmentsTool:
@@ -2229,6 +2400,7 @@ class TestConnectLinkTool:
                 "oduflow.docker_ops.env_ops.get_env_base_url", return_value=self._BASE
             ),
             patch("oduflow.docker_ops.odoo_ops.connect_as_user") as mint,
+            patch("oduflow.server.env_tokens.get", return_value="test-identity"),
         ):
             self.mint = mint
             yield
@@ -2265,6 +2437,7 @@ class TestConnectLinkTool:
             user="jane@acme.com",
             login="jane@acme.com",
             uid=7,
+            env_token="test-identity",
         )
         assert connect_tokens.peek_link(token, "other.dev.example.com") is None
         # A link nobody opens must leave no live Odoo session behind.
@@ -2277,6 +2450,15 @@ class TestConnectLinkTool:
             pytest.raises(ToolError, match="non-negative"),
         ):
             _get_tool_fn("connect_link")(env_name="feature", **{arg: -1})
+        wake.assert_not_called()
+
+    def test_missing_identity_refuses_link_before_wake(self):
+        with (
+            patch("oduflow.server.env_tokens.get", return_value=None),
+            patch("oduflow.server._wake_for_work") as wake,
+            pytest.raises(ToolError, match="stored MCP token"),
+        ):
+            _get_tool_fn("connect_link")(env_name="feature")
         wake.assert_not_called()
 
     def test_result_is_structured_for_programs(self):

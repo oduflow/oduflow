@@ -109,6 +109,19 @@ def test_share_link_keeps_the_scheme_the_client_used(app, proto, origin):
     assert resp.json()["result"]["url"].startswith(f"{origin}/env/{_ENV}?key=")
 
 
+@pytest.mark.parametrize("suffix", ["", "/rotate"])
+def test_share_cannot_be_issued_during_deletion(settings, suffix, monkeypatch):
+    locks = LockManager()
+    app = Starlette()
+    web_ui.mount_web_ui(app, lambda: settings, locks)
+    monkeypatch.setattr(web_ui.env_ops, "require_environment", lambda *_: None)
+    client = _operator(app)
+    with locks.env_lock(_ENV, "1", operation="delete_environment"):
+        response = client.post(f"/api/environments/{_ENV}/share{suffix}")
+        assert response.status_code == 409
+        assert env_share.get(settings.teams["1"], _ENV) is None
+
+
 def test_share_status_round_trip(app):
     client = _operator(app)
     assert client.get(f"/api/environments/{_ENV}/share").json()["result"] == {
@@ -228,6 +241,35 @@ def test_destructive_actions_on_the_shared_environment_are_denied(app):
     assert client.post("/api/cleanup", json={"force": True}).status_code == 403
     for action in ("delete", "recreate", "update", "protect", "save-as-template"):
         resp = client.post(f"/api/environments/{_ENV}/{action}")
+        assert resp.status_code == 403, action
+
+
+def test_license_banner_is_shown_without_the_holders_details(app, monkeypatch):
+    from oduflow.licensing import TYPE_BUSINESS, LicenseInfo
+
+    info = LicenseInfo(
+        type=TYPE_BUSINESS,
+        name="Acme Corp",
+        email="billing@acme.example",
+        plan="annual",
+        expires="2999-01-01T00:00:00+00:00",
+    )
+    monkeypatch.setattr(web_ui, "get_license_info", lambda etc_dir: info)
+
+    visitor = _visitor(app, _share_url(app))
+    # The banner itself: the same label and state the operator sees.
+    assert visitor.get("/api/license").json() == {
+        "ok": True,
+        "license": {"type": TYPE_BUSINESS, "label": info.label, "status": "active"},
+    }
+    # The operator still gets the full record behind the license dialog.
+    assert _operator(app).get("/api/license").json()["license"] == info.to_dict()
+
+
+def test_a_share_link_cannot_manage_the_license(app):
+    client = _visitor(app, _share_url(app))
+    for action in ("activate", "refresh", "checkout"):
+        resp = client.post(f"/api/license/{action}", json={"key": "x"})
         assert resp.status_code == 403, action
 
 
@@ -470,12 +512,12 @@ def test_shared_links_remain_scoped_without_otp_after_enrollment_and_reset(
     # Both an existing guest session and a newly opened link stay usable.
     for visitor in (existing, _visitor(app, url)):
         assert visitor.get(f"/env/{_ENV}").status_code == 200
-        assert visitor.get("/api/license").status_code == 403
+        assert visitor.get("/api/stats").status_code == 403
         assert visitor.get(f"/api/environments/{_ENV}/share").status_code == 403
         assert web_ui._AUTH_COOKIE not in visitor.cookies
     ui_totp.reset(settings, team)
     assert existing.get(f"/env/{_ENV}").status_code == 200
-    assert existing.get("/api/license").status_code == 403
+    assert existing.get("/api/stats").status_code == 403
 
 
 def test_share_session_ignores_container_selector_and_bounds_logs(app, monkeypatch):

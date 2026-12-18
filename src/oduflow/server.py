@@ -1553,6 +1553,12 @@ def save_as_template(
         reset_env_changes: If True, discard other environments' filestore deltas (destructive). Default False (preserve).
         overwrite: If True, allow re-baselining an existing template. Default False (refuse if the template already exists).
     """
+    # Publishing dumps the source's database and filestore, and under a name
+    # such as "prod/shop" that source is the production itself. This tool takes
+    # the team lock rather than with_env_lock, so it does not inherit the
+    # namespace check from there, and outside HTTP no access middleware runs.
+    # save_production_as_template is the production-side way to do this.
+    _reject_prod_env(env_name)
     settings = _get_settings()
     team = _resolve_team(ctx)
     result = system_ops.publish_env_as_template(
@@ -1843,14 +1849,8 @@ def import_template(
         without_filestore=without_filestore,
         overwrite=overwrite,
         refresh=refresh,
-        lock=lambda: (
-            # Wait for running environment operations rather than discarding
-            # a fully staged download.
-            _locks.team_lock_blocking(
-                team.team_id, ATTACH_SWAP_LOCK_TIMEOUT, operation="import_template"
-            )
-            if overwrite or refresh
-            else contextlib.nullcontext()
+        lock=lambda: _locks.team_lock_blocking(
+            team.team_id, ATTACH_SWAP_LOCK_TIMEOUT, operation="import_template"
         ),
         s3_endpoint=s3_endpoint,
         s3_access_key=s3_access_key,
@@ -2696,7 +2696,6 @@ def update_environment(
 
 @mcp.tool()
 @handle_errors
-@with_env_lock
 def share_environment(env_name: str, ctx: Context | None = None) -> dict[str, str]:
     """Get or create the scoped dashboard share URL for an existing team environment.
 
@@ -2704,6 +2703,16 @@ def share_environment(env_name: str, ctx: Context | None = None) -> dict[str, st
     same link until an operator regenerates or revokes it in the dashboard. After
     a revoke, the next call creates a new link.
     """
+    # Deliberately not @with_env_lock, so the two guards it applies to every
+    # environment tool are applied here by hand. Handing back a link that
+    # already exists writes nothing, so it keeps working while a long operation
+    # (a test run, a module upgrade) holds the environment lock — the
+    # dashboard's Share UI reads it lock-free too. Minting a link does take the
+    # lock: it would otherwise race delete_environment, which removes the share
+    # record, and leave a live link for a name a later environment can reuse.
+    if not env_name:
+        raise ToolError("env_name is required")
+    _reject_prod_env(env_name)
     settings = _get_settings()
     team = _resolve_team(ctx)
     try:
@@ -2713,8 +2722,30 @@ def share_environment(env_name: str, ctx: Context | None = None) -> dict[str, st
             "Sharing requires the dashboard. Call this tool on the team HTTP MCP endpoint."
         ) from exc
     base = env_share.dashboard_base_url(settings, team, request)
-    env_ops.require_environment(settings, team, env_name)
-    secret = env_share.create_or_get(team, env_name)
+    if env_share.get(team, env_name):
+        try:
+            env_ops.require_environment(settings, team, env_name)
+        except NotFoundError:
+            # recreate_environment holds the lock while the container is gone,
+            # but the share record survives it. Fall through to the locked path
+            # so the caller is told the environment is busy instead of that it
+            # does not exist — "does not exist" invites creating it again.
+            pass
+        else:
+            # Read the secret after the existence check, as the locked path
+            # does: an operator who regenerates or revokes the link during the
+            # Docker lookup must not have the old secret handed back.
+            record = env_share.get(team, env_name)
+            if record:
+                existing: str = record["secret"]
+                return {"url": env_share.share_url(base, env_name, _secret(existing))}
+    with _locks.env_lock(env_name, team.team_id, operation="share_environment"):
+        try:
+            activity.touch(team, env_name)
+        except Exception:
+            pass  # activity tracking is best-effort
+        env_ops.require_environment(settings, team, env_name)
+        secret = env_share.create_or_get(team, env_name)
     return {"url": env_share.share_url(base, env_name, _secret(secret))}
 
 
@@ -4470,6 +4501,11 @@ def connect_link(
     # from the container's labels and doubles as the "environment exists"
     # check, and the user lookup runs on the shared DB container.
     base_url, env_host = env_ops.get_env_base_url(settings, team, env_name)
+    env_token = env_tokens.get(team, env_name)
+    if not env_token:
+        raise PrerequisiteNotMetError(
+            "connect_link requires a stored MCP token for this environment."
+        )
     who = odoo_ops.resolve_env_user(settings, team, env_name, user)
     woke = _wake_for_work(settings, team, env_name, "so the link opens right away")
     note = woke.strip()
@@ -4486,7 +4522,7 @@ def connect_link(
             user=user.strip(),
             login=who["login"],
             uid=who["uid"],
-            env_token=env_tokens.get(team, env_name),
+            env_token=env_token,
         ),
         expires_in=expires_in,
         max_uses=max_uses,
@@ -6864,15 +6900,25 @@ def list_production_snapshots(
 
     settings = _get_settings()
     team = _resolve_team(ctx)
-    manifests = backup_ops.list_snapshots(settings, team, name, refresh=refresh)
+    skipped: list[str] = []
+    manifests = backup_ops.list_snapshots(
+        settings, team, name, refresh=refresh, skipped=skipped
+    )
+    warning = (
+        f"\n\nWarning: skipped {len(skipped)} unreadable snapshot manifest(s): "
+        f"{', '.join(skipped)}. Pruning stays blocked until they are repaired "
+        "or removed from storage."
+        if skipped
+        else ""
+    )
     if not manifests:
         return (
             f"No snapshots for production '{name}'. Use snapshot_production "
-            "or wait for the scheduled backup."
+            "or wait for the scheduled backup." + warning
         )
     import json as _json
 
-    return _json.dumps(manifests, indent=2)
+    return _json.dumps(manifests, indent=2) + warning
 
 
 @mcp.tool()
@@ -8164,12 +8210,8 @@ def _run_import_template(
         without_filestore=without_filestore,
         overwrite=overwrite,
         refresh=refresh,
-        lock=lambda: (
-            _cli_locks(settings).team_lock_blocking(
-                team.team_id, ATTACH_SWAP_LOCK_TIMEOUT, operation="import_template"
-            )
-            if overwrite or refresh
-            else contextlib.nullcontext()
+        lock=lambda: _cli_locks(settings).team_lock_blocking(
+            team.team_id, ATTACH_SWAP_LOCK_TIMEOUT, operation="import_template"
         ),
         s3_endpoint=s3_endpoint,
         s3_access_key=s3_access_key,
@@ -8712,8 +8754,8 @@ def _run_cli() -> None:
         "-t",
         "--transport",
         choices=["stdio", "http"],
-        default="stdio",
-        help="MCP transport (default: stdio)",
+        default="http",
+        help="MCP server transport (default: %(default)s)",
     )
     parser.add_argument(
         "--stack",
@@ -9288,8 +9330,7 @@ def _run_cli() -> None:
                     lock_manager=_locks,
                 )
                 logger.info("Startup stack reconciliation:\n%s", format_plan(applied))
-        # Record the active transport for informational purposes.
-        # local_path is gated by allow_local_path in Settings.
+        # Record the transport before serving requests so access checks use it.
         settings_module.TRANSPORT = args.transport
         if args.transport == "stdio":
             _start_stdio()

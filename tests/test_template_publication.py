@@ -12,6 +12,7 @@ from unittest.mock import MagicMock
 import pytest
 
 import docker
+from oduflow import secret_store, template_import
 from oduflow.docker_ops import env_ops, system_ops
 from oduflow.errors import ConflictError, PrerequisiteNotMetError
 from oduflow.fsutil import atomic_write_private_json
@@ -195,6 +196,118 @@ def test_committed_import_retries_overlay_recovery_without_republishing(
     assert json.loads(receipt.read_text()) == result
     assert catalog == {live_db: "200"}
     assert (live / "dump.sql").read_text() == "new dump"
+
+
+@pytest.mark.parametrize("operation", ["create", "rotate", "retire"])
+@pytest.mark.parametrize("committed", [False, True])
+def test_secret_follows_publication_after_interruption(
+    publication, monkeypatch, operation, committed
+):
+    settings, team, client, name, *_, live, staging = publication
+    if operation != "create":
+        secret_store.set_secret(team, "source", "original")
+    if operation == "retire":
+        secret_store.set_secret(team, "external", "shared")
+        change = secret_store.TemplateSecretChange(
+            "external", expected="shared", retire="source"
+        )
+    else:
+        change = secret_store.TemplateSecretChange(
+            "source", "replacement", require_new=operation == "create"
+        )
+    journal = system_ops._template_publication_dir(team, name) / "journal.json"
+    write = system_ops.atomic_write_private_json
+
+    def stop_before_commit(path, data, **kwargs):
+        if Path(path) == journal and data.get("committed"):
+            raise OSError("journal write failed")
+        write(path, data, **kwargs)
+
+    def interrupted(*args):
+        raise SystemExit("interrupted")
+
+    with monkeypatch.context() as patch:
+        if committed:
+            patch.setattr(system_ops, "_finish_template_publication", interrupted)
+        else:
+            patch.setattr(system_ops, "atomic_write_private_json", stop_before_commit)
+            patch.setattr(system_ops, "_rollback_template_publication", interrupted)
+        with (
+            pytest.raises(SystemExit, match="interrupted"),
+            system_ops.publish_imported_template(
+                client,
+                settings,
+                team,
+                name,
+                reload_db=True,
+                dump=str(staging / "dump.sql"),
+                filestore=str(staging / "filestore"),
+                credentials=change,
+            ),
+        ):
+            (live / "metadata.json").write_text('{"source_dump_etag": "new"}')
+    assert "replacement" not in journal.read_text()
+    with pytest.raises(ConflictError):
+        secret_store.set_secret(team, "source", "concurrent")
+    secret_store.set_secret(team, "other", "unrelated")
+    system_ops.recover_template_publications(client, settings)
+    system_ops.recover_template_publications(client, settings)
+    meta = json.loads((live / "metadata.json").read_text())
+    assert meta["source_dump_etag"] == ("new" if committed else "old")
+    expected = (
+        change.value if committed else (None if operation == "create" else "original")
+    )
+    if expected is None:
+        assert "source" not in {e["name"] for e in secret_store.list_secrets(team)}
+    else:
+        assert secret_store.resolve_env_secrets(team, {"K": "secret:source"}) == {
+            "K": expected
+        }
+    assert not journal.exists()
+    secret_store.set_secret(team, "source", "after recovery")
+
+
+@pytest.mark.parametrize("overwrite", [False, True])
+def test_recovery_holds_team_lock_but_download_does_not(
+    publication, monkeypatch, overwrite
+):
+    settings, team, client, name, *_ = publication
+    held = False
+    events = []
+
+    @contextmanager
+    def lock():
+        nonlocal held
+        assert not held
+        held = True
+        try:
+            yield
+        finally:
+            held = False
+
+    def recover(*args):
+        assert held
+        events.append("recover")
+
+    def download(*args, **kwargs):
+        assert not held
+        events.append("download")
+        with kwargs["lock"]():
+            assert held is overwrite
+        return {}
+
+    monkeypatch.setattr(system_ops, "template_publication_pending", lambda *_: True)
+    monkeypatch.setattr(system_ops, "recover_template_publication", recover)
+    monkeypatch.setattr(template_import, "import_from_s3_prefix", download)
+    system_ops.import_template(
+        settings,
+        team,
+        source="s3://bucket/shop",
+        template_name=name,
+        overwrite=overwrite,
+        lock=lock,
+    )
+    assert events == ["recover", "download"]
 
 
 def test_clone_waits_for_the_template_and_two_replacements_commit(publication):

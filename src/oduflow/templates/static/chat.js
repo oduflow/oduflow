@@ -1410,6 +1410,7 @@
       addSystemLine(inst, 'Stop the current response before starting a new conversation.');
       return;
     }
+    var previousId = inst.sessionId;
     inst.sessionId = null;
     cancelPermissions(inst);
     setStatus(inst, 'connecting');
@@ -1422,7 +1423,18 @@
         .then(function (saved) { refreshHistory(inst, saved); });
       setStatus(inst, 'ready');
       addSystemLine(inst, 'Started a new conversation.');
-    }).catch(function (e) { addErrorLine(inst, e.message || String(e)); setStatus(inst, 'error'); });
+    }).catch(function (e) {
+      addErrorLine(inst, e.message || String(e));
+      // The agent still holds the current conversation and its transcript is
+      // still on screen. Keep it usable instead of leaving Send disabled.
+      if (previousId && inst.sessionId === null && !inst.client.closed) {
+        inst.sessionId = previousId;
+        addSystemLine(inst, 'Could not start a new conversation. Kept the current one.');
+        setStatus(inst, 'ready');
+        return;
+      }
+      setStatus(inst, 'error');
+    });
   }
 
   function switchToSession(inst, sid) {

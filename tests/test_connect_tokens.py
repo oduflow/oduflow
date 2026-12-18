@@ -37,7 +37,12 @@ def test_expired_token_rejected():
 # -- Deferred grants: the connect_link MCP tool --
 
 _GRANT = connect_tokens.LinkGrant(
-    team_id="1", env_name="18.0", user="", login="boss@acme.com", uid=2
+    team_id="1",
+    env_name="18.0",
+    user="",
+    login="boss@acme.com",
+    uid=2,
+    env_token="test-identity",
 )
 
 

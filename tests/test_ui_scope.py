@@ -22,6 +22,7 @@ ENV = "feature/scope"
         ("GET", f"/env/{ENV}/"),
         ("GET", "/api/environments"),
         ("GET", "/api/agent"),
+        ("GET", "/api/license"),
         ("POST", "/api/feedback/link"),
         ("POST", "/logout"),
         ("GET", f"/api/environments/{ENV}/logs"),
@@ -65,7 +66,11 @@ def test_single_environment_surface_is_allowed(method, path):
         ("GET", "/api/productions"),
         ("GET", "/api/stats"),
         ("GET", "/api/usage"),
-        ("GET", "/api/license"),
+        # The license banner is readable; managing the license is not.
+        ("POST", "/api/license"),
+        ("POST", "/api/license/activate"),
+        ("POST", "/api/license/refresh"),
+        ("POST", "/api/license/checkout"),
         ("POST", "/api/environments/create"),
         # Provisioning and protection of the shared environment itself.
         ("POST", f"/api/environments/{ENV}/delete"),

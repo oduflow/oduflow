@@ -62,8 +62,8 @@ context rather than from a tool argument.
 
 ## Evolution
 
-The *transport* decision (HTTP for remote, stdio default) is still in force. The
-*tenancy* mechanism changed shape twice:
+HTTP continues to serve remote clients. [[0090-http-default-transport]] later
+made it the default for server startup. The *tenancy* mechanism changed shape twice:
 
 - `0a8ceab` (2026-02-12) — **multi-instance** isolation: separate Oduflow
   instances, each with its own data dir / routing, instead of hashing a per-user

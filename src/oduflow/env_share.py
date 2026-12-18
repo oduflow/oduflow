@@ -20,6 +20,11 @@ holds credentials, so it is written 0600 (the sibling registries are 0644).
 Writes follow the same concurrency discipline as those registries: a per-path
 mutex for threads plus an flock for sibling processes, and a unique temp file
 per write.
+
+Reading is deliberately asymmetric. An access check treats an unreadable
+registry as "no shares", so a link fails closed; the read-modify-write behind
+a mutation refuses to proceed instead, because rebuilding the file from an
+empty dict would silently wipe every other environment's secret.
 """
 
 from __future__ import annotations
@@ -39,6 +44,7 @@ from urllib.parse import quote
 from starlette.requests import Request
 
 from oduflow import ui_scope
+from oduflow.naming import same_env_names
 from oduflow.request_origin import request_origin
 from oduflow.settings import Settings, TeamSettings, secret_matches
 
@@ -97,19 +103,40 @@ def _file_lock(path: str) -> Iterator[None]:
             os.close(fd)
 
 
-def _load(path: str) -> dict[str, dict[str, Any]]:
-    if not os.path.isfile(path):
-        return {}
+def _read(path: str, *, strict: bool = False) -> dict[str, dict[str, Any]]:
+    """The stored records. Only a missing file is an empty registry; an
+    unreadable one raises OSError (never checked with os.path.isfile, which
+    also answers False when the file cannot be reached)."""
     try:
         with open(path) as f:
             data = json.load(f)
-        if not isinstance(data, dict):
-            # Valid JSON of the wrong shape (a truncated write leaving `null`,
-            # a hand-edit). Treat as "no shares": every link then fails closed.
-            logger.warning("Ignoring malformed share registry %s", path)
-            return {}
-        return {k: dict(v) for k, v in data.items() if isinstance(v, dict)}
-    except (json.JSONDecodeError, ValueError, OSError) as e:
+    except FileNotFoundError:
+        return {}
+    except ValueError as e:
+        if strict:
+            raise
+        # Unparseable (a truncated write, a hand-edit). Treat as "no shares"
+        # and let a mutation write over it.
+        logger.warning("Ignoring malformed share registry %s: %s", path, e)
+        return {}
+    if strict and (
+        not isinstance(data, dict)
+        or not all(isinstance(v, dict) for v in data.values())
+    ):
+        raise ValueError("Malformed access registry")
+    if not isinstance(data, dict):
+        # Valid JSON of the wrong shape, e.g. `null`. Same treatment.
+        logger.warning("Ignoring malformed share registry %s", path)
+        return {}
+    return {k: dict(v) for k, v in data.items() if isinstance(v, dict)}
+
+
+def _load(path: str) -> dict[str, dict[str, Any]]:
+    """``_read`` for an access check: a registry that cannot be read means
+    "no shares", so the link fails closed rather than erroring."""
+    try:
+        return _read(path)
+    except OSError as e:
         logger.warning("Could not load share registry %s: %s", path, e)
         return {}
 
@@ -133,18 +160,23 @@ def _save(path: str, records: dict[str, dict[str, Any]]) -> None:
 
 
 def _mutate(
-    team: TeamSettings, fn: Callable[[dict[str, dict[str, Any]]], bool]
+    team: TeamSettings,
+    fn: Callable[[dict[str, dict[str, Any]]], bool],
+    *,
+    strict: bool = False,
 ) -> None:
     """Run ``fn(records)`` under the lock; save when it returns True.
 
-    Unlike activity tracking this is not best-effort: a failed write means the
-    operator would be shown a link that does not work, so OSError propagates.
+    Unlike activity tracking this is not best-effort: a failed read or write
+    means the operator would be shown a link that does not work (or, worse,
+    that the records this replaces are lost), so OSError propagates and
+    nothing is written.
     """
     if not team.data_dir:
         raise ValueError("Team data_dir is required for environment sharing.")
     path = shares_path(team)
     with _file_lock(path):
-        records = _load(path)
+        records = _read(path, strict=strict)
         if fn(records):
             _save(path, records)
 
@@ -194,15 +226,20 @@ def rotate(team: TeamSettings, env_name: str) -> str:
 
 
 def revoke(team: TeamSettings, env_name: str) -> bool:
-    """Drop the share record. Returns whether the environment was shared."""
+    """Drop the share record under any spelling of the name (``feature/x`` and
+    ``feature-x`` address one environment, see ``naming.env_key``). Returns
+    whether the environment was shared."""
     removed = False
 
     def fn(records: dict[str, dict[str, Any]]) -> bool:
         nonlocal removed
-        removed = records.pop(env_name, None) is not None
+        names = same_env_names(records, env_name)
+        for name in names:
+            del records[name]
+        removed = bool(names)
         return removed
 
-    _mutate(team, fn)
+    _mutate(team, fn, strict=True)
     return removed
 
 
@@ -216,12 +253,26 @@ def verify(team: TeamSettings, env_name: str, key: str) -> bool:
     return secret_matches(str(record["secret"]), key)
 
 
-def remove(team: TeamSettings, env_name: str) -> None:
-    """Drop the record of a deleted environment (best-effort cleanup)."""
+def remove(team: TeamSettings, env_name: str) -> str | None:
+    """Revoke idempotently and return a sanitized error for the caller to surface."""
+    if not team.data_dir:
+        # The team keeps no registry, so there is nothing to drop and nothing
+        # to warn about (same answer as get()).
+        return None
     try:
         revoke(team, env_name)
     except (OSError, ValueError) as e:
-        logger.warning("Could not drop share record for '%s': %s", env_name, e)
+        logger.warning(
+            "Could not revoke the share link of '%s': %s",
+            env_name,
+            e,
+            extra={"env_name": env_name},
+        )
+        # The message reaches MCP clients and the dashboard; the registry path
+        # inside the OSError stays in the log.
+        reason = getattr(e, "strerror", None) or "the registry is not accessible"
+        return f"Failed to revoke the share link of '{env_name}': {reason}"
+    return None
 
 
 def rename(team: TeamSettings, old_name: str, new_name: str) -> None:
@@ -230,11 +281,17 @@ def rename(team: TeamSettings, old_name: str, new_name: str) -> None:
     valid."""
 
     def fn(records: dict[str, dict[str, Any]]) -> bool:
+        # Callers pass the environment's recorded name (update_environment
+        # refuses any other spelling), so a record under another spelling of
+        # either name is a deleted environment's: drop it, never carry it over.
         record = records.pop(old_name, None)
-        if record is None:
-            return False
-        records[new_name] = record
-        return True
+        stale = set(same_env_names(records, old_name))
+        stale |= set(same_env_names(records, new_name))
+        for name in stale:
+            del records[name]
+        if record is not None:
+            records[new_name] = record
+        return record is not None or bool(stale)
 
     try:
         _mutate(team, fn)

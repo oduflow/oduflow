@@ -76,14 +76,12 @@ secrets for HTTP access: `[team.1].auth_token` for MCP clients and
 itself: `sudo grep -E 'auth_token|ui_password' /etc/oduflow/oduflow.toml`
 (or the same `grep` on `~/.oduflow/conf/oduflow.toml` for a non-root install).
 
-By default, the server starts in **stdio** mode (for local MCP clients). For remote/multi-user deployments:
-
-```bash
-oduflow --transport http
-oduflow -t http
-```
+By default, Oduflow listens on `0.0.0.0:8000` using Streamable HTTP.
 
 ### 3. Connect an MCP client
+
+**HTTP (remote)** — point your MCP client to `http://<host>:8000/mcp` and send
+`Authorization: Bearer <auth_token>` using the token from `oduflow.toml`.
 
 **stdio (local)** — add to your MCP client config (e.g. `claude_desktop_config.json`):
 
@@ -91,14 +89,12 @@ oduflow -t http
 {
   "mcpServers": {
     "oduflow": {
-      "command": "oduflow"
+      "command": "oduflow",
+      "args": ["--transport", "stdio"]
     }
   }
 }
 ```
-
-**HTTP (remote)** — point your MCP client to `http://<host>:8000/mcp` and send
-`Authorization: Bearer <auth_token>` using the token from `oduflow.toml`.
 
 The bundled CLI can call that remote MCP server without a separate agent or MCP
 client configuration:

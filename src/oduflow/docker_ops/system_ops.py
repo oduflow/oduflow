@@ -27,7 +27,7 @@ from typing import Any
 
 import docker
 from docker import DockerClient
-from oduflow import image_builds, pg_hba, service_database_credentials
+from oduflow import image_builds, pg_hba, secret_store, service_database_credentials
 from oduflow import settings as settings_module
 from oduflow.docker_ops import build_ops, image_cleanup, pgvector
 from oduflow.docker_ops.client import (
@@ -61,6 +61,8 @@ from oduflow.naming import (
     get_template_db_name,
     get_template_owner_role,
     get_template_scratch_db_name,
+    is_env_refresh_db_name,
+    is_team_env_refresh_db_name,
     normalize_env_vars,
     validate_template_name,
 )
@@ -124,7 +126,6 @@ def _update_template_sizes(
     template_name: str,
     metadata: dict[str, Any] | None = None,
     *,
-    publishing: contextlib.AbstractContextManager[None] | None = None,
     persist: bool = True,
 ) -> dict[str, Any]:
     """Compute filestore/dump sizes and persist them into template metadata."""
@@ -150,8 +151,7 @@ def _update_template_sizes(
     # environment's env vars, which may hold plaintext values (migration 0007
     # brings pre-existing files forward).
     if persist:
-        with publishing or contextlib.nullcontext():
-            atomic_write_private_json(metadata_path, metadata, sort_keys=False)
+        atomic_write_private_json(metadata_path, metadata, sort_keys=False)
     return metadata
 
 
@@ -1228,12 +1228,23 @@ def get_team_db_usage_bytes(
     Python to avoid LIKE-pattern escaping of the team id.
 
     Environment and template databases are matched by prefix, which is what
-    their released naming allows. Service databases are matched by exact name
-    instead: team ids are unvalidated, so a prefix like
-    ``oduflow_service_<team>_`` would also capture the *environment* databases
-    of a team literally named ``service_<team>`` and bill them to the wrong
-    quota. The credential records are authoritative for which service
-    databases a team owns, so the exact set is cheap to derive.
+    their released naming allows. A clone of a template is the size of a whole
+    database and has to count against the team that asked for it, and only
+    that team. An import's scratch databases live outside every team's
+    prefix, so they are billed by tablespace. A refresh's scratch databases
+    sit inside the team's environment prefix, but one of team ``a_b`` also
+    starts with team ``a``'s prefix, so they are billed to the team their name
+    designates instead. The legacy, team-less refresh namespace
+    (``oduflow_sync_*``/``oduflow_previous_*``) belongs to no team, so it is no
+    one's to pay for — not even a team called ``sync`` or ``previous`` whose
+    prefix it shares.
+
+    Service databases are matched by exact name instead: team ids are
+    unvalidated, so a prefix like ``oduflow_service_<team>_`` would also
+    capture the *environment* databases of a team literally named
+    ``service_<team>`` and bill them to the wrong quota. The credential
+    records are authoritative for which service databases a team owns, so the
+    exact set is cheap to derive.
     """
     rows = _exec_sql(
         client,
@@ -1261,6 +1272,12 @@ def get_team_db_usage_bytes(
             continue
         if TEMPLATE_SCRATCH_DB_RE.fullmatch(name):
             if placement == tablespace:
+                total += int(size)
+        elif is_env_refresh_db_name(name):
+            # A refresh database is billed to the team it names, never to one
+            # whose prefix it merely shares (team "a" vs "a_b"); legacy names
+            # name no team at all.
+            if is_team_env_refresh_db_name(name, team.team_id):
                 total += int(size)
         elif name.startswith(prefixes) or name in service_databases:
             total += int(size)
@@ -5315,6 +5332,8 @@ def _rollback_template_publication(
     client: DockerClient, settings: Settings, team: TeamSettings, state: dict[str, Any]
 ) -> None:
     name = state["template"]
+    if transaction := state.get("secret_transaction"):
+        secret_store.finish_template_secret(team, transaction, commit=False)
     directory = _template_publication_dir(team, name)
     live_dir = pathlib.Path(team.get_template_dir(name))
     for part, source, existed in reversed(state["parts"]):
@@ -5350,6 +5369,8 @@ def _finish_template_publication(
     client: DockerClient, settings: Settings, team: TeamSettings, state: dict[str, Any]
 ) -> None:
     directory = _template_publication_dir(team, state["template"])
+    if transaction := state.get("secret_transaction"):
+        secret_store.finish_template_secret(team, transaction, commit=True)
     if state["reload_db"]:
         _, previous = _template_scratch_databases(team, state["template"])
         _discard_import_database(
@@ -5376,9 +5397,14 @@ def _recover_template_publication(
         raise ConflictError(f"Unexpected publication journal for template {name!r}.")
     from oduflow.docker_ops import env_ops
 
-    with env_ops.remount_template_overlays(
-        client, settings, team, name, interrupted=state.get("overlays", {})
-    ) as remount:
+    overlays = (
+        contextlib.nullcontext(env_ops.RemountResult([]))
+        if state.get("metadata_only")
+        else env_ops.remount_template_overlays(
+            client, settings, team, name, interrupted=state.get("overlays", {})
+        )
+    )
+    with overlays as remount:
         if remount.failures:
             raise ConflictError(
                 f"Could not unmount all overlays for template {name!r}."
@@ -5451,6 +5477,8 @@ def publish_imported_template(
     filestore: str | None,
     receipt: str | None = None,
     result: dict[str, object] | None = None,
+    credentials: secret_store.TemplateSecretChange | None = None,
+    metadata_only: bool = False,
 ) -> Iterator[Any]:
     """Promote DB and files, with the old snapshot available for rollback."""
     from oduflow.docker_ops import env_ops
@@ -5461,7 +5489,11 @@ def publish_imported_template(
         ".incomplete": None,
         ".publishing": None,
     }
-    if filestore or not (live_dir / "filestore").is_dir():
+    if metadata_only:
+        if reload_db or dump or filestore:
+            raise ValueError("A metadata update cannot replace template data")
+        sources = {"metadata.json": None}
+    elif filestore or not (live_dir / "filestore").is_dir():
         sources["filestore"] = filestore
     if dump is not None:
         for part in (
@@ -5509,7 +5541,12 @@ def publish_imported_template(
             "replacing": bool(previous_oid),
             "previous_oid": previous_oid,
             "committed": False,
+            "metadata_only": metadata_only,
         }
+        # The journal owns the transaction before any secret can be staged.
+        # Only the team secret store ever contains the pending value.
+        if credentials:
+            state["secret_transaction"] = secrets.token_hex(16)
         atomic_write_private_json(str(journal), state)
 
         def record_overlays(overlays: dict[str, bool]) -> None:
@@ -5519,9 +5556,14 @@ def publish_imported_template(
         rolled_back = False
         remount = None
         try:
-            with env_ops.remount_template_overlays(
-                client, settings, team, name, before_unmount=record_overlays
-            ) as remount:
+            overlays = (
+                contextlib.nullcontext(env_ops.RemountResult([]))
+                if metadata_only
+                else env_ops.remount_template_overlays(
+                    client, settings, team, name, before_unmount=record_overlays
+                )
+            )
+            with overlays as remount:
                 if remount.failures:
                     raise ConflictError(
                         f"Could not unmount all overlays for template {name!r}."
@@ -5541,6 +5583,10 @@ def publish_imported_template(
                             live_db,
                             incoming,
                             previous if previous_oid else "",
+                        )
+                    if credentials:
+                        secret_store.stage_template_secret(
+                            team, state["secret_transaction"], credentials
                         )
                     yield remount
                     if receipt is not None:
@@ -7402,6 +7448,13 @@ def import_template(
             "source is required (http(s):// Odoo URL, s3://bucket/prefix, "
             "or a local path) unless refresh=true."
         )
+    # The caller holds the template key throughout. Recovery can remount
+    # existing environments even when this invocation requests a fresh import.
+    if template_publication_pending(team, template_name):
+        with lock():
+            recover_template_publication(settings, team, template_name)
+    if not overwrite:
+        lock = contextlib.nullcontext
     if source.startswith("s3://"):
         # A key naming an archive is one object to unpack; anything else is a
         # prefix holding the raw layout.
@@ -8080,6 +8133,33 @@ def owns_dev_database(
     )
 
 
+def owns_env_refresh_database(
+    settings: Settings, team: TeamSettings, name: str, placement: str, owner: str
+) -> bool:
+    """:func:`owns_dev_database` for an environment refresh's scratch database.
+
+    Its name carries a "." that :func:`owns_dev_pg_name` rejects, so the name
+    test is the refresh namespace's own: the name must designate this team
+    and no other configured one. A legacy, team-less name
+    (``oduflow_sync_*``/``oduflow_previous_*``) designates none, not even a
+    team called ``sync`` or ``previous`` whose prefix it shares. The
+    tablespace and owner vetoes are the same as for an environment database.
+    """
+    return (
+        is_team_env_refresh_db_name(name, team.team_id)
+        and not any(
+            is_team_env_refresh_db_name(name, other)
+            for other in settings.teams
+            if other != team.team_id
+        )
+        and placement in {"pg_default", get_tablespace_name(team.team_id)}
+        and (
+            owner == settings.db_user
+            or owns_dev_pg_name(settings, team, owner, role=True)
+        )
+    )
+
+
 def cleanup_orphans(
     settings: Settings,
     team: TeamSettings,
@@ -8098,6 +8178,15 @@ def cleanup_orphans(
     (``prod_env_name``), which dev environments can never enter, so skipping that
     namespace protects live productions even when productions.json is stale or
     unreadable.
+
+    An environment refresh leaves two scratch databases (``naming``'s
+    ``.sync``/``.previous`` stages). One a journal names is never an orphan:
+    the journal is written before the staged database is created, and after
+    the swap the ``previous`` one holds the environment's own data. One
+    without a journal is reported and removed like any other orphan database.
+    Databases in the legacy, team-less refresh namespace
+    (``oduflow_sync_*``/``oduflow_previous_*``) are left alone even by a team
+    called ``sync`` or ``previous``, whose environment prefix they share.
 
     Stale image build jobs are reported as ``orphan_build_jobs``: job
     directories of builds that failed, were cancelled or interrupted — or
@@ -8154,6 +8243,22 @@ def cleanup_orphans(
         ENV_DATABASE_OWNERS_SQL
         + "WHERE d.datistemplate=false AND d.datname NOT IN ('postgres','template0','template1');",
     )
+    # Databases of an environment refresh that has not finished (its journal
+    # is written before the staged database is created) or that crashed after
+    # the swap: one of them then holds the environment's own data. Either way
+    # a journal names them, and a named one is never an orphan.
+    from oduflow import template_generations
+
+    journal_dbs, unreadable_journals = template_generations.refresh_journal_databases(
+        team
+    )
+    journal_errors = [
+        f"Refresh journal {path}: unreadable, so the environment refresh "
+        "databases it names cannot be told apart from leftovers. None were "
+        "removed; inspect it."
+        for path in unreadable_journals
+    ]
+
     live_dbs = {get_db_name(branch, team.team_id) for branch in live_branches}
     orphan_dbs: list[str] = []
     role_databases: dict[str, set[str]] = {}
@@ -8162,6 +8267,16 @@ def cleanup_orphans(
         placement, _, owner = rest.partition("|")
         if owner:
             role_databases.setdefault(owner, set()).add(db_name)
+        if is_env_refresh_db_name(db_name):
+            # An unreadable journal names databases nobody can enumerate, so
+            # none of these may be touched until it is dealt with.
+            if (
+                db_name not in journal_dbs
+                and not unreadable_journals
+                and owns_env_refresh_database(settings, team, db_name, placement, owner)
+            ):
+                orphan_dbs.append(db_name)
+            continue
         if db_name not in live_dbs and owns_dev_database(
             settings, team, db_name, placement, owner
         ):
@@ -8282,11 +8397,11 @@ def cleanup_orphans(
             "orphan_extra_checkouts": orphan_checkouts,
             "orphan_extra_checkout_sizes": checkout_scan["sizes"],
             "orphan_build_jobs": orphan_build_jobs,
-            "errors": checkout_scan["errors"],
+            "errors": checkout_scan["errors"] + journal_errors,
         }
 
     # --- Actually remove ---
-    errors: list[str] = []
+    errors: list[str] = list(journal_errors)
     removed_dbs: list[str] = []
     for db_name in orphan_dbs:
         try:
@@ -8367,14 +8482,32 @@ def cleanup_orphans(
     }
 
 
-def _remove_empty_template_groups(team: TeamSettings, name: str) -> None:
+def _remove_empty_template_groups(
+    client: DockerClient, settings: Settings, team: TeamSettings, name: str
+) -> None:
     """A vacated group must not reappear in listings as an empty template."""
     while "/" in name:
         name = name.rsplit("/", 1)[0]
+        group_dir = team.get_template_dir(name)
         try:
-            os.rmdir(team.get_template_dir(name))
+            if os.listdir(group_dir):
+                # Siblings or the parent's own template files still live here.
+                break
+            # An empty directory is also how a database-only template looks.
+            # Removing it would orphan that database.
+            if _db_exists(client, settings, get_template_db_name(name, team.team_id)):
+                break
+            os.rmdir(group_dir)
         except OSError:
-            # Siblings or the parent's own template files still live here.
+            break
+        except Exception:
+            # The caller's change is already done. Keep the directory rather
+            # than fail it, and let the remaining cleanup run.
+            logger.warning(
+                "Could not check template database for %s. Kept its directory.",
+                name,
+                exc_info=True,
+            )
             break
 
 
@@ -8447,7 +8580,7 @@ def delete_template(
 
         carried = template_import._load_carried_metadata(team, template_name)
         shutil.rmtree(template_dir_path)
-        _remove_empty_template_groups(team, template_name)
+        _remove_empty_template_groups(client, settings, team, template_name)
         logger.info("Removed template directory %s", template_dir_path)
         template_import.delete_managed_secret(team, carried)
 
@@ -8579,7 +8712,7 @@ def rename_template(
                 )
         raise ExternalCommandError("rename template directory", 1, str(exc))
 
-    _remove_empty_template_groups(team, template_name)
+    _remove_empty_template_groups(client, settings, team, template_name)
     logger.info("Renamed template '%s' -> '%s'", template_name, new_name)
     return {
         "status": "renamed",

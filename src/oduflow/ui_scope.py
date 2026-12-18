@@ -51,9 +51,12 @@ _ENV_API_PREFIX = "/api/environments/"
 # Team-wide paths a scoped session may still reach. `/api/agent` reports only
 # whether the team's coding agent is enabled and its default type — no secrets
 # — and the dashboard needs it to decide whether to offer Agent Chat and Agent
-# CLI. Feedback returns only a prefilled public GitHub issue URL.
+# CLI. `/api/license` feeds the license banner, which a shared view shows like
+# any other; its handler trims the response for a scoped session, and
+# activating, refreshing and checkout stay operator-only. Feedback returns
+# only a prefilled public GitHub issue URL.
 _GLOBAL_ALLOWED: dict[str, frozenset[str]] = {
-    "GET": frozenset({"/api/agent"}),
+    "GET": frozenset({"/api/agent", "/api/license"}),
     # Ends the scoped session by clearing the cookie; the visitor gets back in
     # with the share link they were sent.
     "POST": frozenset({"/logout", "/api/feedback/link"}),

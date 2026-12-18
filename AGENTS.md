@@ -34,11 +34,11 @@ way; bump the filename if you ever upgrade them.)
 # Install from source (editable)
 pip install -e .
 
-# Run the server (stdio transport by default)
+# Run the HTTP server (default transport)
 oduflow
 
-# Run in HTTP mode (for remote/multi-user)
-oduflow --transport http
+# Run in stdio mode for an MCP client that starts its own process
+oduflow --transport stdio
 
 # Lint
 ruff check src/oduflow tests
@@ -127,6 +127,34 @@ MCP Clients (Cursor, Claude, etc.)
 - Mocking pattern: patch `oduflow.docker_ops.*` functions, not Docker SDK directly
 - `conftest.py` at root ignores `src/**` for collection (tests live in `tests/`)
 - When you launch Oduflow itself for testing (starting the server, `stack apply`), always pass the global `--no-telemetry` flag before any subcommand — e.g. `oduflow --no-telemetry --transport http` — so test runs are not counted in usage telemetry
+
+### Testing in Daytona sandboxes
+
+Agents may run the unit suite in a disposable [Daytona](https://www.daytona.io/)
+sandbox. Use it when the local machine lacks the system tools the suite shells
+out to (`rsync`, a system `python3`, Node.js), or to keep a long run off the
+host:
+
+```bash
+pip install daytona
+python scripts/daytona_tests.py                              # full unit suite
+python scripts/daytona_tests.py tests/test_chunkstore.py -q  # any pytest arguments
+```
+
+- The script reads `DAYTONA_API_KEY` from the environment. Never print the key,
+  commit it, or write it into the repository.
+- The first run builds a named image, `oduflow-tests-py312-<hash>`, with Python,
+  the suite's system tools and the pinned dependencies. The hash covers
+  `pyproject.toml` dependencies and the recipe in the script, so the image is
+  reused until one of them changes.
+- Each run creates a fresh sandbox and uploads the working tree: tracked files
+  and untracked files that Git does not ignore. It runs pytest as an
+  unprivileged user, prints the summary, saves the full log locally and deletes
+  the sandbox. `--keep` leaves the sandbox for debugging; delete it afterwards.
+- Only source files go into the sandbox. Never pass tokens, credentials or
+  environment files to it.
+- Live Docker tests (`--run-live-docker`) do not run there. They need an
+  enrolled disposable host with its own Docker Engine (`docs/internals.md`).
 
 ### Testing the FreeSWITCH auxiliary service
 

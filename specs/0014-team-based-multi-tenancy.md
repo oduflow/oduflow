@@ -53,8 +53,8 @@ TOML-driven model.
   team-wide operations never block another team.
 
 This supersedes the token-hash tenancy described in
-[[0002-remote-multi-user-mcp-access]] (whose *transport* decision — HTTP for
-remote, stdio default — still stands) and retires the instance model entirely.
+[[0002-remote-multi-user-mcp-access]] and retires the instance model entirely.
+For the subsequent change to the default transport, see [[0090-http-default-transport]].
 
 ## How it works (macro)
 

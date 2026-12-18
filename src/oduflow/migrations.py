@@ -40,6 +40,10 @@ logger = logging.getLogger("oduflow")
 _STATE_FILENAME = "migrations.json"
 
 
+class _RetryMigration(Exception):
+    """Leave a best-effort step pending without blocking startup."""
+
+
 @dataclass(frozen=True)
 class Migration:
     """One irreversible upgrade step, identified by a stable sequence id."""
@@ -288,6 +292,8 @@ def _update_limits(client: Any, container: Any, **limits: int) -> None:
     payload = {}
     if "mem_limit" in limits:
         payload["Memory"] = limits["mem_limit"]
+    if "memswap_limit" in limits:
+        payload["MemorySwap"] = limits["memswap_limit"]
     if "pids_limit" in limits:
         payload["PidsLimit"] = limits["pids_limit"]
     url = api._url("/containers/{0}/update", container.id)
@@ -301,6 +307,7 @@ def _migrate_service_limits(settings: Settings) -> None:
 
     client = get_client()
     limits = default_env_limits()
+    failures = 0
     for team in settings.teams:
         labels = [
             f"{settings.managed_label}=true",
@@ -311,17 +318,27 @@ def _migrate_service_limits(settings: Settings) -> None:
             host = container.attrs.get("HostConfig") or {}
             missing = {}
             if not host.get("Memory"):
-                missing["mem_limit"] = limits["mem_limit"]
+                # Docker update can reject Memory alone when MemorySwap is 0.
+                # Match Docker create's combined RAM + swap default unless the
+                # operator set a total (or -1 for unlimited swap).
+                memory = limits["mem_limit"]
+                swap = host.get("MemorySwap") or 2 * memory
+                missing["mem_limit"] = min(memory, swap) if swap > 0 else memory
+                missing["memswap_limit"] = swap
             if (host.get("PidsLimit") or 0) <= 0:
                 missing["pids_limit"] = limits["pids_limit"]
             if missing:
                 try:
                     _update_limits(client, container, **missing)
-                except Exception:
-                    logger.exception(
-                        "Could not limit service %s. Update the service to apply limits.",
+                except Exception as exc:
+                    failures += 1
+                    logger.warning(
+                        "Could not apply resource limits to service %s: %s",
                         container.name,
+                        exc,
                     )
+    if failures:
+        raise _RetryMigration(f"Could not limit {failures} service(s)")
 
 
 def _migrate_env_resource_limits(settings: Settings) -> None:
@@ -754,7 +771,8 @@ def run_pending(
     Called once at server start, *before* shared-infrastructure init, so a
     migration sees the data dir and Docker resources exactly as the previous
     version left them. A failing step aborts startup (already-applied steps
-    stay recorded and are not re-run on the next attempt).
+    stay recorded and are not re-run on the next attempt). Best-effort
+    steps may raise _RetryMigration to allow startup and retry next time.
     """
     migs = MIGRATIONS if registry is None else registry
     ids = [mig.id for mig in migs]
@@ -785,6 +803,13 @@ def run_pending(
             logger.info("Applying migration %s: %s", mig.id, mig.description)
             try:
                 mig.apply(settings)
+            except _RetryMigration as exc:
+                logger.warning(
+                    "Migration %s incomplete: %s. Will retry on next startup.",
+                    mig.id,
+                    exc,
+                )
+                continue
             except Exception as exc:
                 raise PrerequisiteNotMetError(
                     f"Startup migration '{mig.id}' failed: {exc}. Fix the "

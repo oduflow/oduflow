@@ -1,9 +1,9 @@
 # 0018 — Onboarding: stdio default transport + auto-init on startup
 
-**Status:** Adopted (still in force)
+**Status:** Adopted for auto-init and config bootstrap. [[0090-http-default-transport]] supersedes the transport default.
 **Type:** Architecture
 **First introduced:** `f33dfe6` "auto-init on startup, add stdio transport (default)" (2026-03-04)
-**Key code today:** `server.py` (`main`, `--transport` default `stdio`, `_ensure_initialized`, `_start_stdio`/`_start_http`)
+**Key code today:** `server.py` (`main`, `--transport`, `_ensure_initialized`, `_start_stdio`/`_start_http`)
 
 ## Context
 

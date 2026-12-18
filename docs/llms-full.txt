@@ -123,11 +123,10 @@ oduflow reload-template default --source /backups/prod-latest/
 ### Start the MCP server
 
 ```bash
-oduflow --transport http
-# or: oduflow -t http
+oduflow
 ```
 
-For HTTP mode, the server starts on `http://0.0.0.0:8000`. MCP endpoint: `http://<host>:8000/mcp`; send `Authorization: Bearer <auth_token>` using the value from `oduflow.toml`. The Web Dashboard is at `http://<host>:8000/`; sign in as `admin` with `ui_password`.
+For a local MCP client that launches its own process, use `oduflow --transport stdio`. By default the HTTP server listens on `http://0.0.0.0:8000`. MCP endpoint: `http://<host>:8000/mcp`; send `Authorization: Bearer <auth_token>` using the value from `oduflow.toml`. The Web Dashboard is at `http://<host>:8000/`; sign in as `admin` with `ui_password`.
 
 ## MCP Client Configuration
 
@@ -388,7 +387,7 @@ The agent writes code, installs the module, reads the traceback, fixes the error
 - **REST API** — full JSON API for programmatic control from any HTTP client
 - **CLI tools** — call every MCP tool locally via `oduflow call` or remotely via
   the schema-driven `oduflow client`
-- **Dual transport** — stdio (default, for local MCP clients) and HTTP (Streamable HTTP, for remote/multi-user)
+- **Dual transport** — Streamable HTTP by default, with explicit stdio support for clients that launch their own process
 
 ---
 
@@ -435,53 +434,13 @@ sudo grep -E 'auth_token|ui_password' /etc/oduflow/oduflow.toml 2>/dev/null \
   || grep -E 'auth_token|ui_password' ~/.oduflow/conf/oduflow.toml
 ```
 
-## Single-user mode (stdio)
-
-Stdio is the default transport — Oduflow communicates with the MCP client over stdin/stdout. The client starts and manages the Oduflow process directly. No network port is needed.
-
-```bash
-# These are all equivalent:
-uvx oduflow
-oduflow
-oduflow --transport stdio
-```
-
-Add to your MCP client config (Claude Desktop, Windsurf, etc.):
-
-```json
-{
-  "mcpServers": {
-    "oduflow": {
-      "command": "uvx",
-      "args": ["oduflow"]
-    }
-  }
-}
-```
-
-If Oduflow is installed globally (`uv tool install oduflow`), you can use the shorter form:
-
-```json
-{
-  "mcpServers": {
-    "oduflow": {
-      "command": "oduflow"
-    }
-  }
-}
-```
-
 ## Server mode (HTTP)
 
-HTTP transport starts a persistent server with Streamable HTTP, a Web Dashboard, and a REST API. Suitable for remote and multi-user deployments.
+By default, Oduflow starts a persistent HTTP server with Streamable HTTP, a Web Dashboard, and a REST API. Suitable for remote and multi-user deployments.
 
 ```bash
-# Start the HTTP server:
-uvx oduflow --transport http
-uvx oduflow -t http
-# or, if installed:
-oduflow --transport http
-oduflow -t http
+oduflow       # installed command
+uvx oduflow   # run without installing
 ```
 
 The server starts on `http://0.0.0.0:8000` by default (configurable via `[server]` section in `oduflow.toml`). The MCP endpoint is at `/mcp`.
@@ -653,6 +612,36 @@ window) and start it again. The Oduflow tools then appear in the tools menu.
 
 When running in HTTP mode, a web dashboard is available at the root URL (`http://your-server:8000/`). Sign in as `admin` with the `ui_password` from `oduflow.toml`. It provides environment management, service controls, a WebSocket terminal, and more. See [Web Dashboard & REST API](web-api.md) for details.
 
+## Single-user mode (stdio)
+
+Use `--transport stdio` when the MCP client starts and manages its own Oduflow process. The client communicates over stdin/stdout.
+
+Add to your MCP client config (Claude Desktop, Windsurf, etc.):
+
+```json
+{
+  "mcpServers": {
+    "oduflow": {
+      "command": "uvx",
+      "args": ["oduflow", "--transport", "stdio"]
+    }
+  }
+}
+```
+
+If Oduflow is installed globally (`uv tool install oduflow`), you can use the shorter form:
+
+```json
+{
+  "mcpServers": {
+    "oduflow": {
+      "command": "oduflow",
+      "args": ["--transport", "stdio"]
+    }
+  }
+}
+```
+
 ## Next steps
 
 - **Set up a template** — `oduflow init-template` (see [Template Management](templates.md))
@@ -727,9 +716,8 @@ source fails outright.
 With [uv](https://docs.astral.sh/uv/) you can run Oduflow directly — no installation step needed. `uvx` downloads the package into a temporary environment and runs it:
 
 ```bash
-uvx oduflow                      # stdio mode (default)
-uvx oduflow --transport http     # HTTP server mode
-uvx oduflow -t http              # HTTP server mode (short form)
+uvx oduflow                      # HTTP server (default)
+uvx oduflow --transport stdio    # local MCP client over stdin/stdout
 ```
 
 This is the quickest way to try Oduflow or use it in CI pipelines.
@@ -2351,7 +2339,13 @@ An OS/process crash during refresh can leave a workspace
 and overlay recovery for that workspace until an operator reconciles the
 recorded database names, old/new filestore paths and pin, and restores the
 recorded restart policy. In this case it retains recovery files/generations;
-do not simply delete the journal. Ordinary caught failures roll back
+do not simply delete the journal. While the journal exists, `oduflow cleanup`
+leaves the databases it names alone (one of them holds the environment's own
+data) and a PostgreSQL major upgrade refuses to start, naming the journal.
+Staged databases left behind without a journal are reported and removed by
+`oduflow cleanup` like any other orphan, except those with the pre-team
+`oduflow_sync_*`/`oduflow_previous_*` names: cleanup never reports them, so
+drop them by hand (a PostgreSQL major upgrade discards them). Ordinary caught failures roll back
 automatically. A new sync will report the affected environment as failed.
 
 ### Cron when Oduflow runs in Docker
@@ -4461,7 +4455,9 @@ ones are fast.
 When `[backup]` is configured, a snapshot runs before every update that has
 something to apply (`update_production`, a webhook or a dashboard deploy). A
 pull with nothing to apply takes no snapshot. The pre-update snapshot is
-best-effort: if it fails, the failure is logged and the deploy continues. Take an explicit `snapshot_production` before
+best-effort: if it fails, the failure is logged and the deploy continues. When
+another snapshot, restore or prune in the team is using the backup store, the
+deploy waits up to 30 minutes for it before it skips the snapshot. Take an explicit `snapshot_production` before
 a risky migration if you need a guaranteed restore point.
 
 ### How a snapshot restore runs
@@ -6840,12 +6836,14 @@ request:
 - start, stop, restart and sync it, and install or upgrade modules;
 - open its Odoo shell and `psql` consoles, use Connect As, and read its scoped
   MCP endpoint and Secret Key;
-- use **Agent Chat** and **Agent CLI**.
+- use **Agent Chat** and **Agent CLI**;
+- see the license banner (`GET /api/license` returns only its type, label and
+  status).
 
 Everything else is out of scope: any other environment, every team-wide surface
 (templates, services, volumes, extra addons, credentials, productions, host
-statistics, license), the provisioning actions on the shared environment itself
-(create, delete, update, recreate, switch branch, protect, save as template),
+statistics, license details and management), the provisioning actions on the
+shared environment itself (create, delete, update, recreate, switch branch, protect, save as template),
 and the share routes. API calls and state-changing requests are
 refused with HTTP 403 and WebSockets close with 1008; a browser *navigating* to
 another page — the full dashboard at `/`, a bookmark — is sent back to
@@ -7454,6 +7452,9 @@ ownership and operator note.
 
 ### `share_environment`
 
+Lock: environment (only to mint a link).
+{ .odu-tool-meta }
+
 Call `share_environment(env_name="feature/demo")` on the full team HTTP MCP
 endpoint (`/mcp`) to share an existing development environment. The returned
 `url` opens the same scoped dashboard as the environment card’s **More → Share
@@ -7462,6 +7463,14 @@ return the current link. Operators can regenerate or revoke it from the
 dashboard. Revoking does not block sharing: the next call creates a new link,
 and the old one stays invalid. In port mode the link uses the origin your MCP client connected to,
 so connect through an address the recipient can open.
+
+An environment that already has a link hands it back while a long operation
+(a test run, a module upgrade) is in flight — reading it changes nothing.
+Minting a link — the *first* one, or the next one after a revoke — needs the
+environment free, so that call reports "is in progress" while an operation is
+running. So does a call made while `recreate_environment` has the container
+torn down: the link survives the recreate and is handed back again as soon as
+the new container exists.
 
 ### `get_environment_info`
 
@@ -10738,15 +10747,13 @@ traceback.
 ## Running the Server
 
 ```bash
-# Single-user / stdio mode (default — for local MCP clients)
+# HTTP server (default)
 oduflow
 uvx oduflow
 
-# Server / HTTP mode (for remote and multi-user deployments)
-oduflow --transport http
-oduflow -t http
-uvx oduflow --transport http
-uvx oduflow -t http
+# Local MCP client that launches its own process
+oduflow --transport stdio
+uvx oduflow -t stdio
 ```
 
 Shared infrastructure (Docker network, PostgreSQL, team directories) is initialized automatically on startup.
@@ -14162,7 +14169,9 @@ keeps the existing key. Apart from the daily check for an expired
 contacts this service.
 
 The same action is available as authenticated `POST /api/license/refresh`.
-Shared environment links cannot read, activate or refresh the installation license.
+A shared environment link shows the license banner but cannot open the license
+dialog: it reads only the banner text and status, not the holder's email, plan
+or dates, and it cannot activate or refresh the installation license.
 A renewal key also arrives by email after each paid annual transaction.
 
 Annual keys use the existing RSA-PSS/SHA-256 signature envelope, with signed

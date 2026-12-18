@@ -94,7 +94,9 @@ keeps the existing key. Apart from the daily check for an expired
 contacts this service.
 
 The same action is available as authenticated `POST /api/license/refresh`.
-Shared environment links cannot read, activate or refresh the installation license.
+A shared environment link shows the license banner but cannot open the license
+dialog: it reads only the banner text and status, not the holder's email, plan
+or dates, and it cannot activate or refresh the installation license.
 A renewal key also arrives by email after each paid annual transaction.
 
 Annual keys use the existing RSA-PSS/SHA-256 signature envelope, with signed

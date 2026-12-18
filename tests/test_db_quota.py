@@ -4,6 +4,7 @@ import pytest
 
 from oduflow.docker_ops.system_ops import check_db_quota, get_team_db_usage_bytes
 from oduflow.errors import PrerequisiteNotMetError
+from oduflow.naming import get_env_refresh_db_name
 from oduflow.settings import Settings, TeamSettings
 
 GB = 1024**3
@@ -59,6 +60,45 @@ def test_service_databases_are_matched_by_exact_name_not_by_prefix():
         used = get_team_db_usage_bytes(None, Settings(), _team())
 
     assert used == 1 * GB
+
+
+def test_refresh_scratch_databases_count_for_their_own_team_only():
+    """A refresh stages a clone of the whole template, so it has to count. The
+    legacy names belong to no team and merely collide with the environment
+    prefix of a team called ``sync``."""
+    staged = get_env_refresh_db_name("1", "sync", "0123456789abcdef")
+    rows = "\n".join(
+        [
+            f"{staged}|{3 * GB}",
+            f"oduflow_sync_{'a' * 32}|{30 * GB}",
+            f"oduflow_previous_{'b' * 32}|{30 * GB}",
+        ]
+    )
+    with (
+        patch("oduflow.docker_ops.system_ops._exec_sql", return_value=rows),
+        patch("oduflow.service_database_credentials.list_names", return_value=[]),
+    ):
+        assert get_team_db_usage_bytes(None, Settings(), _team()) == 3 * GB
+        # Team "sync" shares its environment prefix with the legacy names.
+        sync_team = TeamSettings(team_id="sync")
+        assert get_team_db_usage_bytes(None, Settings(), sync_team) == 0
+
+
+def test_a_refresh_database_is_not_billed_to_a_team_sharing_its_prefix():
+    """Team "a"'s environment prefix also covers team "a_b"'s refresh names."""
+    theirs = get_env_refresh_db_name("a_b", "previous", "0123456789abcdef")
+    mine = get_env_refresh_db_name("a", "sync", "0123456789abcdef")
+    rows = f"{theirs}|{5 * GB}\n{mine}|{2 * GB}"
+    with (
+        patch("oduflow.docker_ops.system_ops._exec_sql", return_value=rows),
+        patch("oduflow.service_database_credentials.list_names", return_value=[]),
+    ):
+        assert get_team_db_usage_bytes(None, Settings(), TeamSettings(team_id="a")) == (
+            2 * GB
+        )
+        assert get_team_db_usage_bytes(
+            None, Settings(), TeamSettings(team_id="a_b")
+        ) == (5 * GB)
 
 
 def test_under_quota_passes():

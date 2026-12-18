@@ -20,7 +20,9 @@ from typing import Any
 from oduflow.errors import PrerequisiteNotMetError
 from oduflow.fsutil import atomic_write_private_json, copy_tenant_tree
 from oduflow.naming import (
+    ENV_REFRESH_TOKEN_CHARS,
     get_db_name,
+    get_env_refresh_db_name,
     get_filestore_paths,
     get_resource_name,
     get_template_db_name,
@@ -255,6 +257,53 @@ def collect_best_effort(team: TeamSettings) -> None:
         logger.warning("Could not collect retained filestore generations: %s", exc)
 
 
+def refresh_journal_databases(
+    team: TeamSettings,
+) -> tuple[dict[str, str], list[str]]:
+    """The databases *team*'s unfinished refresh journals reference, each
+    mapped to its journal's path, plus the journals that could not be read.
+
+    After the swap the ``previous`` database holds the environment's own data,
+    so the journal is all that stands between it and a cleanup. The journal is
+    written before the staged database is created, so the same lookup also
+    covers a refresh that is still running. Names are read back verbatim:
+    journals on live servers still carry the legacy ones.
+
+    An unreadable journal names databases nobody can enumerate, so callers
+    must treat the list as "some refresh database is unaccounted for" and
+    leave every candidate alone (the module keeps data on corrupt state).
+    """
+    referenced: dict[str, str] = {}
+    unreadable: list[str] = []
+    for path in sorted(Path(team.workspaces_dir).glob("*/" + JOURNAL)):
+        try:
+            data = json.loads(path.read_text())
+        except (OSError, ValueError):
+            unreadable.append(str(path))
+            continue
+        if not isinstance(data, dict):
+            unreadable.append(str(path))
+            continue
+        for key in ("staged_db", "backup_db"):
+            name = data.get(key)
+            if isinstance(name, str) and name:
+                referenced[name] = str(path)
+    return referenced, unreadable
+
+
+def all_refresh_journal_databases(
+    settings: Settings,
+) -> tuple[dict[str, str], list[str]]:
+    """:func:`refresh_journal_databases` across every team of *settings*."""
+    referenced: dict[str, str] = {}
+    unreadable: list[str] = []
+    for team in settings.teams.values():
+        team_referenced, team_unreadable = refresh_journal_databases(team)
+        referenced.update(team_referenced)
+        unreadable.extend(team_unreadable)
+    return referenced, unreadable
+
+
 def require_no_recovery(team: TeamSettings, env_name: str) -> None:
     path = Path(get_workspace_path(env_name, team.workspaces_dir)) / JOURNAL
     if path.exists():
@@ -286,7 +335,13 @@ def retry_refresh_cleanup(
             return warnings
         for path in root.glob("*.json"):
             token = path.stem
-            if not re.fullmatch(r"[a-f0-9]{32}", token):
+            # The token's length tells which naming minted the record: 32 hex
+            # for the legacy, team-less names that records on live servers
+            # still carry, ENV_REFRESH_TOKEN_CHARS for the team's namespace.
+            legacy = bool(re.fullmatch(r"[a-f0-9]{32}", token))
+            if not legacy and not re.fullmatch(
+                rf"[a-f0-9]{{{ENV_REFRESH_TOKEN_CHARS}}}", token
+            ):
                 continue
             try:
                 entry = json.loads(path.read_text())
@@ -308,7 +363,12 @@ def retry_refresh_cleanup(
                 # A crash during promotion leaves no obsolete DB decision. Do
                 # not infer one from a name or from an interrupted journal.
                 if entry.get("obsolete") in ("sync", "previous"):
-                    obsolete = "oduflow_" + entry["obsolete"] + "_" + token
+                    stage = entry["obsolete"]
+                    obsolete = (
+                        f"oduflow_{stage}_{token}"
+                        if legacy
+                        else get_env_refresh_db_name(team.team_id, stage, token)
+                    )
                     system_ops._exec_sql(
                         client,
                         settings,
@@ -401,8 +461,9 @@ def _refresh(
             client, settings, team, template
         ),
     )
-    token = uuid.uuid4().hex
-    staged_db, backup_db = "oduflow_sync_" + token, "oduflow_previous_" + token
+    token = uuid.uuid4().hex[:ENV_REFRESH_TOKEN_CHARS]
+    staged_db = get_env_refresh_db_name(team.team_id, "sync", token)
+    backup_db = get_env_refresh_db_name(team.team_id, "previous", token)
     workspace = Path(get_workspace_path(env_name, team.workspaces_dir))
     stage = workspace / (".template-stage-" + token)
     cleanup = _cleanup_dir(team) / (token + ".json")

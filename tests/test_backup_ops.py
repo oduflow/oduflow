@@ -894,6 +894,57 @@ def test_prune_requires_complete_manifest_inventory(tmp_path, monkeypatch, failu
     ]
 
 
+def test_interactive_refresh_skips_unreadable_manifests(tmp_path, monkeypatch):
+    """One truncated manifest made every refresh fail, so the operator could
+    not list the valid snapshots at all. Only pruning needs all of them."""
+    import json
+
+    from oduflow.chunkstore import LocalStorage
+
+    settings, team = _restore_settings(tmp_path)
+    storage = LocalStorage(str(tmp_path / "store"))
+    for i in (1, 2):
+        sid = f"2024010{i}T000000Z"
+        manifest = {
+            **_manifest(i),
+            "id": sid,
+            "team": team.team_id,
+            "production": "erp",
+            "created_at": f"2024-01-0{i}T00:00:00+00:00",
+        }
+        manifest["db"]["key"] = (
+            f"{backup_ops._snapshot_prefix(settings.backup, team, 'erp')}/db/{sid}.pgdump"
+        )
+        backup_ops._cache_manifest(team, "erp", manifest)
+        storage.put(
+            f"manifests/{sid}.json", b"{" if i == 1 else json.dumps(manifest).encode()
+        )
+    monkeypatch.setattr(
+        backup_ops.production_registry, "list_productions", lambda _: {"erp": {}}
+    )
+    monkeypatch.setattr(backup_ops.production_registry, "get_production", lambda *_: {})
+    monkeypatch.setattr(backup_ops.s3_client, "S3Storage", lambda *_: storage)
+
+    with pytest.raises(PrerequisiteNotMetError, match="retry before pruning"):
+        backup_ops.list_snapshots(settings, team, "erp", refresh=True)
+
+    skipped: list[str] = []
+    listed = backup_ops.list_snapshots(
+        settings, team, "erp", refresh=True, skipped=skipped
+    )
+    assert [m["id"] for m in listed] == ["20240102T000000Z"]
+    assert skipped == ["manifests/20240101T000000Z.json"]
+    # A failed read proves nothing, so the cached copy survives.
+    assert [m["id"] for m in backup_ops.list_snapshots(settings, team, "erp")] == [
+        "20240101T000000Z",
+        "20240102T000000Z",
+    ]
+    with patch.object(backup_ops.chunkstore, "prune") as prune:
+        with pytest.raises(PrerequisiteNotMetError, match="manifest"):
+            backup_ops.prune_backups(settings, team)
+        prune.assert_not_called()
+
+
 def test_failed_filestore_compensation_keeps_production_stopped(tmp_path, monkeypatch):
     settings, _ = _restore_settings(tmp_path)
     container = MagicMock()
@@ -931,6 +982,49 @@ def test_failed_filestore_compensation_keeps_production_stopped(tmp_path, monkey
     assert (old / "attachment").read_text() == "original"
 
 
+def test_failed_install_without_previous_filestore_restarts_production(
+    tmp_path, monkeypatch
+):
+    """A production that never stored an attachment has no filestore. A failed
+    install leaves exactly that state, so the rollback is complete and the
+    production must come back up instead of staying stopped."""
+    settings, _ = _restore_settings(tmp_path)
+    container = MagicMock()
+    live, staged, old = (tmp_path / name for name in ("live", "staged", ".old-erp"))
+    staged.mkdir()
+    replace = os.replace
+
+    def fail_install(src, dst):
+        if dst == str(live):
+            raise OSError("cross-device link")
+        return replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", fail_install)
+    with (
+        patch.object(backup_ops, "_exec_sql"),
+        patch("oduflow.wal_monitor.assert_writable"),
+        pytest.raises(OSError, match="cross-device link"),
+    ):
+        backup_ops._commit_restored_pair(
+            None,
+            settings,
+            "erp",
+            container,
+            True,
+            "live",
+            "restore",
+            "old",
+            str(staged),
+            str(live),
+            str(old),
+            "pg",
+        )
+    container.stop.assert_called_once()
+    container.start.assert_called_once()
+    assert not live.exists()
+    assert not old.exists()
+
+
 def test_pre_update_snapshot_respects_other_process_pruning(tmp_path, monkeypatch):
     from oduflow.errors import BusyError
     from oduflow.locking import LockManager, prod_backups_lock_key
@@ -938,17 +1032,47 @@ def test_pre_update_snapshot_respects_other_process_pruning(tmp_path, monkeypatc
     settings, team = _restore_settings(tmp_path)
     directory = str(tmp_path / ".locks")
     monkeypatch.setattr(production_ops, "pre_update_hooks", [])
+    monkeypatch.setattr(backup_ops, "_PRE_UPDATE_BACKUP_WAIT_SECONDS", 0.2)
     backup_ops.register_pre_update_hook(LockManager(directory))
     (hook,) = production_ops.pre_update_hooks
     with patch.object(backup_ops, "snapshot_production") as snapshot:
         with (
             LockManager(directory).env_lock(prod_backups_lock_key(team.team_id)),
-            pytest.raises(BusyError),
+            pytest.raises(BusyError, match="Skipped the pre-update snapshot"),
         ):
             hook(settings, team, "erp")
         snapshot.assert_not_called()
         hook(settings, team, "erp")
         snapshot.assert_called_once_with(settings, team, "erp", trigger="pre-update")
+
+
+def test_pre_update_snapshot_waits_for_a_running_backup(tmp_path, monkeypatch):
+    """A scheduled snapshot of another production holds the team's store. The
+    deploy used to skip its own snapshot at once and upgrade without one."""
+    import threading
+
+    from oduflow.locking import LockManager, prod_backups_lock_key
+
+    settings, team = _restore_settings(tmp_path)
+    directory = str(tmp_path / ".locks")
+    key = prod_backups_lock_key(team.team_id)
+    monkeypatch.setattr(production_ops, "pre_update_hooks", [])
+    locks = LockManager(directory)
+    backup_ops.register_pre_update_hook(locks)
+    (hook,) = production_ops.pre_update_hooks
+    other = LockManager(directory)
+    other.acquire_env(key, operation="scheduled backup")
+    release = threading.Timer(0.3, other.release_env, args=(key,))
+    release.start()
+    try:
+        with patch.object(backup_ops, "snapshot_production") as snapshot:
+            hook(settings, team, "erp")
+    finally:
+        release.cancel()
+    snapshot.assert_called_once_with(settings, team, "erp", trigger="pre-update")
+    # The hook released the store again.
+    with locks.env_lock(key):
+        pass
 
 
 def test_restore_checks_snapshot_identity_and_dump_prefix(tmp_path):
