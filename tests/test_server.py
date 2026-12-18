@@ -135,7 +135,7 @@ class TestCLIInitDestroy:
             patch("oduflow.postgres_migration.validate_configuration"),
             patch.object(server.migrations, "run_pending"),
             patch("oduflow.postgres_migration.upgrade"),
-            patch.object(server, "_ensure_initialized"),
+            patch.object(server, "_ensure_initialized") as initialize,
             patch.object(server.quotas, "apply_all"),
             patch.object(server, "_start_stdio") as mock_stdio,
             patch.object(server, "_start_http") as mock_http,
@@ -146,6 +146,7 @@ class TestCLIInitDestroy:
             (mock_http, mock_stdio) if expected == "http" else (mock_stdio, mock_http)
         )
         selected.assert_called_once_with()
+        initialize.assert_called_once_with(settings, serving_http=expected == "http")
         other.assert_not_called()
         mock_wait_for_docker.assert_called_once_with()
         assert server.settings_module.TRANSPORT == expected

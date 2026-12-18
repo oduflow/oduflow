@@ -190,6 +190,32 @@ def test_cli_input_error_is_one_line_without_traceback(tmp_path, capsys):
     ]
 
 
+def test_standalone_stack_apply_does_not_claim_http_upstream(tmp_path):
+    from oduflow import server
+
+    manifest = tmp_path / "oduflow.yaml"
+    manifest.write_text(_MANIFEST, encoding="utf-8")
+    settings = Settings(
+        base_data_dir=str(tmp_path), teams={"1": TeamSettings(team_id="1")}
+    )
+    with (
+        patch.object(
+            sys, "argv", ["oduflow", "--no-telemetry", "stack", "apply", str(manifest)]
+        ),
+        patch.object(server, "find_toml"),
+        patch.object(server, "_get_settings", return_value=settings),
+        patch("oduflow.postgres_migration.validate_configuration"),
+        patch("oduflow.postgres_migration.refuse_pending"),
+        patch.object(server.migrations, "run_pending"),
+        patch.object(server, "_ensure_initialized") as initialize,
+        patch.object(server.quotas, "apply_all"),
+        patch("oduflow.stack_ops.apply_stack", return_value=StackPlan("demo", ())),
+    ):
+        server._run_cli()
+
+    initialize.assert_called_once_with(settings, serving_http=False)
+
+
 def test_startup_stack_is_applied_before_server(tmp_path):
     from oduflow import server
 
@@ -225,7 +251,7 @@ def test_startup_stack_is_applied_before_server(tmp_path):
         patch("oduflow.postgres_migration.validate_configuration"),
         patch.object(server.migrations, "run_pending"),
         patch("oduflow.postgres_migration.upgrade"),
-        patch.object(server, "_ensure_initialized"),
+        patch.object(server, "_ensure_initialized") as initialize,
         patch.object(server.quotas, "apply_all"),
         patch(
             "oduflow.docker_ops.client.wait_for_docker",
@@ -243,3 +269,4 @@ def test_startup_stack_is_applied_before_server(tmp_path):
         server._run_cli()
 
     assert events == ["docker", "stack", "server"]
+    initialize.assert_called_once_with(settings, serving_http=True)

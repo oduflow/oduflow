@@ -1,8 +1,11 @@
 import logging
 import os
 import re
+import socket
 import time
 from typing import Any
+
+from docker.models.containers import Container
 
 import docker
 from docker import DockerClient
@@ -15,6 +18,104 @@ _HEX_ID_RE = re.compile(r"\b[0-9a-f]{12,64}\b")
 # Absolute paths: host mount sources, /var/lib/docker/volumes/..., and the
 # "/name" form Docker uses when it quotes a container name.
 _ABS_PATH_RE = re.compile(r"(?<![\w.-])/[\w.@:+-]+(?:/[\w.@:+-]+)*")
+
+
+# Container ID as it appears in this process' own /proc (see _own_container_id).
+_MOUNTINFO_ID_RE = re.compile(r"/containers/([0-9a-f]{64})")
+_CGROUP_ID_RE = re.compile(r"\b([0-9a-f]{64})\b")
+
+
+def _own_container_id() -> str:
+    """This container's full ID read from ``/proc``, or "" when not found.
+
+    The hostname is only the container ID when nothing overrode it, and
+    Compose always overrides it with the *service* name — which is not the
+    container's name either (``<project>-<service>-1``). So the ID is taken
+    from the runtime's own bookkeeping: the daemon bind-mounts
+    ``/var/lib/docker/containers/<id>/{hostname,hosts,resolv.conf}`` into every
+    container, which shows up in ``/proc/self/mountinfo``; cgroup v1 hosts name
+    the ID in ``/proc/self/cgroup``.
+    """
+    for path, pattern in (
+        ("/proc/self/mountinfo", _MOUNTINFO_ID_RE),
+        ("/proc/self/cgroup", _CGROUP_ID_RE),
+    ):
+        try:
+            with open(path) as f:
+                text = f.read()
+        except OSError:
+            continue
+        match = pattern.search(text)
+        if match:
+            return match.group(1)
+    return ""
+
+
+def _mounts_paths(container: Container, paths: tuple[str, ...]) -> bool:
+    destinations = [
+        os.path.normpath(mount["Destination"])
+        for mount in container.attrs.get("Mounts") or []
+        if mount.get("Destination")
+    ]
+    return all(
+        any(
+            path == dest or path.startswith(dest.rstrip("/") + "/")
+            for dest in destinations
+        )
+        for path in paths
+    )
+
+
+def _resolve_namespace_member(
+    client: DockerClient, owner: Container, paths: tuple[str, ...]
+) -> Container | None:
+    """Resolve container: mode when /proc names the namespace owner's mounts."""
+    modes = {
+        f"container:{owner.id}",
+        f"container:{owner.short_id}",
+        f"container:{owner.name}",
+        f"container:/{owner.name}",
+    }
+    members = [
+        member
+        for member in client.containers.list(sparse=True)
+        if (member.attrs.get("HostConfig") or {}).get("NetworkMode") in modes
+        and _mounts_paths(member, paths)
+    ]
+    if not members:
+        return owner
+    if len(members) != 1 or _mounts_paths(owner, paths):
+        # Both the owner and a member can bind the same directories. Avoid
+        # attaching another container to a network if identity is ambiguous.
+        return None
+    try:
+        return client.containers.get(members[0].id)
+    except docker.errors.NotFound:
+        return None
+
+
+def find_own_container(
+    client: DockerClient, *, mount_paths: tuple[str, ...] = ()
+) -> Container | None:
+    """Identify this process, using its mounts to disambiguate a namespace owner."""
+    seen: set[str] = set()
+    paths = tuple(os.path.normpath(path) for path in mount_paths if path)
+    for name in (
+        _own_container_id(),
+        os.environ.get("HOSTNAME", ""),
+        socket.gethostname(),
+    ):
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        try:
+            container = client.containers.get(name)
+        except docker.errors.NotFound:
+            continue
+        if paths:
+            return _resolve_namespace_member(client, container, paths)
+        return container
+    return None
 
 
 def docker_error_detail(exc: docker.errors.DockerException) -> str:

@@ -20,6 +20,7 @@ import pytest
 import docker
 from oduflow import config_schema, health
 from oduflow import settings as settings_mod
+from oduflow.docker_ops import client as docker_client
 from oduflow.docker_ops import system_ops
 from oduflow.errors import ConfigError
 from oduflow.settings import Settings, TeamSettings
@@ -353,7 +354,7 @@ class TestSelfMountCheck:
         monkeypatch.setenv("HOSTNAME", "abc123")
         with (
             patch("oduflow.self_update.in_container", return_value=True),
-            patch.object(health, "_own_container_id", return_value=""),
+            patch.object(docker_client, "_own_container_id", return_value=""),
         ):
             yield
 
@@ -465,7 +466,7 @@ class TestSelfMountCheck:
             ],
             hostname=cid,
         )
-        with patch.object(health, "_own_container_id", return_value=cid):
+        with patch.object(docker_client, "_own_container_id", return_value=cid):
             assert health._check_self_mounts(client, settings)["status"] == "ok"
 
     def test_off_when_own_container_is_not_found(self, settings):
@@ -473,6 +474,45 @@ class TestSelfMountCheck:
         result = health._check_self_mounts(client, settings)
         assert result["status"] == "off"
         assert "not verified" in result["detail"]
+
+    @pytest.mark.parametrize("both_mount_paths", [False, True])
+    def test_identifies_member_when_mountinfo_names_the_namespace_owner(
+        self, settings, both_mount_paths
+    ):
+        owner_id = "a" * 64
+        member_id = "b" * 64
+        owner = MagicMock(id=owner_id, short_id=owner_id[:12])
+        owner.name = "project-sidecar-1"
+        owner.attrs = {"Mounts": None}
+        member = MagicMock(id=member_id)
+        member.attrs = {
+            "HostConfig": {"NetworkMode": f"container:{owner_id}"},
+            "Mounts": [
+                _same_path_bind(settings.base_data_dir),
+                _same_path_bind(settings.etc_dir),
+            ],
+        }
+        if both_mount_paths:
+            owner.attrs["Mounts"] = member.attrs["Mounts"]
+        unrelated = MagicMock(id="c" * 64)
+        unrelated.attrs = {
+            "HostConfig": member.attrs["HostConfig"],
+            "Mounts": [_same_path_bind(settings.etc_dir)],
+        }
+        client = MagicMock()
+        client.containers.get.side_effect = {
+            owner_id: owner,
+            member_id: member,
+        }.__getitem__
+        client.containers.list.return_value = [owner, unrelated, member]
+        with patch.object(docker_client, "_own_container_id", return_value=owner_id):
+            result = health._check_self_mounts(client, settings)
+        if both_mount_paths:
+            assert result["status"] == "off"
+            client.containers.get.assert_called_once_with(owner_id)
+        else:
+            assert result["status"] == "ok"
+            client.containers.get.assert_called_with(member_id)
 
     def test_off_when_inspecting_own_container_raises(self, settings):
         client = MagicMock()
@@ -544,15 +584,16 @@ class TestSelfMountCheck:
             patch.object(
                 server.system_ops,
                 "init_system",
-                side_effect=lambda s: order.append("init"),
-            ),
+                side_effect=lambda s, **kwargs: order.append("init"),
+            ) as init,
             patch("oduflow.backup_ops.register_pre_update_hook"),
             patch.object(server.git_ops, "ensure_ssh_key", return_value=False),
             patch.object(server, "_managed_bundled_files", return_value=[]),
             patch.object(server.env_ops, "reconcile_overlay_mounts", return_value=[]),
             patch("oduflow.telemetry.record_startup", return_value="id"),
         ):
-            server._ensure_initialized(settings)
+            server._ensure_initialized(settings, serving_http=False)
+        init.assert_called_once_with(settings, serving_http=False)
         assert order == ["check", "init"]
 
     def test_collect_health_reports_but_does_not_degrade(self, settings):
@@ -606,7 +647,7 @@ def test_container_id_is_read_from_mountinfo(tmp_path, monkeypatch):
         raise OSError("no such file")
 
     monkeypatch.setattr("builtins.open", _open)
-    assert health._own_container_id() == cid
+    assert docker_client._own_container_id() == cid
 
 
 def test_dashboard_renders_the_mounts_chip():
@@ -618,4 +659,4 @@ def test_dashboard_renders_the_mounts_chip():
 @pytest.mark.skipif(sys.platform != "linux", reason="shape of /proc is Linux-only")
 def test_own_container_id_does_not_raise_outside_a_container():
     # Either "" or a real ID; the point is it never raises.
-    assert isinstance(health._own_container_id(), str)
+    assert isinstance(docker_client._own_container_id(), str)
