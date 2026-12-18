@@ -23,7 +23,9 @@ import time
 import uuid
 from collections.abc import Callable, Iterator
 from importlib.metadata import PackageNotFoundError, version
+from ipaddress import IPv4Address
 from typing import Any
+from urllib.parse import urlsplit
 
 import docker
 from docker import DockerClient
@@ -33,6 +35,7 @@ from oduflow.docker_ops import build_ops, image_cleanup, pgvector
 from oduflow.docker_ops.client import (
     chown_recursive,
     container_env,
+    find_own_container,
     get_client,
     get_odoo_uid_gid,
     run_for_output,
@@ -75,6 +78,7 @@ _BUNDLED_PG_CONF = _PACKAGE_ROOT / "templates" / "postgresql.conf"
 _BUNDLED_ODOO_CONF = _PACKAGE_ROOT / "templates" / "odoo.conf"
 _BUNDLED_SANITIZE_DIR = _PACKAGE_ROOT / "templates"
 _PG_RESTORE_HELPER_IMAGE = "postgres:17"
+_DOCKER_HOST_GATEWAY = "host.docker.internal"
 _FILESTORE_HASH_RE = re.compile(r"^[0-9a-f]{40}$", re.IGNORECASE)
 _ARCHIVE_SUFFIXES = (
     ".zip",
@@ -537,13 +541,12 @@ def _route_entrypoint(settings: Settings) -> dict[str, Any]:
     return {"entryPoints": ["web"]}
 
 
-def _resolve_upstream_url(url: str) -> str:
+def _resolve_upstream_url(url: str, host_gateway: str = _DOCKER_HOST_GATEWAY) -> str:
     """Make a host-loopback upstream reachable from inside the Traefik container.
 
     A route target of ``http://127.0.0.1:PORT`` (or ``localhost``) means "a
     service listening on the host", but inside the Traefik container 127.0.0.1 is
-    the container's own loopback. Rewrite it to ``host.docker.internal`` (mapped
-    to host-gateway on the container) so the documented simple case just works.
+    the container's own loopback. Rewrite it to the reachable host gateway.
 
     Only ``http://`` loopbacks are rewritten. Rewriting an ``https://localhost``
     upstream would make Traefik verify the backend certificate against
@@ -553,20 +556,119 @@ def _resolve_upstream_url(url: str) -> str:
     file with a ``serversTransport``. Non-loopback upstreams pass through.
     """
     return re.sub(
-        r"^(http://)(127\.0\.0\.1|localhost)(?=[:/]|$)",
-        r"\1host.docker.internal",
+        r"^http://(127\.0\.0\.1|localhost|host\.docker\.internal)(?=[:/]|$)",
+        f"http://{host_gateway}",
         url,
     )
 
 
-def _write_traefik_dynamic_config(settings: Settings, config_path: str) -> None:
+def _own_traefik_upstream(client: DockerClient, settings: Settings) -> str:
+    """Reach a containerized Oduflow over Docker DNS on the shared bridge."""
+    container = find_own_container(client)
+    if container is None:
+        logger.warning(
+            "Cannot identify the Oduflow container for direct Traefik routing; "
+            "using %s",
+            _DOCKER_HOST_GATEWAY,
+        )
+        return _DOCKER_HOST_GATEWAY
+    name = container.name
+    host_config = container.attrs.get("HostConfig") or {}
+    if (
+        not isinstance(name, str)
+        or not name
+        or host_config.get("NetworkMode") == "host"
+    ):
+        return _DOCKER_HOST_GATEWAY
+
+    networks = container.attrs.get("NetworkSettings", {}).get("Networks") or {}
+    if settings.shared_network not in networks:
+        network = client.networks.get(settings.shared_network)
+        try:
+            network.connect(container)
+        except docker.errors.APIError as exc:
+            if "already exists" not in str(exc).lower():
+                raise
+
+    bindings = host_config.get("PortBindings") or {}
+    if bindings.get(f"{settings.port}/tcp"):
+        logger.warning(
+            "The Oduflow container publishes TCP port %s on the host. "
+            "Traefik uses Docker DNS directly; remove the backend port mapping "
+            "from the container configuration and recreate it to limit access "
+            "to Traefik's published ports.",
+            settings.port,
+        )
+    return name
+
+
+def _local_bridge_gateway(
+    client: DockerClient, network_name: str
+) -> tuple[str, str] | None:
+    if sys.platform != "linux":
+        return None
+    try:
+        network = client.networks.get(network_name)
+    except docker.errors.NotFound:
+        return None
+    if network.attrs.get("Driver") != "bridge":
+        return None
+    options = network.attrs.get("Options") or {}
+    bridge = options.get("com.docker.network.bridge.name") or "br-" + network.id[:12]
+    # Docker Desktop and remote daemons have a different host network namespace.
+    if not pathlib.Path("/sys/class/net", bridge).is_dir():
+        return None
+    for config in network.attrs.get("IPAM", {}).get("Config") or []:
+        gateway = config.get("Gateway")
+        if gateway and ":" not in gateway:
+            return bridge, str(IPv4Address(gateway))
+    return None
+
+
+def _traefik_upstream_hosts(
+    client: DockerClient, settings: Settings
+) -> tuple[str, str]:
+    """Return Oduflow's upstream host and the host used for local static routes."""
+    from oduflow.self_update import in_container
+
+    traefik_enabled = settings.routing_mode == "traefik"
+    if in_container():
+        upstream = (
+            _own_traefik_upstream(client, settings)
+            if traefik_enabled
+            else _DOCKER_HOST_GATEWAY
+        )
+        return upstream, _DOCKER_HOST_GATEWAY
+
+    local_bridge = _local_bridge_gateway(client, settings.shared_network)
+    if local_bridge is None:
+        return _DOCKER_HOST_GATEWAY, _DOCKER_HOST_GATEWAY
+
+    bridge, gateway = local_bridge
+    ports = {settings.port} if traefik_enabled else set()
+    if traefik_enabled:
+        for route in settings.extra_routes:
+            target = urlsplit(_resolve_upstream_url(route.url, gateway))
+            if target.scheme == "http" and target.hostname == gateway:
+                ports.add(target.port if target.port is not None else 80)
+    _ensure_iptables_accept(bridge, gateway, ports, settings.shared_network)
+    return gateway, gateway
+
+
+def _write_traefik_dynamic_config(
+    settings: Settings,
+    config_path: str,
+    *,
+    upstream_host: str = _DOCKER_HOST_GATEWAY,
+    host_gateway: str = _DOCKER_HOST_GATEWAY,
+) -> None:
     """Generate Traefik dynamic config: route each team hostname to Oduflow, plus
     any static ``[route.*]`` entries to their external upstreams."""
     routers: dict[str, Any] = {}
     services: dict[str, Any] = {
         "oduflow": {
             "loadBalancer": {
-                "servers": [{"url": f"http://host.docker.internal:{settings.port}"}]
+                "servers": [{"url": f"http://{upstream_host}:{settings.port}"}]
             }
         }
     }
@@ -602,7 +704,9 @@ def _write_traefik_dynamic_config(settings: Settings, config_path: str) -> None:
             **_route_entrypoint(settings),
         }
         services[name] = {
-            "loadBalancer": {"servers": [{"url": _resolve_upstream_url(route.url)}]}
+            "loadBalancer": {
+                "servers": [{"url": _resolve_upstream_url(route.url, host_gateway)}]
+            }
         }
 
     if not routers:
@@ -622,6 +726,7 @@ def _write_traefik_dynamic_config(settings: Settings, config_path: str) -> None:
 
 
 def _ensure_traefik(client: DockerClient, settings: Settings) -> None:
+    upstream_host, host_gateway = _traefik_upstream_hosts(client, settings)
     if settings.routing_mode != "traefik":
         return
 
@@ -651,7 +756,10 @@ def _ensure_traefik(client: DockerClient, settings: Settings) -> None:
     traefik_dynamic_dir = os.path.join(settings.etc_dir, "traefik-dynamic")
     os.makedirs(traefik_dynamic_dir, exist_ok=True)
     _write_traefik_dynamic_config(
-        settings, os.path.join(traefik_dynamic_dir, "oduflow.yml")
+        settings,
+        os.path.join(traefik_dynamic_dir, "oduflow.yml"),
+        upstream_host=upstream_host,
+        host_gateway=host_gateway,
     )
 
     try:
@@ -4939,29 +5047,73 @@ def _reconcile_pg_hba(
     return True
 
 
-def _ensure_iptables_accept(client: DockerClient, network_name: str) -> None:
+def _ensure_iptables_accept(
+    bridge: str, gateway: str, ports: set[int], network_name: str
+) -> None:
+    """Reconcile the tagged host INPUT rules for Traefik's HTTP upstreams."""
+    comment = f"oduflow-traefik:{network_name}"
+    iptables = ["iptables", "-w", "5"]
     try:
-        net = client.networks.get(network_name)
-        bridge_iface = "br-" + net.id[:12]
-    except docker.errors.NotFound:
-        return
-    try:
-        subprocess.run(
-            ["iptables", "-C", "INPUT", "-i", bridge_iface, "-j", "ACCEPT"],
-            check=True,
-            capture_output=True,
+        current = subprocess.run(
+            [*iptables, "-S", "INPUT"], check=True, capture_output=True, text=True
         )
-        logger.debug("iptables ACCEPT rule already exists for %s", bridge_iface)
-    except (subprocess.CalledProcessError, FileNotFoundError):
-        try:
+        rules = set()
+        for line in current.stdout.splitlines():
+            if line.startswith("-A INPUT ") and comment in line:
+                existing = tuple(shlex.split(line)[2:])
+                if (
+                    "--comment" in existing
+                    and existing[existing.index("--comment") + 1] == comment
+                ):
+                    rules.add(existing)
+
+        desired = {
+            (
+                "-d",
+                f"{gateway}/32",
+                "-i",
+                bridge,
+                "-p",
+                "tcp",
+                "-m",
+                "tcp",
+                "--dport",
+                str(port),
+                "-m",
+                "comment",
+                "--comment",
+                comment,
+                "-j",
+                "ACCEPT",
+            )
+            for port in ports
+        }
+        for rule in sorted(desired - rules):
             subprocess.run(
-                ["iptables", "-I", "INPUT", "-i", bridge_iface, "-j", "ACCEPT"],
+                [*iptables, "-I", "INPUT", *rule],
                 check=True,
                 capture_output=True,
+                text=True,
             )
-            logger.info("Added iptables ACCEPT rule for interface %s", bridge_iface)
-        except (subprocess.CalledProcessError, FileNotFoundError) as exc:
-            logger.warning("Could not add iptables rule for %s: %s", bridge_iface, exc)
+            logger.info("Added Traefik firewall rule: %s", shlex.join(rule))
+        for obsolete_rule in sorted(rules - desired):
+            subprocess.run(
+                [*iptables, "-D", "INPUT", *obsolete_rule],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+    except (subprocess.CalledProcessError, FileNotFoundError) as exc:
+        detail = (
+            (exc.stderr or "").strip()
+            if isinstance(exc, subprocess.CalledProcessError)
+            else ""
+        )
+        logger.warning(
+            "Could not reconcile Traefik firewall rules for %s: %s",
+            bridge,
+            detail or exc,
+        )
 
 
 def restrict_maintenance_databases(
@@ -5044,8 +5196,6 @@ def init_system(
     except docker.errors.NotFound:
         client.networks.create(settings.shared_network, labels=system_labels)
         logger.info("Created network %s", settings.shared_network)
-
-    _ensure_iptables_accept(client, settings.shared_network)
 
     _ensure_traefik(client, settings)
 

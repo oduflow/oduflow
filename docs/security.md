@@ -656,9 +656,20 @@ production database.
   lifecycle rule that expires noncurrent versions, or storage will keep
   growing.
 
-## iptables rule
+## Traefik backend and the host firewall
 
-On startup, an `iptables ACCEPT` rule is automatically added for the `oduflow-net` Docker bridge interface. This ensures that containers on the shared network can communicate with the host (required for Traefik `host.docker.internal` routing and PostgreSQL access). If `iptables` is not available, the rule is skipped with a warning.
+On a native Linux installation with a local Docker bridge, Traefik reaches the
+Oduflow HTTP backend at the IPv4 gateway of `oduflow-net`. At startup Oduflow
+reconciles tagged `iptables` INPUT rules scoped to the shared bridge, that
+gateway address and the backend TCP port. It also covers HTTP ports explicitly
+configured as host-local targets under `[route.*]`. The rules are restored at
+boot when Oduflow starts as a service. If `iptables` is unavailable or rejects
+the update, Oduflow logs a warning.
+
+With Oduflow in a regular Docker bridge container, Traefik uses Docker DNS on
+`oduflow-net` for the Oduflow backend. This path requires no host INPUT
+exception. Remove the backend's port publication from existing Traefik-mode
+deployments as described in [Docker Compose](docker.md#traefik-mode).
 
 ## Odoo security defaults
 

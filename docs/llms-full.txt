@@ -1416,9 +1416,12 @@ This will:
 3. Run `systemctl daemon-reload`
 4. Enable the service for auto-start on boot
 
-The unit is ordered after `docker.service` and `containerd.service`, restarts
-always, and has no start-rate limit, so a host that upgrades Docker underneath
-Oduflow cannot leave the service parked in `failed`.
+The unit is ordered after `docker.service`, `containerd.service` and
+`ufw.service` when UFW is enabled. In Traefik mode, Oduflow restores the
+[backend firewall rules](security.md#traefik-backend-and-the-host-firewall)
+when the service starts. The unit restarts always and has no start-rate limit,
+so a host that upgrades Docker underneath Oduflow cannot leave the service
+parked in `failed`.
 
 The needrestart snippet excludes `oduflow.service` from needrestart's automatic
 restarts. Oduflow drives the Docker daemon; when `unattended-upgrades` restarts
@@ -11336,6 +11339,16 @@ one browser profile.
    - Routes requests to the correct Odoo container based on the subdomain
    - Also routes the Oduflow server itself via the team `hostname`
 
+### Ubuntu with UFW
+
+For a native installation, use the [systemd service](installation.md#auto-start-with-systemd)
+to restore Oduflow's scoped firewall rules on boot. Traefik uses the gateway of
+`oduflow-net` to reach the host backend. With a [Docker Compose installation](docker.md#traefik-mode),
+Traefik reaches the backend over the shared Docker network and the Oduflow
+service has no published backend port. The public entrypoints use TCP 80 and,
+when Traefik terminates TLS, TCP 443. Preserve your host access policy for
+those entrypoints and SSH.
+
 ## Hostname and certificate strategies
 
 The default `environment_hostname_mode = "branch"` keeps descriptive and
@@ -11443,10 +11456,12 @@ a `tls = false` upstream, it is served over plain HTTP on port 80.
 Notes:
 
 - **`127.0.0.1` / `localhost` mean "on the Docker host".** Traefik runs in a
-  container, so Oduflow rewrites an `http://` loopback upstream to
-  `host.docker.internal` (mapped to the host gateway). So `http://127.0.0.1:3000`
-  reaches a service listening on port 3000 of the host. Use the real IP/hostname
-  for anything off the host. An `https://localhost` upstream is **not** rewritten
+  container, so Oduflow rewrites an `http://` loopback upstream to a host gateway.
+  A native Linux install with a local Docker bridge uses the `oduflow-net`
+  gateway. Other layouts use `host.docker.internal`. The backend on port 3000
+  in `http://127.0.0.1:3000` must listen on the selected gateway address or all
+  host interfaces. Use the real IP/hostname for anything off the host.
+  An `https://localhost` upstream is **not** rewritten
   (that would break backend TLS certificate verification) — for a TLS backend on
   the host, use its real hostname or a drop-in dynamic file with a
   `serversTransport`.
@@ -12511,9 +12526,20 @@ production database.
   lifecycle rule that expires noncurrent versions, or storage will keep
   growing.
 
-## iptables rule
+## Traefik backend and the host firewall
 
-On startup, an `iptables ACCEPT` rule is automatically added for the `oduflow-net` Docker bridge interface. This ensures that containers on the shared network can communicate with the host (required for Traefik `host.docker.internal` routing and PostgreSQL access). If `iptables` is not available, the rule is skipped with a warning.
+On a native Linux installation with a local Docker bridge, Traefik reaches the
+Oduflow HTTP backend at the IPv4 gateway of `oduflow-net`. At startup Oduflow
+reconciles tagged `iptables` INPUT rules scoped to the shared bridge, that
+gateway address and the backend TCP port. It also covers HTTP ports explicitly
+configured as host-local targets under `[route.*]`. The rules are restored at
+boot when Oduflow starts as a service. If `iptables` is unavailable or rejects
+the update, Oduflow logs a warning.
+
+With Oduflow in a regular Docker bridge container, Traefik uses Docker DNS on
+`oduflow-net` for the Oduflow backend. This path requires no host INPUT
+exception. Remove the backend's port publication from existing Traefik-mode
+deployments as described in [Docker Compose](docker.md#traefik-mode).
 
 ## Odoo security defaults
 
@@ -12802,7 +12828,7 @@ docker build -t oduflow .
 
 ## Run
 
-### Minimal example
+### Minimal example (port routing)
 
 ```bash
 docker run -d \
@@ -12814,7 +12840,7 @@ docker run -d \
   oduflow
 ```
 
-### Full example with all typical options
+### Full example with all typical options (port routing)
 
 ```bash
 docker run -d \
@@ -12853,7 +12879,7 @@ docker network connect oduflow-net oduflow
 
 Alternatively, start with `--network oduflow-net` if the network already exists.
 
-Shared infrastructure (Docker network, PostgreSQL, team directories) is initialized automatically on startup — no separate init step needed.
+Shared infrastructure (Docker network, PostgreSQL, team directories) is initialized automatically on startup — no separate init step needed. In Traefik mode Oduflow also connects its own container to the shared network if needed.
 
 Oduflow also reconciles the active PostgreSQL `pg_hba.conf` with the actual
 subnets reported by Docker IPAM for `oduflow-net` and every per-team network.
@@ -12906,6 +12932,9 @@ See [Installation — Configuration Reference](installation.md#configuration-ref
 
 ## Docker Compose
 
+This example uses the default `[routing] mode = "port"`. The published port
+serves the dashboard and MCP directly.
+
 ```yaml
 services:
   oduflow:
@@ -12929,6 +12958,22 @@ networks:
 ```
 
 After `docker compose up -d`, Oduflow initializes shared infrastructure automatically.
+
+### Traefik mode
+
+Set `[routing] mode = "traefik"` and configure the team hostname as described
+in [Traefik routing](traefik.md#setup). Use the same Compose file with the
+`ports` section removed from the Oduflow service. Traefik publishes the
+public entrypoints and reaches the Oduflow container by its Docker DNS name
+on `oduflow-net`. Leave the service attached to this network.
+
+On an existing Compose installation, apply the edited file with
+`docker compose up -d` to recreate the Oduflow container and remove the old
+binding. For `docker run`, recreate the container with its original mounts
+and restart policy, omitting `-p 8000:8000`. Docker handles published ports
+before UFW's host INPUT rules, so an old publish on all addresses can still
+make the backend reachable directly. See
+[Docker packet filtering and UFW](https://docs.docker.com/engine/network/packet-filtering-firewalls/#docker-and-ufw).
 
 ### Credentials from environment variables
 

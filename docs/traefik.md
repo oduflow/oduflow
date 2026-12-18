@@ -74,6 +74,16 @@ one browser profile.
    - Routes requests to the correct Odoo container based on the subdomain
    - Also routes the Oduflow server itself via the team `hostname`
 
+### Ubuntu with UFW
+
+For a native installation, use the [systemd service](installation.md#auto-start-with-systemd)
+to restore Oduflow's scoped firewall rules on boot. Traefik uses the gateway of
+`oduflow-net` to reach the host backend. With a [Docker Compose installation](docker.md#traefik-mode),
+Traefik reaches the backend over the shared Docker network and the Oduflow
+service has no published backend port. The public entrypoints use TCP 80 and,
+when Traefik terminates TLS, TCP 443. Preserve your host access policy for
+those entrypoints and SSH.
+
 ## Hostname and certificate strategies
 
 The default `environment_hostname_mode = "branch"` keeps descriptive and
@@ -181,10 +191,12 @@ a `tls = false` upstream, it is served over plain HTTP on port 80.
 Notes:
 
 - **`127.0.0.1` / `localhost` mean "on the Docker host".** Traefik runs in a
-  container, so Oduflow rewrites an `http://` loopback upstream to
-  `host.docker.internal` (mapped to the host gateway). So `http://127.0.0.1:3000`
-  reaches a service listening on port 3000 of the host. Use the real IP/hostname
-  for anything off the host. An `https://localhost` upstream is **not** rewritten
+  container, so Oduflow rewrites an `http://` loopback upstream to a host gateway.
+  A native Linux install with a local Docker bridge uses the `oduflow-net`
+  gateway. Other layouts use `host.docker.internal`. The backend on port 3000
+  in `http://127.0.0.1:3000` must listen on the selected gateway address or all
+  host interfaces. Use the real IP/hostname for anything off the host.
+  An `https://localhost` upstream is **not** rewritten
   (that would break backend TLS certificate verification) — for a TLS backend on
   the host, use its real hostname or a drop-in dynamic file with a
   `serversTransport`.

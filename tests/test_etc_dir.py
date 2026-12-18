@@ -20,6 +20,7 @@ import pytest
 import docker
 from oduflow import config_schema, health
 from oduflow import settings as settings_mod
+from oduflow.docker_ops import client as docker_client
 from oduflow.docker_ops import system_ops
 from oduflow.errors import ConfigError
 from oduflow.settings import Settings, TeamSettings
@@ -353,7 +354,7 @@ class TestSelfMountCheck:
         monkeypatch.setenv("HOSTNAME", "abc123")
         with (
             patch("oduflow.self_update.in_container", return_value=True),
-            patch.object(health, "_own_container_id", return_value=""),
+            patch.object(docker_client, "_own_container_id", return_value=""),
         ):
             yield
 
@@ -465,7 +466,7 @@ class TestSelfMountCheck:
             ],
             hostname=cid,
         )
-        with patch.object(health, "_own_container_id", return_value=cid):
+        with patch.object(docker_client, "_own_container_id", return_value=cid):
             assert health._check_self_mounts(client, settings)["status"] == "ok"
 
     def test_off_when_own_container_is_not_found(self, settings):
@@ -606,7 +607,7 @@ def test_container_id_is_read_from_mountinfo(tmp_path, monkeypatch):
         raise OSError("no such file")
 
     monkeypatch.setattr("builtins.open", _open)
-    assert health._own_container_id() == cid
+    assert docker_client._own_container_id() == cid
 
 
 def test_dashboard_renders_the_mounts_chip():
@@ -618,4 +619,4 @@ def test_dashboard_renders_the_mounts_chip():
 @pytest.mark.skipif(sys.platform != "linux", reason="shape of /proc is Linux-only")
 def test_own_container_id_does_not_raise_outside_a_container():
     # Either "" or a real ID; the point is it never raises.
-    assert isinstance(health._own_container_id(), str)
+    assert isinstance(docker_client._own_container_id(), str)

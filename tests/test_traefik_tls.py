@@ -127,6 +127,107 @@ class TestWriteDynamicConfig:
         )
 
 
+def test_native_traefik_uses_the_local_bridge_gateway(tmp_path):
+    settings = _traefik_settings(
+        tmp_path,
+        False,
+        [ExtraRoute("local", "api.example.com", "http://localhost:3000")],
+    )
+    client = MagicMock()
+    bridge = client.networks.get.return_value
+    bridge.attrs = {
+        "Driver": "bridge",
+        "Options": {"com.docker.network.bridge.name": "oduflow-br"},
+        "IPAM": {"Config": [{"Gateway": "fd00::1"}, {"Gateway": "172.20.0.1"}]},
+    }
+
+    def local_interface(path):
+        return str(path) == "/sys/class/net/oduflow-br"
+
+    with (
+        patch("oduflow.self_update.in_container", return_value=False),
+        patch.object(system_ops.sys, "platform", "linux"),
+        patch.object(system_ops.pathlib.Path, "is_dir", local_interface),
+        patch.object(system_ops, "_ensure_iptables_accept") as firewall,
+    ):
+        system_ops._ensure_traefik(client, settings)
+
+    firewall.assert_called_once_with(
+        "oduflow-br", "172.20.0.1", {8000, 3000}, "oduflow-net"
+    )
+    config = json.loads((tmp_path / "traefik-dynamic" / "oduflow.yml").read_text())
+    services = config["http"]["services"]
+    assert services["oduflow"]["loadBalancer"]["servers"] == [
+        {"url": "http://172.20.0.1:8000"}
+    ]
+    assert services["oduflow-route-local"]["loadBalancer"]["servers"] == [
+        {"url": "http://172.20.0.1:3000"}
+    ]
+
+
+@pytest.mark.parametrize("connected", [False, True])
+def test_container_traefik_uses_docker_dns(tmp_path, connected, caplog):
+    settings = _traefik_settings(tmp_path, False)
+    client = MagicMock()
+    network = MagicMock()
+    team_network = MagicMock()
+    client.networks.get.side_effect = {
+        "oduflow-net": network,
+        "oduflow-1-net": team_network,
+    }.__getitem__
+    own = MagicMock(name="oduflow_container")
+    own.name = "custom-project-oduflow-1"
+    own.attrs = {
+        "HostConfig": {
+            "NetworkMode": "custom-project_default",
+            "PortBindings": {"8000/tcp": [{"HostIp": "", "HostPort": "8000"}]},
+        },
+        "NetworkSettings": {"Networks": {"oduflow-net": {}} if connected else {}},
+    }
+    with (
+        patch("oduflow.self_update.in_container", return_value=True),
+        patch.object(system_ops, "find_own_container", return_value=own),
+        patch.object(system_ops, "_ensure_iptables_accept") as firewall,
+    ):
+        system_ops._ensure_traefik(client, settings)
+
+    if connected:
+        network.connect.assert_not_called()
+    else:
+        network.connect.assert_called_once_with(own)
+    firewall.assert_not_called()
+    assert "publishes TCP port 8000 on the host" in caplog.text
+    config = json.loads((tmp_path / "traefik-dynamic" / "oduflow.yml").read_text())
+    assert config["http"]["services"]["oduflow"]["loadBalancer"]["servers"] == [
+        {"url": "http://custom-project-oduflow-1:8000"}
+    ]
+
+
+def test_firewall_reconciles_only_tagged_traefik_rules():
+    def rule(port):
+        return (
+            f"-d 172.20.0.1/32 -i br-shared -p tcp -m tcp --dport {port} "
+            "-m comment --comment oduflow-traefik:oduflow-net -j ACCEPT"
+        )
+
+    with patch.object(system_ops.subprocess, "run") as iptables:
+        iptables.return_value.stdout = (
+            "-P INPUT DROP\n"
+            "-A INPUT -i br-tenant -j ACCEPT\n"
+            f"-A INPUT {rule(8000)}\n"
+            f"-A INPUT {rule(9000)}\n"
+        )
+        system_ops._ensure_iptables_accept(
+            "br-shared", "172.20.0.1", {8000, 3000}, "oduflow-net"
+        )
+
+    assert [call.args[0][3:] for call in iptables.call_args_list] == [
+        ["-S", "INPUT"],
+        ["-I", "INPUT", *rule(3000).split()],
+        ["-D", "INPUT", *rule(9000).split()],
+    ]
+
+
 class TestEnsureTraefik:
     def _client_no_container(self):
         client = MagicMock()
