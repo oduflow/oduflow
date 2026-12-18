@@ -7207,7 +7207,7 @@ def _apply_branding() -> None:
     logger.info("MCP server presented as %s (white label)", brand.name)
 
 
-def _ensure_initialized(settings: Settings) -> None:
+def _ensure_initialized(settings: Settings, *, serving_http: bool = True) -> None:
     """Ensure shared infrastructure and per-team directories exist (idempotent)."""
     from oduflow import prereqs
 
@@ -7222,7 +7222,7 @@ def _ensure_initialized(settings: Settings) -> None:
     from oduflow import health
 
     health.warn_if_dirs_unreachable(settings)
-    system_ops.init_system(settings)
+    system_ops.init_system(settings, serving_http=serving_http)
 
     # Snapshot-before-deploy hook (no-op while [backup] is unconfigured).
     from oduflow import backup_ops
@@ -9309,7 +9309,7 @@ def _run_cli() -> None:
             postgres_migration.validate_configuration(_settings)
             migrations.run_pending(_settings)
             postgres_migration.upgrade(_settings)
-            _ensure_initialized(_settings)
+            _ensure_initialized(_settings, serving_http=args.transport == "http")
             # XFS project setup refreshes inode ctime, which the staging sweep
             # uses to distinguish abandoned files from active restores.
             system_ops.sweep_pg_exchange(_settings)
@@ -9490,7 +9490,7 @@ def _run_cli() -> None:
                 postgres_migration.validate_configuration(_settings)
                 postgres_migration.refuse_pending(_settings)
                 migrations.run_pending(_settings)
-                _ensure_initialized(_settings)
+                _ensure_initialized(_settings, serving_http=False)
                 quotas.apply_all(_settings)
                 stack_result = apply_stack(
                     _settings,

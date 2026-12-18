@@ -659,12 +659,28 @@ production database.
 ## Traefik backend and the host firewall
 
 On a native Linux installation with a local Docker bridge, Traefik reaches the
-Oduflow HTTP backend at the IPv4 gateway of `oduflow-net`. At startup Oduflow
+Oduflow HTTP backend at the IPv4 gateway of `oduflow-net`. At startup the HTTP server
 reconciles tagged `iptables` INPUT rules scoped to the shared bridge, that
 gateway address and the backend TCP port. It also covers HTTP ports explicitly
 configured as host-local targets under `[route.*]`. The rules are restored at
 boot when Oduflow starts as a service. If `iptables` is unavailable or rejects
 the update, Oduflow logs a warning.
+
+After a switch to port mode, HTTP startup removes the tagged rules.
+`oduflow destroy` also removes them before deleting the shared network.
+Both operations require a detectable local bridge. If you already removed
+the network manually, review any remaining `oduflow-traefik:oduflow-net`
+rules on that host.
+
+**Upgrading from an older release.** Earlier native installations could add
+an untagged `-A INPUT -i br-… -j ACCEPT` rule for the entire shared bridge.
+It can remain in memory across a service restart. Check `iptables -S INPUT`
+and verify the rule's origin before removing it. Oduflow warns about this
+rule and leaves it in place because an operator may have added it. A reboot
+clears the temporary rule unless another service restores saved rules.
+Review the host firewall policy for
+[`host_mode` services](services.md#restricted-http-path-routes) that may have
+relied on this broad access.
 
 With Oduflow in a regular Docker bridge container, Traefik uses Docker DNS on
 `oduflow-net` for the Oduflow backend. This path requires no host INPUT

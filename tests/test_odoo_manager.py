@@ -132,8 +132,12 @@ class TestInitSystem:
             "ExitCode": 0,
         }
 
-        result = system_ops.init_system(TEST_SETTINGS)
+        with patch.object(system_ops, "_ensure_traefik") as traefik:
+            result = system_ops.init_system(TEST_SETTINGS, serving_http=False)
 
+        traefik.assert_called_once_with(
+            mock_docker_client, TEST_SETTINGS, serving_http=False
+        )
         assert result["status"] == "initialized"
         # Shared infra network plus one isolated network per team.
         created = [c.args[0] for c in mock_docker_client.networks.create.call_args_list]
@@ -174,8 +178,61 @@ class TestDestroySystem:
         container.name = "oduflow-1-main-odoo"
         mock_docker_client.containers.list.return_value = [container]
 
-        with pytest.raises(ConflictError, match="Active environments"):
+        with (
+            patch.object(system_ops, "_ensure_iptables_accept") as firewall,
+            pytest.raises(ConflictError, match="Active environments"),
+        ):
             system_ops.destroy_system(TEST_SETTINGS)
+        firewall.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("containerized", "bridge", "cleanup"),
+        [
+            (False, ("br-test", "172.20.0.1"), True),
+            (True, ("br-test", "172.20.0.1"), False),
+            (False, None, False),
+        ],
+    )
+    def test_native_firewall_cleanup_before_network_removal(
+        self, mock_docker_client, containerized, bridge, cleanup
+    ):
+        client = mock_docker_client
+        client.containers.list.return_value = []
+        client.containers.get.side_effect = docker.errors.NotFound("missing")
+        client.volumes.get.side_effect = docker.errors.NotFound("missing")
+        client.networks.list.return_value = []
+        events = []
+        net = client.networks.get.return_value
+
+        def remove_network():
+            events.append("network")
+            raise docker.errors.APIError("active endpoints")
+
+        net.remove.side_effect = remove_network
+        with (
+            patch("oduflow.self_update.in_container", return_value=containerized),
+            patch.object(system_ops, "_local_bridge_gateway", return_value=bridge),
+            patch.object(
+                system_ops,
+                "_destroy_traefik",
+                side_effect=lambda *args: events.append("proxy"),
+            ),
+            patch.object(
+                system_ops,
+                "_ensure_iptables_accept",
+                side_effect=lambda *args: events.append("firewall"),
+            ) as firewall,
+        ):
+            system_ops.destroy_system(TEST_SETTINGS)
+
+        if cleanup:
+            firewall.assert_called_once_with(
+                "br-test", "172.20.0.1", set(), "oduflow-net"
+            )
+            assert events == ["proxy", "firewall", "network"]
+        else:
+            firewall.assert_not_called()
+            assert events == ["proxy", "network"]
 
     def test_destroy_clean(self, mock_docker_client):
         mock_docker_client.containers.list.return_value = []

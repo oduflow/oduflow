@@ -781,9 +781,13 @@ manual restart instead:
 systemctl restart oduflow
 ```
 
-Already installed the service with an older Oduflow? Re-run
-`oduflow systemd-install` to refresh the unit and add the needrestart override,
-then `systemctl daemon-reload && systemctl restart oduflow`.
+**Upgrading an existing service.** Package upgrades leave the installed unit
+in place. To pick up the UFW startup ordering and needrestart override, save
+any local edits to the unit, then run `oduflow systemd-install` as root. This
+rewrites the unit and reloads systemd. Reapply local changes as appropriate
+and run `systemctl restart oduflow`. Check for a
+[legacy bridge rule](security.md#traefik-backend-and-the-host-firewall)
+if you upgraded without rebooting.
 
 ### Manage the service
 

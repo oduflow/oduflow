@@ -128,7 +128,10 @@ publishes a URL prefix on the service's hostname and forwards it to another
 HTTP port of the **same service**. This works in both networking modes:
 
 - Bridge services are reached on their private IP in the team's Docker network.
-- `host_mode` services are reached through `host.docker.internal`.
+- `host_mode` services are reached through `host.docker.internal`. The operator
+  must allow Traefik to reach each backend port through the host firewall.
+  Oduflow's [automatic firewall rules](security.md#traefik-backend-and-the-host-firewall)
+  exclude ports selected by auxiliary services.
 
 Routes are prefix matches on path-segment boundaries: `/api` accepts `/api` and
 `/api/...`, but not `/apix`. When routes are present Oduflow does not create the

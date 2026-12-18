@@ -72,7 +72,9 @@ def test_no_telemetry_flag_applies_for_whole_run(loaded, argv, expected):
         patch.object(
             server,
             "_ensure_initialized",
-            side_effect=lambda s: seen.setdefault("startup", s.disable_telemetry),
+            side_effect=lambda s, **kwargs: seen.setdefault(
+                "startup", s.disable_telemetry
+            ),
         ),
         patch.object(server.quotas, "apply_all"),
         patch.object(server, "_start_http", side_effect=reload_like_start_http),

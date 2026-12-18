@@ -545,15 +545,16 @@ class TestSelfMountCheck:
             patch.object(
                 server.system_ops,
                 "init_system",
-                side_effect=lambda s: order.append("init"),
-            ),
+                side_effect=lambda s, **kwargs: order.append("init"),
+            ) as init,
             patch("oduflow.backup_ops.register_pre_update_hook"),
             patch.object(server.git_ops, "ensure_ssh_key", return_value=False),
             patch.object(server, "_managed_bundled_files", return_value=[]),
             patch.object(server.env_ops, "reconcile_overlay_mounts", return_value=[]),
             patch("oduflow.telemetry.record_startup", return_value="id"),
         ):
-            server._ensure_initialized(settings)
+            server._ensure_initialized(settings, serving_http=False)
+        init.assert_called_once_with(settings, serving_http=False)
         assert order == ["check", "init"]
 
     def test_collect_health_reports_but_does_not_degrade(self, settings):

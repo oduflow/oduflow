@@ -1434,9 +1434,13 @@ manual restart instead:
 systemctl restart oduflow
 ```
 
-Already installed the service with an older Oduflow? Re-run
-`oduflow systemd-install` to refresh the unit and add the needrestart override,
-then `systemctl daemon-reload && systemctl restart oduflow`.
+**Upgrading an existing service.** Package upgrades leave the installed unit
+in place. To pick up the UFW startup ordering and needrestart override, save
+any local edits to the unit, then run `oduflow systemd-install` as root. This
+rewrites the unit and reloads systemd. Reapply local changes as appropriate
+and run `systemctl restart oduflow`. Check for a
+[legacy bridge rule](security.md#traefik-backend-and-the-host-firewall)
+if you upgraded without rebooting.
 
 ### Manage the service
 
@@ -5413,7 +5417,10 @@ publishes a URL prefix on the service's hostname and forwards it to another
 HTTP port of the **same service**. This works in both networking modes:
 
 - Bridge services are reached on their private IP in the team's Docker network.
-- `host_mode` services are reached through `host.docker.internal`.
+- `host_mode` services are reached through `host.docker.internal`. The operator
+  must allow Traefik to reach each backend port through the host firewall.
+  Oduflow's [automatic firewall rules](security.md#traefik-backend-and-the-host-firewall)
+  exclude ports selected by auxiliary services.
 
 Routes are prefix matches on path-segment boundaries: `/api` accepts `/api` and
 `/api/...`, but not `/apix`. When routes are present Oduflow does not create the
@@ -11467,9 +11474,12 @@ Notes:
   `serversTransport`.
 - `url` must be `http://…` or `https://…`; `host` must be a plain hostname (no
   path) and unique across all routes and team hostnames.
-- These routes are declared once in config; the generated router set is
-  rewritten on every restart, so hand-editing the generated file is pointless
-  (use option 2 for custom Traefik config).
+- The HTTP server regenerates the routes and reconciles host firewall rules
+  on startup. Standalone `oduflow stack apply` and `--transport stdio` leave
+  the generated file and firewall rules intact. On a fresh deployment they
+  provision Traefik and generate only the configured `[route.*]` routes.
+  Until the HTTP server starts, local targets use `host.docker.internal` and
+  require an existing host firewall policy that permits access.
 
 ### 2. Drop-in Traefik dynamic files
 
@@ -12529,12 +12539,28 @@ production database.
 ## Traefik backend and the host firewall
 
 On a native Linux installation with a local Docker bridge, Traefik reaches the
-Oduflow HTTP backend at the IPv4 gateway of `oduflow-net`. At startup Oduflow
+Oduflow HTTP backend at the IPv4 gateway of `oduflow-net`. At startup the HTTP server
 reconciles tagged `iptables` INPUT rules scoped to the shared bridge, that
 gateway address and the backend TCP port. It also covers HTTP ports explicitly
 configured as host-local targets under `[route.*]`. The rules are restored at
 boot when Oduflow starts as a service. If `iptables` is unavailable or rejects
 the update, Oduflow logs a warning.
+
+After a switch to port mode, HTTP startup removes the tagged rules.
+`oduflow destroy` also removes them before deleting the shared network.
+Both operations require a detectable local bridge. If you already removed
+the network manually, review any remaining `oduflow-traefik:oduflow-net`
+rules on that host.
+
+**Upgrading from an older release.** Earlier native installations could add
+an untagged `-A INPUT -i br-… -j ACCEPT` rule for the entire shared bridge.
+It can remain in memory across a service restart. Check `iptables -S INPUT`
+and verify the rule's origin before removing it. Oduflow warns about this
+rule and leaves it in place because an operator may have added it. A reboot
+clears the temporary rule unless another service restores saved rules.
+Review the host firewall policy for
+[`host_mode` services](services.md#restricted-http-path-routes) that may have
+relied on this broad access.
 
 With Oduflow in a regular Docker bridge container, Traefik uses Docker DNS on
 `oduflow-net` for the Oduflow backend. This path requires no host INPUT

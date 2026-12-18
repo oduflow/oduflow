@@ -202,9 +202,12 @@ Notes:
   `serversTransport`.
 - `url` must be `http://…` or `https://…`; `host` must be a plain hostname (no
   path) and unique across all routes and team hostnames.
-- These routes are declared once in config; the generated router set is
-  rewritten on every restart, so hand-editing the generated file is pointless
-  (use option 2 for custom Traefik config).
+- The HTTP server regenerates the routes and reconciles host firewall rules
+  on startup. Standalone `oduflow stack apply` and `--transport stdio` leave
+  the generated file and firewall rules intact. On a fresh deployment they
+  provision Traefik and generate only the configured `[route.*]` routes.
+  Until the HTTP server starts, local targets use `host.docker.internal` and
+  require an existing host firewall policy that permits access.
 
 ### 2. Drop-in Traefik dynamic files
 

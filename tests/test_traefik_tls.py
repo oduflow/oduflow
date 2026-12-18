@@ -203,7 +203,7 @@ def test_container_traefik_uses_docker_dns(tmp_path, connected, caplog):
     ]
 
 
-def test_firewall_reconciles_only_tagged_traefik_rules():
+def test_firewall_reconciles_only_tagged_traefik_rules(caplog):
     def rule(port):
         return (
             f"-d 172.20.0.1/32 -i br-shared -p tcp -m tcp --dport {port} "
@@ -214,7 +214,11 @@ def test_firewall_reconciles_only_tagged_traefik_rules():
         iptables.return_value.stdout = (
             "-P INPUT DROP\n"
             "-A INPUT -i br-tenant -j ACCEPT\n"
+            "-A INPUT -i br-shared -j ACCEPT\n"
+            f"-A INPUT {rule(9000).replace('oduflow-net', 'oduflow-net-old')}\n"
             f"-A INPUT {rule(8000)}\n"
+            f"-A INPUT {rule(8000)}\n"
+            f"-A INPUT {rule(9000)}\n"
             f"-A INPUT {rule(9000)}\n"
         )
         system_ops._ensure_iptables_accept(
@@ -224,8 +228,34 @@ def test_firewall_reconciles_only_tagged_traefik_rules():
     assert [call.args[0][3:] for call in iptables.call_args_list] == [
         ["-S", "INPUT"],
         ["-I", "INPUT", *rule(3000).split()],
+        ["-D", "INPUT", *rule(8000).split()],
+        ["-D", "INPUT", *rule(9000).split()],
         ["-D", "INPUT", *rule(9000).split()],
     ]
+    assert "Unrestricted INPUT rule on br-shared" in caplog.text
+
+
+@pytest.mark.parametrize("serving_http", [True, False])
+def test_only_http_server_clears_traefik_rules_in_port_mode(tmp_path, serving_http):
+    settings = replace(_traefik_settings(tmp_path, False), routing_mode="port")
+    client = MagicMock()
+    with (
+        patch("oduflow.self_update.in_container", return_value=False),
+        patch.object(
+            system_ops,
+            "_local_bridge_gateway",
+            return_value=("br-shared", "172.20.0.1"),
+        ),
+        patch.object(system_ops, "_ensure_iptables_accept") as firewall,
+    ):
+        system_ops._ensure_traefik(client, settings, serving_http=serving_http)
+    if serving_http:
+        firewall.assert_called_once_with(
+            "br-shared", "172.20.0.1", set(), "oduflow-net"
+        )
+    else:
+        firewall.assert_not_called()
+    client.containers.run.assert_not_called()
 
 
 class TestEnsureTraefik:
@@ -234,6 +264,89 @@ class TestEnsureTraefik:
         client.containers.get.side_effect = docker.errors.NotFound("nf")
         client.volumes.get.side_effect = docker.errors.NotFound("nf")
         return client
+
+    def test_non_http_init_preserves_http_routes_and_firewall(self, tmp_path):
+        settings = _traefik_settings(
+            tmp_path,
+            False,
+            [ExtraRoute("api", "api.example.com", "http://localhost:3000")],
+        )
+        path = tmp_path / "traefik-dynamic" / "oduflow.yml"
+        system_ops._write_traefik_dynamic_config(
+            settings, str(path), upstream_host="project-oduflow-1"
+        )
+        original = path.read_bytes()
+        client = self._client_no_container()
+        with patch.object(system_ops, "_traefik_upstream_hosts") as hosts:
+            system_ops._ensure_traefik(client, settings, serving_http=False)
+
+        hosts.assert_not_called()
+        assert path.read_bytes() == original
+        client.containers.run.assert_called_once()
+
+    def test_fresh_non_http_init_seeds_static_routes_then_http_takes_over(
+        self, tmp_path
+    ):
+        settings = _traefik_settings(
+            tmp_path,
+            True,
+            [ExtraRoute("api", "api.example.com", "http://localhost:3000")],
+        )
+        path = tmp_path / "traefik-dynamic" / "oduflow.yml"
+        client = self._client_no_container()
+        with patch.object(system_ops, "_traefik_upstream_hosts") as hosts:
+            system_ops._ensure_traefik(client, settings, serving_http=False)
+
+        hosts.assert_not_called()
+        client.volumes.create.assert_called_once()
+        client.containers.run.assert_called_once()
+        static = json.loads(path.read_text())["http"]
+        assert list(static["routers"]) == ["oduflow-route-api"]
+        assert list(static["services"]) == ["oduflow-route-api"]
+        assert static["services"]["oduflow-route-api"]["loadBalancer"]["servers"] == [
+            {"url": "http://host.docker.internal:3000"}
+        ]
+        with patch.object(
+            system_ops,
+            "_traefik_upstream_hosts",
+            return_value=("server", "host.docker.internal"),
+        ):
+            system_ops._ensure_traefik(client, settings)
+        http = json.loads(path.read_text())["http"]
+        assert set(http["routers"]) == {
+            "oduflow-route-api",
+            "oduflow-team-1",
+            "oduflow-connect",
+        }
+        assert http["services"]["oduflow"]["loadBalancer"]["servers"] == [
+            {"url": "http://server:8000"}
+        ]
+
+    def test_racing_http_start_wins_over_static_seed(self, tmp_path):
+        settings = _traefik_settings(
+            tmp_path,
+            False,
+            [ExtraRoute("api", "api.example.com", "http://localhost:3000")],
+        )
+        path = tmp_path / "traefik-dynamic" / "oduflow.yml"
+        link = system_ops.os.link
+
+        def start_http_before_publish(source, destination):
+            assert source.suffix == ".tmp"
+            system_ops._write_traefik_dynamic_config(
+                settings, str(path), upstream_host="server"
+            )
+            link(source, destination)
+
+        with patch.object(system_ops.os, "link", side_effect=start_http_before_publish):
+            system_ops._ensure_traefik(
+                self._client_no_container(), settings, serving_http=False
+            )
+        http = json.loads(path.read_text())["http"]
+        assert http["services"]["oduflow"]["loadBalancer"]["servers"] == [
+            {"url": "http://server:8000"}
+        ]
+        assert list(path.parent.iterdir()) == [path]
 
     def test_tls_mode_publishes_443_and_acme(self, tmp_path):
         client = self._client_no_container()
