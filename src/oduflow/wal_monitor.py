@@ -11,6 +11,7 @@ import copy
 import fcntl
 import json
 import logging
+import math
 import os
 import tempfile
 import threading
@@ -34,6 +35,8 @@ _STATE_SIZE = 16384
 _GUARD_KEY = "wal:guard"
 _GUARD_WAIT = 60  # seconds to wait for another process's decision
 _GUARD_STUCK = 180  # longer than any operator action can take
+_DISK_RESERVE = "Production WAL disk reached its safety reserve"
+_MANAGED_HBA = "/var/lib/postgresql/data/pg_hba.conf"
 _STALLED = "WAL archiving has stopped making progress"
 _QUEUE_CRITICAL = "WAL archive queue reached its critical alert threshold"
 _UPLOAD_FAILED = "Last WAL upload failed; PostgreSQL will retry"
@@ -170,55 +173,151 @@ def _decode(output: Any) -> str:
     )
 
 
+class _InvalidSample(PrerequisiteNotMetError):
+    """The sampler returned an incomplete or malformed Docker response."""
+
+    def __init__(self, message: str, *, retryable: bool = True):
+        super().__init__(message)
+        self.retryable = retryable
+        self.disk_free_bytes: int | None = None
+
+    def reached_reserve(self, settings: Settings) -> bool:
+        return (
+            self.disk_free_bytes is not None
+            and self.disk_free_bytes <= settings.wal_stop_free_gb * GIB
+        )
+
+
+def _sample_time(value: str) -> float:
+    timestamp = float(value)
+    if not math.isfinite(timestamp):
+        raise ValueError
+    return timestamp
+
+
+def _parse_disk(output: str) -> tuple[int, int, str]:
+    # df -P emits a header and one complete row. Only a verified row may
+    # trigger protection independently of the rest of the response.
+    try:
+        marker, header, row, tail = output.split("\n", 3)
+        if marker != "DISK" or not header.strip():
+            raise ValueError
+        _, blocks, used, available, capacity, mount = row.rsplit(None, 5)
+        total = int(blocks)
+        free = int(available)  # df Available excludes root's reserve
+        # A negative Available still needs to trip the disk guard.
+        if (
+            total <= 0
+            or free > total
+            or not used.isdecimal()
+            or not capacity.endswith("%")
+            or not capacity[:-1].isdecimal()
+            or not mount.startswith("/")
+        ):
+            raise ValueError
+    except ValueError:
+        raise _InvalidSample(
+            "Invalid WAL sample: missing or malformed DISK section"
+        ) from None
+
+    return total, free, tail
+
+
 def parse_sample(output: str, now: float) -> dict[str, Any]:
+    total, free, tail = _parse_disk(output)
+    try:
+        archive = _parse_archive(tail, now)
+    except _InvalidSample as exc:
+        exc.disk_free_bytes = free
+        raise
+    return {
+        "sampled_at": now,
+        "disk_total_bytes": total,
+        "disk_free_bytes": free,
+        **archive,
+    }
+
+
+def _parse_archive(output: str, now: float) -> dict[str, Any]:
+    headers = ("WAL", "READY", "CURRENT", "LAST", "END")
+    remaining = iter(headers)
     sections: dict[str, list[str]] = {}
     current = ""
     for line in output.splitlines():
-        if line in {"DISK", "WAL", "READY", "CURRENT", "LAST"}:
+        if line in headers:
+            expected = next(remaining, "end")
+            if line != expected:
+                raise _InvalidSample(
+                    f"Invalid WAL sample: expected {expected}, got {line}"
+                )
             current = line
             sections[current] = []
-        elif current and line:
+        elif line:
+            if not current or current == "END":
+                raise _InvalidSample(
+                    "Invalid WAL sample: unexpected data outside WAL sections"
+                )
             sections[current].append(line)
-    disk = sections["DISK"][-1].split()
-    sizes = {
-        name: int(size) for name, size in (line.split() for line in sections["WAL"])
-    }
-    ready = [line.split() for line in sections["READY"]]
-    oldest = min((float(parts[1]) for parts in ready), default=now)
-    result: dict[str, Any] = {
-        "sampled_at": now,
-        "disk_total_bytes": int(disk[-5]),
-        "disk_free_bytes": int(disk[-3]),  # df Available excludes root's reserve
-        "wal_bytes": sum(sizes.values()),
-        "ready_count": len(ready),
-        "ready_bytes": sum(
-            sizes.get(parts[0].removesuffix(".ready"), 0) for parts in ready
-        ),
-        "oldest_ready_seconds": max(0, now - oldest) if ready else 0,
-    }
-    if sections.get("CURRENT"):
-        pid, started, segment = sections["CURRENT"][0].split()
-        result["attempt"] = {
-            "pid": int(pid),
-            "started_at": float(started),
-            "segment": segment,
-            "seconds": max(0, now - float(started)),
+    if missing := next(remaining, None):
+        raise _InvalidSample(f"Incomplete WAL sample: missing {missing}")
+    if not output.endswith("END\n"):
+        raise _InvalidSample("Incomplete WAL sample: truncated END marker")
+
+    try:
+        current = "WAL"
+        sizes = {}
+        for line in sections[current]:
+            name, size = line.split()
+            if not size.isdecimal():
+                raise ValueError
+            sizes[name] = int(size)
+
+        current = "READY"
+        ready_bytes = 0
+        oldest = now
+        for line in sections[current]:
+            name, timestamp = line.split()
+            ready_bytes += sizes.get(name.removesuffix(".ready"), 0)
+            oldest = min(oldest, _sample_time(timestamp))
+        result: dict[str, Any] = {
+            "wal_bytes": sum(sizes.values()),
+            "ready_count": len(sections["READY"]),
+            "ready_bytes": ready_bytes,
+            "oldest_ready_seconds": now - oldest,
         }
-    if sections.get("LAST"):
-        started, finished, code, segment = sections["LAST"][0].split()
-        result["last_attempt"] = {
-            "started_at": float(started),
-            "finished_at": float(finished),
-            "exit_code": int(code),
-            "segment": segment,
-        }
-    return result
+
+        current = "CURRENT"
+        if sections[current]:
+            (line,) = sections[current]
+            pid, started, segment = line.split()
+            started_at = _sample_time(started)
+            result["attempt"] = {
+                "pid": int(pid),
+                "started_at": started_at,
+                "segment": segment,
+                "seconds": max(0, now - started_at),
+            }
+        current = "LAST"
+        if sections[current]:
+            (line,) = sections[current]
+            started, finished, code, segment = line.split()
+            result["last_attempt"] = {
+                "started_at": _sample_time(started),
+                "finished_at": _sample_time(finished),
+                "exit_code": int(code),
+                "segment": segment,
+            }
+        return result
+    except (IndexError, ValueError):
+        # Conversion errors can include raw container output in their message.
+        raise _InvalidSample(
+            f"Invalid WAL sample: malformed {current} section"
+        ) from None
 
 
-def sample_local(client: Any, settings: Settings) -> dict[str, Any]:
-    """Inspect the actual WAL filesystem, including when PostgreSQL is stopped."""
-    pg = client.containers.get(settings.prod_db_container)
-    script = (Path(__file__).parent / "templates" / "wal-sample.sh").read_text()
+def _sample_filesystem(
+    client: Any, settings: Settings, pg: Any, script: str
+) -> dict[str, Any]:
     if pg.status == "running":
         code, output = pg.exec_run(
             ["timeout", "10s", "sh", "-c", script], user="postgres"
@@ -246,13 +345,42 @@ def sample_local(client: Any, settings: Settings) -> dict[str, Any]:
                 "Cannot inspect production WAL filesystem: image not found"
             ) from exc
         try:
-            code = helper.wait(timeout=15)["StatusCode"]
+            code = helper.wait(timeout=15).get("StatusCode")
             output = helper.logs()
         finally:
             helper.remove(force=True, v=True)
-    if code:
-        raise PrerequisiteNotMetError("Cannot inspect production WAL filesystem")
-    result = parse_sample(_decode(output), time.time())
+    text = _decode(output)
+    if code != 0:
+        error = _InvalidSample(
+            "Incomplete WAL sample: missing Docker exit code"
+            if code is None
+            else f"Cannot inspect production WAL filesystem (exit {code})",
+            retryable=code is None,
+        )
+        # With set -e the WAL header confirms df completed successfully even
+        # when the subsequent scan timed out or Docker lost the exit status.
+        with suppress(_InvalidSample):
+            _, free, tail = _parse_disk(text)
+            if tail.startswith("WAL\n"):
+                error.disk_free_bytes = free
+        raise error
+    return parse_sample(text, time.time())
+
+
+def sample_local(client: Any, settings: Settings) -> dict[str, Any]:
+    """Inspect the actual WAL filesystem, including when PostgreSQL is stopped."""
+    pg = client.containers.get(settings.prod_db_container)
+    script = (Path(__file__).parent / "templates" / "wal-sample.sh").read_text()
+    # Older processes re-read the shared template after an in-place upgrade
+    # and would misinterpret END as the contents of an empty LAST section.
+    script += "\nprintf 'END\\n'\n"
+    try:
+        result = _sample_filesystem(client, settings, pg, script)
+    except _InvalidSample as exc:
+        if not exc.retryable or exc.reached_reserve(settings):
+            raise  # Never delay a confirmed disk emergency for another Docker call.
+        logger.warning("%s. Retrying WAL sampling once (pg_status=%s)", exc, pg.status)
+        result = _sample_filesystem(client, settings, pg, script)
     result["pg_status"] = pg.status
     result["restart_count"] = pg.attrs.get("RestartCount", 0)
     if pg.status == "running":
@@ -393,7 +521,7 @@ def assess(
     if free / max(1, sample["disk_total_bytes"]) < 0.15 and status in {"ok", "off"}:
         status, detail = "warn", "Production WAL filesystem has less than 15% available"
     if critical_disk:
-        status, detail = "error", "Production WAL disk reached its safety reserve"
+        status, detail = "error", _DISK_RESERVE
     if guard.get("latched"):
         status, detail = (
             "error",
@@ -729,6 +857,34 @@ def _pg_status(settings: Settings, client: Any) -> str:
         return "unknown"
 
 
+def _latch_disk(
+    settings: Settings,
+    guard: dict[str, Any],
+    may_decide: bool,
+    *,
+    reached_reserve: bool,
+    hba_file: str | None,
+) -> tuple[dict[str, Any], bool]:
+    # Only an observed breach can bypass a busy lock. Re-read the latch
+    # before doing so: a recovery may have started while sampling.
+    if not may_decide and reached_reserve and not guard.get("latched"):
+        guard = state(settings)
+        may_decide = not guard.get("latched")
+    if may_decide:
+        if not guard.get("latched"):
+            guard["protected_at"] = time.time()
+            guard.pop("recovery_started_at", None)
+            # A prior release may have left another cluster's path behind.
+            # None explicitly blocks automatic recovery if the path is unknown.
+            guard["hba_file"] = hba_file
+        guard.update(
+            latched=True, recovering=False, reason=guard.get("reason") or _DISK_RESERVE
+        )
+        guard.setdefault("protected_at", time.time())
+        _emergency.add(settings.base_data_dir)
+    return guard, may_decide
+
+
 class Monitor:
     def __init__(self) -> None:
         self.lock = threading.RLock()
@@ -865,7 +1021,7 @@ class Monitor:
                     "sampled_at": time.time(),
                 }
                 return
-            except Exception:
+            except Exception as exc:
                 # Readers copy the published dict without a lock: complete it first.
                 stale = {
                     **self.latest,
@@ -876,7 +1032,24 @@ class Monitor:
                 # for one would never see the upload that closes it. The same
                 # holds before the first successful sample. But it may have been
                 # created since.
-                if (
+                if isinstance(exc, _InvalidSample) and exc.reached_reserve(settings):
+                    guard, may_decide = _latch_disk(
+                        settings,
+                        guard,
+                        may_decide,
+                        reached_reserve=True,
+                        hba_file=self.latest.get("archiver", {}).get("hba_file"),
+                    )
+                    stale.update(
+                        critical_disk=True,
+                        disk_free_bytes=exc.disk_free_bytes,
+                        reserve_bytes=settings.wal_stop_free_gb * GIB,
+                        disk_status="error",
+                        detail=_DISK_RESERVE,
+                        archive_status="error",
+                        archive_detail=stale["detail"],
+                    )
+                elif (
                     self.latest.get("disk_status", "off") != "off"
                     or _pg_status(settings, client) != "unknown"
                 ):
@@ -905,29 +1078,15 @@ class Monitor:
                 or "storage" not in self.latest
             ):
                 self.latest = result
-            # A reached reserve cannot wait for a hung process. With the latch
-            # set, applications are already stopped, so there it can.
-            if (
-                not may_decide
-                and not guard.get("latched")
-                and result["disk_free_bytes"] <= result["reserve_bytes"]
-            ):
-                # The lock's holder may have changed the state while sampling.
-                guard = state(settings)
-                may_decide = not guard.get("latched")
-            if may_decide and result["critical_disk"]:
-                if not guard.get("latched"):
-                    guard["protected_at"] = time.time()
-                    guard.pop("recovery_started_at", None)
-                guard.update(latched=True, recovering=False, reason=result["detail"])
-                guard.setdefault("protected_at", time.time())
-                guard.setdefault(
-                    "hba_file",
-                    sample.get("archiver", {}).get(
-                        "hba_file", "/var/lib/postgresql/data/pg_hba.conf"
-                    ),
+            if result["critical_disk"]:
+                guard, may_decide = _latch_disk(
+                    settings,
+                    guard,
+                    may_decide,
+                    reached_reserve=result["disk_free_bytes"]
+                    <= result["reserve_bytes"],
+                    hba_file=sample.get("archiver", {}).get("hba_file", _MANAGED_HBA),
                 )
-                _emergency.add(settings.base_data_dir)
             if may_decide and guard.get("latched"):
                 try:
                     enforce_stop(client, settings, guard)
@@ -1127,10 +1286,7 @@ def control(
                     )
                 guard.update(recovering=False)
                 enforce_stop(client, settings, guard)
-                if (
-                    guard.get("hba_file", "/var/lib/postgresql/data/pg_hba.conf")
-                    != "/var/lib/postgresql/data/pg_hba.conf"
-                ):
+                if guard.get("hba_file", _MANAGED_HBA) != _MANAGED_HBA:
                     raise PrerequisiteNotMetError(
                         "Recovery fencing requires the managed PostgreSQL HBA path"
                     )
@@ -1213,6 +1369,8 @@ def start_monitor(get_settings: Callable[[], Settings]) -> threading.Thread | No
                     current = get_settings()
                     if current.prod_enabled:
                         monitor.tick(current, get_client())
+                except _InvalidSample as exc:
+                    logger.error("WAL monitor tick failed: %s", exc)
                 except Exception:
                     logger.exception("WAL monitor tick failed")
                 time.sleep(INTERVAL)

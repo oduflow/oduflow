@@ -708,6 +708,7 @@ CURRENT
 77 990 000000010000000000000001
 LAST
 970 980 124 000000010000000000000001
+END
 """
     result = wal.parse_sample(text, 1000)
     assert result["disk_free_bytes"] == 23000
@@ -717,6 +718,241 @@ LAST
     assert result["oldest_ready_seconds"] == 100
     assert result["attempt"]["seconds"] == 10
     assert result["last_attempt"]["exit_code"] == 124
+
+
+_IDLE_SAMPLE = """DISK
+Filesystem 1-blocks Used Available Capacity Mounted
+/dev/test 100000 70000 23000 75% /data
+WAL
+READY
+CURRENT
+LAST
+END
+"""
+
+
+@pytest.mark.parametrize(
+    "output,section",
+    [
+        ("", "DISK"),
+        ("WAL\nREADY\nCURRENT\nLAST\n", "DISK"),
+        ("DISK\nWAL\nREADY\nCURRENT\nLAST\n", "DISK"),
+        (_IDLE_SAMPLE.replace("23000", "private-data"), "DISK"),
+        (_IDLE_SAMPLE.replace("WAL\n", "WAL\nsegment private-data\n"), "WAL"),
+        (_IDLE_SAMPLE.replace("WAL\n", "WAL\nsegment -1\n"), "WAL"),
+        (_IDLE_SAMPLE.replace("READY\n", ""), "READY"),
+        (_IDLE_SAMPLE.replace("READY\n", "READY\nsegment.ready\n"), "READY"),
+        (_IDLE_SAMPLE.replace("READY\n", "READY\nsegment.ready nan\n"), "READY"),
+        (_IDLE_SAMPLE.replace("CURRENT\n", "CURRENT\n77 990\n"), "CURRENT"),
+        (_IDLE_SAMPLE.removesuffix("LAST\nEND\n"), "LAST"),
+        (_IDLE_SAMPLE.removesuffix("END\n"), "END"),
+        (_IDLE_SAMPLE.replace("END", "LAST"), "LAST"),
+        (_IDLE_SAMPLE.replace("END", "970 980 0"), "END"),
+        (_IDLE_SAMPLE.replace("END", "970 980 0\nEND"), "LAST"),
+    ],
+)
+def test_invalid_sample_rejects_unsafe_or_incomplete_data(output, section):
+    with pytest.raises(PrerequisiteNotMetError, match=section) as error:
+        wal.parse_sample(output, 1000)
+    assert "private-data" not in str(error.value)
+
+
+def test_negative_disk_availability_still_trips_guard(settings):
+    result = wal.parse_sample(_IDLE_SAMPLE.replace("23000", "-1"), 1000)
+    assert wal.assess(settings, result, None, [], {})["critical_disk"] is True
+
+
+def test_failed_sample_command_is_not_retried(settings):
+    client, pg, _, _ = containers(settings)
+    pg.exec_run.return_value = (124, _IDLE_SAMPLE.encode())
+    with pytest.raises(PrerequisiteNotMetError, match="exit 124"):
+        wal.sample_local(client, settings)
+    pg.exec_run.assert_called_once()
+
+
+def test_sampler_adds_end_marker_only_for_new_monitor(settings, tmp_path):
+    client, pg, _, _ = containers(settings)
+    wal_dir = tmp_path / "pg_wal"
+    (wal_dir / "archive_status").mkdir(parents=True)
+    # Run the actual shell protocol without GNU utilities or live PG files.
+    stubs = """
+df() {
+    echo 'Filesystem 1-blocks Used Available Capacity Mounted on'
+    echo '/dev/test 100000 70000 23000 75% /data'
+}
+find() { return 0; }
+cat() { return 1; }
+"""
+
+    def run(script):
+        return subprocess.check_output(
+            ["sh", "-c", stubs + script], env={"PGDATA": str(tmp_path)}
+        )
+
+    template = Path(wal.__file__).parent / "templates" / "wal-sample.sh"
+    assert run(template.read_text()).endswith(b"LAST\n")
+
+    def execute(command, user):
+        if "psql" in command:
+            return 0, b"{}"
+        return 0, run(command[-1])
+
+    pg.exec_run.side_effect = execute
+    result = wal.sample_local(client, settings)
+    assert result["disk_free_bytes"] == 23000
+    assert "last_attempt" not in result
+
+
+@pytest.mark.parametrize("first", [(0, b""), (None, b"")])
+def test_invalid_sample_retries_before_querying_archiver(settings, first):
+    client, pg, _, _ = containers(settings)
+    pg.exec_run.side_effect = [
+        first,
+        (0, _IDLE_SAMPLE.encode()),
+        (0, b'{"archived_count": 2}'),
+    ]
+    result = wal.sample_local(client, settings)
+    assert result["disk_free_bytes"] == 23000
+    assert result["ready_count"] == 0
+    assert result["archiver"]["archived_count"] == 2
+    assert pg.exec_run.call_count == 3
+    assert pg.exec_run.call_args_list[0] == pg.exec_run.call_args_list[1]
+
+
+def test_invalid_sample_twice_preserves_guard_and_stale_timestamp(settings, caplog):
+    client, pg, app, events = containers(settings)
+    wal._save(settings, {"version": 1, "latched": True})
+    monitor = wal.Monitor()
+    monitor.latest = sample(now=1234)
+    pg.exec_run.return_value = (
+        0,
+        _IDLE_SAMPLE.replace("23000", "private-data").encode(),
+    )
+    with pytest.raises(PrerequisiteNotMetError, match="DISK") as error:
+        monitor.tick(settings, client)
+    assert "private-data" not in caplog.text + str(error.value)
+    assert pg.exec_run.call_count == 2
+    assert monitor.latest["sampled_at"] == 1234
+    assert monitor.latest["disk_status"] == "error"
+    assert not monitor.history
+    assert wal.state(settings)["latched"] is True
+    assert events == [app.name, pg.name]
+
+
+def _partial_sample(free):
+    return (
+        _IDLE_SAMPLE.replace(
+            "100000 70000 23000", f"{100 * wal.GIB} {100 * wal.GIB - free} {free}"
+        )
+        .removesuffix("LAST\nEND\n")
+        .encode()
+    )
+
+
+@pytest.mark.parametrize("busy", [False, True])
+@pytest.mark.parametrize(
+    "code, message", [(0, "LAST"), (None, "exit code"), (124, "exit 124")]
+)
+def test_partial_sample_still_trips_disk_guard(settings, busy, code, message):
+    client, pg, app, events = containers(settings)
+    monitor = wal.Monitor()
+    monitor.latest = sample(now=1234)
+    pg.exec_run.return_value = (code, _partial_sample(wal.GIB))
+    with ExitStack() as stack:
+        if busy:
+            stack.enter_context(wal._guard_lock(settings, 0))
+        with pytest.raises(PrerequisiteNotMetError, match=message):
+            monitor.tick(settings, client)
+    pg.exec_run.assert_called_once()  # do not delay an observed breach for a retry
+    assert events == [app.name, pg.name]
+    assert wal.state(settings)["latched"] is True
+    assert monitor.latest["disk_free_bytes"] == wal.GIB
+    assert monitor.latest["critical_disk"] is True
+    assert monitor.latest["archive_status"] == "error"
+    assert monitor.latest["sampled_at"] == 1234
+    assert not monitor.history
+
+
+@pytest.mark.parametrize("hba_file", [None, "/custom/pg_hba.conf"])
+def test_partial_sample_cannot_assume_managed_hba(settings, hba_file):
+    client, pg, _, _ = containers(settings)
+    wal._save(settings, {"version": 1, "latched": False, "hba_file": wal._MANAGED_HBA})
+    monitor = wal._monitor(settings)
+    if hba_file:
+        monitor.latest = {**sample(), "archiver": {"hba_file": hba_file}}
+    pg.exec_run.return_value = (0, _partial_sample(wal.GIB))
+    with pytest.raises(PrerequisiteNotMetError, match="LAST"):
+        monitor.tick(settings, client)
+    assert wal.state(settings)["hba_file"] == hba_file
+    pg.status = "exited"
+    helper = client.containers.run.return_value
+    helper.wait.return_value = {"StatusCode": 0}
+    helper.logs.return_value = _partial_sample(50 * wal.GIB) + b"LAST\nEND\n"
+    with (
+        patch.object(wal, "recovery_fence") as fence,
+        pytest.raises(PrerequisiteNotMetError, match="managed PostgreSQL HBA"),
+    ):
+        wal.control(settings, client, "recover", "ALL-PRODUCTIONS")
+    fence.assert_not_called()
+    pg.start.assert_not_called()
+
+
+@pytest.mark.parametrize("code", [None, 124])
+def test_unconfirmed_df_does_not_trigger_shutdown(settings, code):
+    client, pg, _, events = containers(settings)
+    pg.exec_run.return_value = (code, _partial_sample(wal.GIB).split(b"WAL\n")[0])
+    with pytest.raises(PrerequisiteNotMetError, match="exit"):
+        wal.Monitor().tick(settings, client)
+    assert not wal.state(settings)["latched"]
+    assert not events
+
+
+def test_partial_sample_on_retry_stops_recovery(settings):
+    client, pg, app, events = containers(settings)
+    wal._save(settings, {"version": 1, "latched": True, "recovering": True})
+    pg.exec_run.side_effect = [(0, b""), (0, _partial_sample(2 * wal.GIB))]
+    with pytest.raises(PrerequisiteNotMetError, match="LAST"):
+        wal.Monitor().tick(settings, client)
+    assert events == [app.name, pg.name]
+    assert wal.state(settings)["recovering"] is False
+
+
+@pytest.mark.parametrize("action", ["recover", "release"])
+def test_partial_sample_cannot_authorize_recovery(settings, action):
+    client, pg, _, events = containers(settings)
+    guard = {"version": 1, "latched": True, "recovering": action == "release"}
+    wal._save(settings, guard)
+    pg.exec_run.return_value = (0, _partial_sample(50 * wal.GIB) + b"LAST\n")
+    with pytest.raises(PrerequisiteNotMetError, match="END"):
+        wal.control(settings, client, action, "ALL-PRODUCTIONS")
+    assert pg.exec_run.call_count == 2
+    assert wal.state(settings) == guard
+    pg.start.assert_not_called()
+    assert not events
+
+
+def test_invalid_disk_does_not_trip_guard(settings):
+    client, pg, _, events = containers(settings)
+    pg.exec_run.return_value = (0, _partial_sample(wal.GIB).replace(b"75%", b"bad"))
+    with pytest.raises(PrerequisiteNotMetError, match="DISK"):
+        wal.Monitor().tick(settings, client)
+    assert pg.exec_run.call_count == 2
+    assert not wal.state(settings)["latched"]
+    assert not events
+
+
+def test_invalid_sample_recreates_and_removes_read_only_helper(settings):
+    client, pg, _, _ = containers(settings)
+    pg.status = "exited"
+    helpers = [MagicMock(), MagicMock()]
+    client.containers.run.side_effect = helpers
+    for helper, output in zip(helpers, [b"DISK\n", _IDLE_SAMPLE.encode()]):
+        helper.wait.return_value = {"StatusCode": 0}
+        helper.logs.return_value = output
+    assert wal.sample_local(client, settings)["disk_free_bytes"] == 23000
+    for helper in helpers:
+        helper.remove.assert_called_once_with(force=True, v=True)
+    pg.exec_run.assert_not_called()
 
 
 def test_corrupt_state_blocks_production_start(settings):
