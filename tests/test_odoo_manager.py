@@ -24,6 +24,18 @@ from oduflow.errors import (
     PrerequisiteNotMetError,
 )
 from oduflow.settings import DEFAULT_AGENT_IMAGE, Settings, TeamSettings
+from tests.test_traefik_tls import (
+    ENDPOINT_ID,
+    FOREIGN_ID,
+    MEMBER_ID,
+    NETWORK_ID,
+    OWN_ID,
+    SYSTEM_NETWORK_LABELS,
+    FakeDocker,
+    docker_container,
+    endpoint,
+    identify,
+)
 
 TEST_TEAM = TeamSettings(
     team_id="1",
@@ -343,6 +355,194 @@ class TestDestroySystem:
 
         assert result["status"] == "destroyed"
         assert TEST_SETTINGS.shared_network not in result["removed"]
+
+
+class TestDestroyReleasesOwnTraefikEndpoint:
+    """destroy disconnects only the shared-network endpoint Oduflow created."""
+
+    @pytest.fixture
+    def settings(self, tmp_path):
+        return dataclasses.replace(TEST_SETTINGS, etc_dir=str(tmp_path))
+
+    @pytest.fixture(autouse=True)
+    def _in_container(self):
+        with patch("oduflow.self_update.in_container", return_value=True):
+            yield
+
+    @staticmethod
+    def _destroy(fake, settings):
+        with (
+            patch.object(system_ops, "get_client", return_value=fake.client),
+            patch("oduflow.production_registry.list_productions", return_value={}),
+        ):
+            return system_ops.destroy_system(settings)
+
+    @staticmethod
+    def _write_record(settings, **overrides):
+        record = {
+            "network_id": NETWORK_ID,
+            "container_id": OWN_ID,
+            "endpoint_id": ENDPOINT_ID,
+            **overrides,
+        }
+        system_ops._traefik_endpoint_record_path(settings).write_text(
+            json.dumps(record)
+        )
+
+    def test_destroy_in_a_new_process_of_the_container_releases_the_new_connect(
+        self, settings, tmp_path, monkeypatch
+    ):
+        own = docker_container(OWN_ID, "project-oduflow-1")
+        identify(monkeypatch, own_id=OWN_ID)
+        first = FakeDocker([own])
+        system_ops._own_traefik_upstream(first.client, settings)
+        repeat = FakeDocker([own])
+        system_ops._own_traefik_upstream(repeat.client, settings)
+        assert first.events == ["connect"]
+        assert repeat.events == []
+        routes = tmp_path / "traefik-dynamic" / "oduflow.yml"
+        routes.parent.mkdir()
+        routes.write_text('{"http": {"routers": {}, "services": {}}}')
+
+        # Another process in the same container, as with `docker exec oduflow
+        # oduflow destroy`: it shares only the configuration directory.
+        destroyer = FakeDocker([own])
+        result = self._destroy(destroyer, settings)
+
+        assert destroyer.events == ["disconnect", "remove"]
+        destroyer.network.disconnect.assert_called_once_with(own)
+        assert "oduflow-net" in result["removed"].split(", ")
+        assert not system_ops._traefik_endpoint_record_path(settings).exists()
+        assert routes.exists()
+
+    @pytest.mark.parametrize(
+        "case",
+        [
+            "no_record",
+            "invalid_record",
+            "network_recreated",
+            "container_recreated",
+            "reconnected_by_hand",
+            "unlabeled_network",
+            "destroy_from_another_container",
+            "destroy_outside_docker",
+        ],
+    )
+    def test_destroy_keeps_endpoints_it_cannot_prove_it_created(
+        self, settings, case, caplog, monkeypatch
+    ):
+        if case == "destroy_from_another_container":
+            identify(monkeypatch, own_id="9" * 64)
+        else:
+            identify(monkeypatch, own_id=OWN_ID)
+        network_id = "1" * 64 if case == "network_recreated" else NETWORK_ID
+        endpoint_id = "2" * 64 if case == "reconnected_by_hand" else ENDPOINT_ID
+        own = docker_container(
+            OWN_ID,
+            "project-oduflow-1",
+            networks=endpoint(network_id, endpoint_id),
+        )
+        labels = (
+            {"com.docker.compose.network": "oduflow-net"}
+            if case == "unlabeled_network"
+            else SYSTEM_NETWORK_LABELS
+        )
+        fake = FakeDocker([own], network_id=network_id, network_labels=labels)
+        if case == "invalid_record":
+            self._write_record(settings, endpoint_id="<MagicMock id='1'>")
+        elif case == "container_recreated":
+            self._write_record(settings, container_id=MEMBER_ID)
+        elif case != "no_record":
+            self._write_record(settings)
+
+        with (
+            caplog.at_level(logging.WARNING, logger="oduflow"),
+            patch(
+                "oduflow.self_update.in_container",
+                return_value=case != "destroy_outside_docker",
+            ),
+        ):
+            result = self._destroy(fake, settings)
+
+        fake.network.disconnect.assert_not_called()
+        assert fake.events == ["remove"]
+        assert result["status"] == "destroyed"
+        assert "oduflow-net" not in result["removed"].split(", ")
+        assert "Could not remove shared network oduflow-net" in caplog.text
+        record = system_ops._traefik_endpoint_record_path(settings)
+        assert record.exists() == (case != "no_record")
+
+    def test_foreign_endpoint_stays_after_the_own_one_is_released(
+        self, settings, monkeypatch, caplog
+    ):
+        own = docker_container(OWN_ID, "project-oduflow-1", networks=endpoint())
+        foreign = docker_container(
+            FOREIGN_ID, "unmanaged-app", networks=endpoint(endpoint_id="4" * 64)
+        )
+        fake = FakeDocker([own, foreign])
+        self._write_record(settings)
+        identify(monkeypatch, own_id=OWN_ID)
+
+        with caplog.at_level(logging.WARNING, logger="oduflow"):
+            result = self._destroy(fake, settings)
+
+        fake.network.disconnect.assert_called_once_with(own)
+        assert fake.events == ["disconnect", "remove"]
+        assert "oduflow-net" in foreign.attrs["NetworkSettings"]["Networks"]
+        assert "oduflow-net" not in result["removed"].split(", ")
+        assert "Could not remove shared network oduflow-net" in caplog.text
+        assert not system_ops._traefik_endpoint_record_path(settings).exists()
+
+    def test_unusable_record_directory_does_not_abort_destroy(
+        self, settings, monkeypatch, caplog
+    ):
+        own = docker_container(OWN_ID, "project-oduflow-1", networks=endpoint())
+        fake = FakeDocker([own])
+        self._write_record(settings)
+        identify(monkeypatch, own_id=OWN_ID)
+
+        with (
+            caplog.at_level(logging.WARNING, logger="oduflow"),
+            patch.object(
+                system_ops, "_traefik_lock", side_effect=PermissionError("read-only")
+            ),
+        ):
+            result = self._destroy(fake, settings)
+
+        assert result["status"] == "destroyed"
+        assert fake.events == ["remove"]
+        assert "Could not use the Traefik endpoint record" in caplog.text
+
+    def test_failed_disconnect_keeps_the_record_and_finishes(
+        self, settings, monkeypatch, caplog
+    ):
+        identify(monkeypatch, own_id=OWN_ID)
+        own = docker_container(OWN_ID, "project-oduflow-1", networks=endpoint())
+        fake = FakeDocker([own])
+        fake.network.disconnect.side_effect = docker.errors.APIError("denied")
+        self._write_record(settings)
+
+        with caplog.at_level(logging.WARNING, logger="oduflow"):
+            result = self._destroy(fake, settings)
+
+        assert result["status"] == "destroyed"
+        assert "oduflow-net" not in result["removed"].split(", ")
+        assert "Could not disconnect the Oduflow container" in caplog.text
+        assert system_ops._traefik_endpoint_record_path(settings).exists()
+
+    def test_refused_destroy_keeps_the_endpoint(self, settings):
+        own = docker_container(OWN_ID, "project-oduflow-1", networks=endpoint())
+        env = docker_container("3" * 64, "oduflow-1-main-odoo")
+        env.labels = {settings.branch_label: "main"}
+        fake = FakeDocker([own, env])
+        self._write_record(settings)
+
+        with pytest.raises(ConflictError, match="Active environments"):
+            self._destroy(fake, settings)
+
+        fake.network.disconnect.assert_not_called()
+        assert fake.events == []
+        assert system_ops._traefik_endpoint_record_path(settings).exists()
 
 
 class TestAdoptExistingEnvironment:

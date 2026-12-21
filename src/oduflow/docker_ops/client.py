@@ -66,21 +66,29 @@ def _mounts_paths(container: Container, paths: tuple[str, ...]) -> bool:
     )
 
 
-def _resolve_namespace_member(
-    client: DockerClient, owner: Container, paths: tuple[str, ...]
-) -> Container | None:
-    """Resolve container: mode when /proc names the namespace owner's mounts."""
+def _namespace_members(client: DockerClient, owner: Container) -> list[Container]:
+    """Running containers that joined *owner*'s network namespace."""
     modes = {
         f"container:{owner.id}",
         f"container:{owner.short_id}",
         f"container:{owner.name}",
         f"container:/{owner.name}",
     }
-    members = [
+    return [
         member
         for member in client.containers.list(sparse=True)
         if (member.attrs.get("HostConfig") or {}).get("NetworkMode") in modes
-        and _mounts_paths(member, paths)
+    ]
+
+
+def _resolve_namespace_member(
+    client: DockerClient, owner: Container, paths: tuple[str, ...]
+) -> Container | None:
+    """Resolve container: mode when /proc names the namespace owner's mounts."""
+    members = [
+        member
+        for member in _namespace_members(client, owner)
+        if _mounts_paths(member, paths)
     ]
     if not members:
         return owner
@@ -116,6 +124,81 @@ def find_own_container(
             return _resolve_namespace_member(client, container, paths)
         return container
     return None
+
+
+def _strict_namespace_resolution(
+    client: DockerClient, owner: Container, paths: tuple[str, ...]
+) -> Container | None:
+    """The namespace owner or its single member, or None when either could be us.
+
+    The /proc ID and both hostnames name the owner of the network namespace:
+    a ``container:`` member shares the owner's hosts, resolv.conf and hostname
+    files. Only the mounts tell the owner and its members apart.
+    """
+    members = _namespace_members(client, owner)
+    if not members:
+        return owner
+    matching = [member for member in members if _mounts_paths(member, paths)]
+    owner_matches = _mounts_paths(owner, paths)
+    if owner_matches and not matching:
+        return owner
+    if len(matching) != 1 or owner_matches:
+        return None
+    member_id = matching[0].id
+    try:
+        member = client.containers.get(member_id)
+    except docker.errors.NotFound:
+        return None
+    return member if member.id == member_id else None
+
+
+def find_own_container_for_routing(
+    client: DockerClient, *, mount_paths: tuple[str, ...]
+) -> Container | None:
+    """Identify this process' container strictly enough to route traffic to it.
+
+    Unlike :func:`find_own_container`, which serves diagnostics and may return
+    a container whose mounts are wrong so that the check can report them, this
+    returns ``None`` whenever another container could be the answer. The
+    caller then avoids Docker DNS names and network changes.
+
+    The full container ID from ``/proc`` is trusted when the inspected
+    container has exactly that ID. A hostname is only a name: Compose sets the
+    service name, and any container may be called that. A hostname candidate is
+    accepted when every hostname source that resolves names the same
+    container, that container (or its single namespace member) mounts every
+    directory in *mount_paths*, and the namespace has no other candidate.
+    """
+    paths = tuple(os.path.normpath(path) for path in mount_paths if path)
+    own_id = _own_container_id()
+    if own_id:
+        try:
+            owner = client.containers.get(own_id)
+        except docker.errors.NotFound:
+            owner = None
+        if owner is not None:
+            if owner.id != own_id:
+                return None
+            return _strict_namespace_resolution(client, owner, paths)
+
+    if not paths:
+        return None
+    candidates: dict[str, Container] = {}
+    for name in {os.environ.get("HOSTNAME", ""), socket.gethostname()}:
+        if not name:
+            continue
+        try:
+            container = client.containers.get(name)
+        except docker.errors.NotFound:
+            continue
+        candidates[container.id] = container
+    if len(candidates) != 1:
+        return None
+    (owner,) = candidates.values()
+    resolved = _strict_namespace_resolution(client, owner, paths)
+    if resolved is None or not _mounts_paths(resolved, paths):
+        return None
+    return resolved
 
 
 def docker_error_detail(exc: docker.errors.DockerException) -> str:

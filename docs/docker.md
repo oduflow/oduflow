@@ -189,6 +189,18 @@ in [Traefik routing](traefik.md#setup). Use the same Compose file with the
 public entrypoints and reaches the Oduflow container by its Docker DNS name
 on `oduflow-net`. Leave the service attached to this network.
 
+A container started with `docker run` without `oduflow-net` is connected to
+the network on startup. Oduflow records that connection in
+`<config-dir>/.oduflow-traefik-endpoint.json`. When `oduflow destroy` runs in
+that container, for example through `docker exec`, it disconnects only that
+recorded endpoint before it removes the network. Compose attachments and
+connections made by hand stay in place.
+
+Oduflow connects its own container only when it can identify it reliably: by
+the container ID that the runtime exposes in `/proc`, or by a hostname whose
+container mounts both the data and configuration directories. Otherwise it logs
+a warning and routes through `host.docker.internal`.
+
 With host networking or a shared namespace configured through
 `network_mode: service:<name>`, Traefik reaches the backend through
 `host.docker.internal`. Make the backend port reachable through that host

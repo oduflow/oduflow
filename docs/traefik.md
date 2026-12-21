@@ -214,6 +214,35 @@ Notes:
   proxy settings. Apply changes to TLS or ACME, or restore a missing Traefik
   container for that file, by starting Oduflow in HTTP mode.
 
+#### Static routes without the HTTP server
+
+Older versions wrote the HTTP server's routes to the generated file on every
+start, including `--transport stdio` and `oduflow stack apply`. If such a file
+is present, a standalone run logs `Traefik routes were not updated` with the
+file's path. It leaves the file and the Traefik container unchanged. To apply
+the change, either start Oduflow in HTTP mode or, on an installation that does
+not use the HTTP server, move the file once:
+
+1. Confirm that nothing serves the dashboard or MCP over HTTP from this
+   configuration directory. For example, check that the systemd service or
+   Compose service with the default transport is stopped and disabled.
+2. Stop other Oduflow runs that use the same directory, such as stdio
+   clients and scheduled `stack apply` jobs.
+3. Move only the generated `<config-dir>/traefik-dynamic/oduflow.yml` to a
+   backup outside `traefik-dynamic/`, for example
+   `mv /etc/oduflow/traefik-dynamic/oduflow.yml /etc/oduflow/oduflow.yml.http-backup`.
+   Leave your own drop-in files and `.oduflow.lock` in place. The team and
+   `/oduflow-connect` routes disappear until the HTTP server starts again.
+4. Run the standalone command again. Oduflow writes a file with only the
+   `oduflow-route-*` routers and recreates Traefik if its TLS or ACME
+   settings changed.
+5. Check that the new `oduflow.yml` lists each configured route and open
+   each route's hostname.
+
+`oduflow destroy` keeps the generated file. If you keep the configuration
+directory and later run Oduflow only through standalone commands, follow the
+same steps. Oduflow never removes this file automatically.
+
 ### 2. Drop-in Traefik dynamic files
 
 For anything the simple `host → url` form can't express — middleware, header

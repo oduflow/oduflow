@@ -36,7 +36,7 @@ from oduflow.docker_ops import build_ops, image_cleanup, pgvector
 from oduflow.docker_ops.client import (
     chown_recursive,
     container_env,
-    find_own_container,
+    find_own_container_for_routing,
     get_client,
     get_odoo_uid_gid,
     run_for_output,
@@ -563,9 +563,176 @@ def _resolve_upstream_url(url: str, host_gateway: str = _DOCKER_HOST_GATEWAY) ->
     )
 
 
+_TRAEFIK_ENDPOINT_RECORD = ".oduflow-traefik-endpoint.json"
+_TRAEFIK_ENDPOINT_KEYS = frozenset({"network_id", "container_id", "endpoint_id"})
+_FULL_DOCKER_ID_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _traefik_endpoint_record_path(settings: Settings) -> pathlib.Path:
+    # Outside traefik-dynamic/: Traefik watches that directory.
+    return pathlib.Path(settings.etc_dir) / _TRAEFIK_ENDPOINT_RECORD
+
+
+def _write_json_atomically(path: pathlib.Path, data: Any) -> None:
+    temporary = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        with temporary.open("x", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _is_system_network(network: Any, settings: Settings) -> bool:
+    labels = network.attrs.get("Labels") or {}
+    return (
+        labels.get(settings.managed_label) == "true"
+        and labels.get(settings.system_label) == "true"
+    )
+
+
+def _record_traefik_endpoint(
+    settings: Settings, network: Any, container: docker.models.containers.Container
+) -> None:
+    """Remember an endpoint Oduflow created, so destroy can release it.
+
+    Called only after this process connected the container itself. Destroy
+    may run in another process, so the proof is a file, not process state.
+    """
+    if not _is_system_network(network, settings):
+        return
+    try:
+        container.reload()
+    except docker.errors.DockerException as exc:
+        logger.warning(
+            "Could not inspect the new %s endpoint of the Oduflow container; "
+            "destroy will leave it connected: %s",
+            settings.shared_network,
+            exc,
+        )
+        return
+    endpoint = (container.attrs.get("NetworkSettings", {}).get("Networks") or {}).get(
+        settings.shared_network
+    ) or {}
+    record = {
+        "network_id": network.id,
+        "container_id": container.id,
+        "endpoint_id": endpoint.get("EndpointID"),
+    }
+    if endpoint.get("NetworkID") != network.id or not all(
+        isinstance(value, str) and _FULL_DOCKER_ID_RE.match(value)
+        for value in record.values()
+    ):
+        logger.warning(
+            "Could not confirm the new %s endpoint of the Oduflow container; "
+            "destroy will leave it connected",
+            settings.shared_network,
+        )
+        return
+    try:
+        _write_json_atomically(_traefik_endpoint_record_path(settings), record)
+    except OSError as exc:
+        logger.warning(
+            "Could not record the new %s endpoint of the Oduflow container; "
+            "destroy will leave it connected: %s",
+            settings.shared_network,
+            exc,
+        )
+
+
+def _read_traefik_endpoint_record(settings: Settings) -> dict[str, str] | None:
+    try:
+        with _traefik_endpoint_record_path(settings).open(encoding="utf-8") as f:
+            record = json.load(f)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        logger.warning("Ignoring unreadable Traefik endpoint record")
+        return None
+    if (
+        not isinstance(record, dict)
+        or set(record) != _TRAEFIK_ENDPOINT_KEYS
+        or not all(
+            isinstance(value, str) and _FULL_DOCKER_ID_RE.match(value)
+            for value in record.values()
+        )
+    ):
+        logger.warning("Ignoring invalid Traefik endpoint record")
+        return None
+    return record
+
+
+def _release_traefik_endpoint(client: DockerClient, settings: Settings) -> None:
+    """Disconnect the Oduflow container only from the endpoint Oduflow created.
+
+    Destroy must run in the recorded container (for example through
+    ``docker exec``), and every ID is compared with a fresh inspect. A
+    container reconnected by hand, a Compose attachment or any other endpoint
+    stays connected; the shared network removal then fails and destroy
+    reports it as before.
+    """
+    from oduflow.self_update import in_container
+
+    record = _read_traefik_endpoint_record(settings)
+    if record is None:
+        return
+    try:
+        container = (
+            find_own_container_for_routing(
+                client, mount_paths=(settings.base_data_dir, settings.etc_dir)
+            )
+            if in_container()
+            else None
+        )
+        if container is None or container.id != record["container_id"]:
+            logger.info(
+                "Leaving the recorded Oduflow endpoint on %s: destroy does not "
+                "run in the container that created it",
+                settings.shared_network,
+            )
+            return
+        network = client.networks.get(settings.shared_network)
+    except docker.errors.NotFound:
+        return
+    except docker.errors.APIError as exc:
+        logger.warning(
+            "Could not inspect the Oduflow endpoint on %s: %s",
+            settings.shared_network,
+            exc,
+        )
+        return
+    endpoint = (container.attrs.get("NetworkSettings", {}).get("Networks") or {}).get(
+        settings.shared_network
+    ) or {}
+    if (
+        network.id != record["network_id"]
+        or not _is_system_network(network, settings)
+        or container.id != record["container_id"]
+        or endpoint.get("NetworkID") != record["network_id"]
+        or endpoint.get("EndpointID") != record["endpoint_id"]
+    ):
+        logger.info(
+            "Leaving the Oduflow container connected to %s: the endpoint is "
+            "not the one Oduflow created",
+            settings.shared_network,
+        )
+        return
+    try:
+        network.disconnect(container)
+    except docker.errors.APIError as exc:
+        logger.warning(
+            "Could not disconnect the Oduflow container from %s: %s",
+            settings.shared_network,
+            exc,
+        )
+        return
+    _traefik_endpoint_record_path(settings).unlink(missing_ok=True)
+    logger.info("Disconnected the Oduflow container from %s", settings.shared_network)
+
+
 def _own_traefik_upstream(client: DockerClient, settings: Settings) -> str:
     """Reach a containerized Oduflow over Docker DNS on the shared bridge."""
-    container = find_own_container(
+    container = find_own_container_for_routing(
         client, mount_paths=(settings.base_data_dir, settings.etc_dir)
     )
     if container is None:
@@ -593,8 +760,11 @@ def _own_traefik_upstream(client: DockerClient, settings: Settings) -> str:
         try:
             network.connect(container)
         except docker.errors.APIError as exc:
+            # A concurrent start connected it first; that endpoint is not ours.
             if "already exists" not in str(exc).lower():
                 raise
+        else:
+            _record_traefik_endpoint(settings, network, container)
 
     bindings = host_config.get("PortBindings") or {}
     if bindings.get(f"{settings.port}/tcp"):
@@ -724,13 +894,7 @@ def _write_traefik_dynamic_config(
         os.makedirs(parent, exist_ok=True)
     # Traefik watches the directory. Publish a complete file in one operation
     # while the caller holds the lock shared by HTTP startup and standalone CLI.
-    temporary = pathlib.Path(f"{config_path}.{uuid.uuid4().hex}.tmp")
-    try:
-        with temporary.open("x", encoding="utf-8") as f:
-            json.dump(config, f, indent=2)
-        os.replace(temporary, config_path)
-    finally:
-        temporary.unlink(missing_ok=True)
+    _write_json_atomically(pathlib.Path(config_path), config)
     logger.info("Traefik dynamic config written to %s", config_path)
 
 
@@ -768,12 +932,18 @@ def _ensure_traefik(
         return
 
     dynamic_dir = pathlib.Path(settings.etc_dir) / "traefik-dynamic"
-    dynamic_dir.mkdir(parents=True, exist_ok=True)
     # Serialize the ownership check, route publication and container drift check
     # across processes. The lock is in the same shared directory as the config.
+    with _traefik_lock(dynamic_dir):
+        _reconcile_traefik(client, settings, dynamic_dir, serving_http=serving_http)
+
+
+@contextlib.contextmanager
+def _traefik_lock(dynamic_dir: pathlib.Path) -> Iterator[None]:
+    dynamic_dir.mkdir(parents=True, exist_ok=True)
     with (dynamic_dir / ".oduflow.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        _reconcile_traefik(client, settings, dynamic_dir, serving_http=serving_http)
+        yield
 
 
 def _reconcile_traefik(
@@ -788,6 +958,16 @@ def _reconcile_traefik(
         # Keep the HTTP server's route file and Traefik command in sync. A
         # standalone run may start that same container, but cannot recreate it
         # with new entrypoints, TLS or forwarded-header settings.
+        logger.warning(
+            "Traefik routes were not updated: %s holds routes generated by the "
+            "Oduflow HTTP server, so changes to [route.*], TLS or ACME settings "
+            "are not applied by this run. Start Oduflow in HTTP mode to apply "
+            "them. If this installation never runs the HTTP server, move that "
+            "file out of %s once and run this command again; see 'Static routes "
+            "without the HTTP server' in the Traefik documentation.",
+            config_path,
+            dynamic_dir,
+        )
         try:
             existing = client.containers.get(settings.traefik_container)
         except docker.errors.NotFound:
@@ -7597,6 +7777,15 @@ def destroy_system(settings: Settings) -> dict[str, str]:
                 removed.append(extra_net.name)
             except docker.errors.APIError:
                 logger.warning("Could not remove network %s", extra_net.name)
+        try:
+            if _traefik_endpoint_record_path(settings).exists():
+                # Docker refuses to remove a network with endpoints. Release
+                # only the endpoint Oduflow itself created, under the startup
+                # lock.
+                with _traefik_lock(pathlib.Path(settings.etc_dir) / "traefik-dynamic"):
+                    _release_traefik_endpoint(client, settings)
+        except OSError as exc:
+            logger.warning("Could not use the Traefik endpoint record: %s", exc)
         net = client.networks.get(settings.shared_network)
         net.remove()
         removed.append(settings.shared_network)

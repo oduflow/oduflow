@@ -450,6 +450,25 @@ class TestSelfMountCheck:
         assert result["status"] == "warn"
         assert "data_dir" in result["detail"] and "etc_dir" in result["detail"]
 
+    @pytest.mark.parametrize("mounted", ["none", "data_only"])
+    def test_diagnostics_still_warn_where_routing_refuses_the_hostname(
+        self, settings, mounted
+    ):
+        # The hostname-only match is too weak to route traffic to, but the
+        # mount check must still name the container's missing mounts.
+        mounts = [] if mounted == "none" else [_same_path_bind(settings.base_data_dir)]
+        client = _self_client(mounts)
+        result = health._check_self_mounts(client, settings)
+        assert result["status"] == "warn"
+        assert "etc_dir" in result["detail"]
+        assert ("data_dir" in result["detail"]) == (mounted == "none")
+        assert (
+            docker_client.find_own_container_for_routing(
+                client, mount_paths=(settings.base_data_dir, settings.etc_dir)
+            )
+            is None
+        )
+
     def test_identifies_itself_by_container_id_when_the_hostname_does_not(
         self, settings, monkeypatch
     ):
