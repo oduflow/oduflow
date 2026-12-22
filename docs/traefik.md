@@ -211,17 +211,42 @@ Notes:
   These routes use `host.docker.internal` for host loopback targets and rely
   on the operator's firewall policy. If the generated file already contains
   HTTP dashboard routes, the commands preserve both the file and the existing
-  proxy settings. Apply changes to TLS or ACME, or restore a missing Traefik
-  container for that file, by starting Oduflow in HTTP mode.
+  proxy settings. They may start that Traefik container if it is stopped.
+  Apply changes to TLS or ACME, or restore a missing Traefik container for
+  that file, by starting Oduflow in HTTP mode.
+
+#### Stack runs with a preserved Traefik container
+
+Before a standalone Stack run changes anything, Oduflow checks that Traefik
+can route an environment, production or service in the manifest. The check
+covers `oduflow stack apply` and `oduflow --transport stdio --stack`. The
+Traefik container must be running and match the current `[routing]` settings:
+
+- `web` on `:80`. Without TLS, no redirect from it.
+- With TLS, `websecure` on `:443` and a redirect from `web` to `websecure`
+  over HTTPS.
+- With `tls = true`, the `letsencrypt` resolver.
+- With `acme_email` set, the `oduflow-traefik-acme` store volume, mounted on
+  Traefik at `/acme`.
+
+Otherwise the run fails with `Traefik does not match the current [routing]
+settings` and names what is missing. Oduflow does not build images, start
+Stack work or recreate Traefik. Start Oduflow in HTTP mode once and run the
+Stack again, or move the file as described below. Forwarded-header trust and
+`[route.*]` targets do not block a Stack. Neither do manifests without an
+environment, production or service. Migrations and shared initialization can
+already have run when the check refuses.
 
 #### Static routes without the HTTP server
 
 Older versions wrote the HTTP server's routes to the generated file on every
 start, including `--transport stdio` and `oduflow stack apply`. If such a file
 is present, a standalone run logs `Traefik routes were not updated` with the
-file's path. It leaves the file and the Traefik container unchanged. To apply
-the change, either start Oduflow in HTTP mode or, on an installation that does
-not use the HTTP server, move the file once:
+file's path. It leaves the file and the Traefik container settings unchanged,
+starting the container if it is stopped. A Stack that the existing container
+cannot route is refused, as described in the previous section. To apply the change, either start
+Oduflow in HTTP mode or, on an installation that does not use the HTTP server,
+move the file once:
 
 1. Confirm that nothing serves the dashboard or MCP over HTTP from this
    configuration directory. For example, check that the systemd service or

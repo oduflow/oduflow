@@ -591,43 +591,43 @@ def _is_system_network(network: Any, settings: Settings) -> bool:
     )
 
 
+def _verified_shared_endpoint(
+    network: Any, network_name: str, container: docker.models.containers.Container
+) -> dict[str, str] | None:
+    """The container's endpoint on *network*, or None unless it is complete.
+
+    A network key alone proves nothing: Docker checks endpoint names, and a
+    failed attach can leave an entry without IDs. The entry must name the
+    network's actual ID and carry a full endpoint ID.
+    """
+    networks = (container.attrs.get("NetworkSettings") or {}).get("Networks") or {}
+    entry = networks.get(network_name) if isinstance(networks, dict) else None
+    if not isinstance(entry, dict):
+        return None
+    network_id = network.id
+    endpoint_id = entry.get("EndpointID")
+    if entry.get("NetworkID") != network_id or not all(
+        isinstance(value, str) and _FULL_DOCKER_ID_RE.match(value)
+        for value in (network_id, container.id, endpoint_id)
+    ):
+        return None
+    return {
+        "network_id": network_id,
+        "container_id": container.id,
+        "endpoint_id": endpoint_id,
+    }
+
+
 def _record_traefik_endpoint(
-    settings: Settings, network: Any, container: docker.models.containers.Container
+    settings: Settings, network: Any, record: dict[str, str]
 ) -> None:
     """Remember an endpoint Oduflow created, so destroy can release it.
 
-    Called only after this process connected the container itself. Destroy
-    may run in another process, so the proof is a file, not process state.
+    Called only after this process connected the container itself and
+    verified the new endpoint. Destroy may run in another process, so the
+    proof is a file, not process state.
     """
     if not _is_system_network(network, settings):
-        return
-    try:
-        container.reload()
-    except docker.errors.DockerException as exc:
-        logger.warning(
-            "Could not inspect the new %s endpoint of the Oduflow container; "
-            "destroy will leave it connected: %s",
-            settings.shared_network,
-            exc,
-        )
-        return
-    endpoint = (container.attrs.get("NetworkSettings", {}).get("Networks") or {}).get(
-        settings.shared_network
-    ) or {}
-    record = {
-        "network_id": network.id,
-        "container_id": container.id,
-        "endpoint_id": endpoint.get("EndpointID"),
-    }
-    if endpoint.get("NetworkID") != network.id or not all(
-        isinstance(value, str) and _FULL_DOCKER_ID_RE.match(value)
-        for value in record.values()
-    ):
-        logger.warning(
-            "Could not confirm the new %s endpoint of the Oduflow container; "
-            "destroy will leave it connected",
-            settings.shared_network,
-        )
         return
     try:
         _write_json_atomically(_traefik_endpoint_record_path(settings), record)
@@ -731,18 +731,30 @@ def _release_traefik_endpoint(client: DockerClient, settings: Settings) -> None:
 
 
 def _own_traefik_upstream(client: DockerClient, settings: Settings) -> str:
-    """Reach a containerized Oduflow over Docker DNS on the shared bridge."""
+    """Reach a containerized Oduflow over Docker DNS on the shared bridge.
+
+    The container name is returned only after a fresh inspect shows the
+    container attached to the shared network's actual ID with a complete
+    endpoint. Anything less raises before the caller publishes a route, so a
+    working route file is never replaced by one that Traefik cannot reach.
+    """
     container = find_own_container_for_routing(
         client, mount_paths=(settings.base_data_dir, settings.etc_dir)
     )
     if container is None:
         logger.warning(
             "Cannot identify the Oduflow container for direct Traefik routing; "
-            "using %s",
+            "routing through %s instead. Traefik then reaches Oduflow through "
+            "the Docker host, so TCP port %s must be reachable at Docker's "
+            "host-gateway address from the %s bridge. See 'Traefik mode' in "
+            "the Docker documentation.",
             _DOCKER_HOST_GATEWAY,
+            settings.port,
+            settings.shared_network,
         )
         return _DOCKER_HOST_GATEWAY
     name = container.name
+    container_id = container.id
     host_config = container.attrs.get("HostConfig") or {}
     network_mode = host_config.get("NetworkMode") or ""
     if (
@@ -754,17 +766,44 @@ def _own_traefik_upstream(client: DockerClient, settings: Settings) -> str:
         # A container sharing a network namespace cannot join another network.
         return _DOCKER_HOST_GATEWAY
 
+    network = client.networks.get(settings.shared_network)
+    connected = False
     networks = container.attrs.get("NetworkSettings", {}).get("Networks") or {}
     if settings.shared_network not in networks:
-        network = client.networks.get(settings.shared_network)
         try:
             network.connect(container)
         except docker.errors.APIError as exc:
-            # A concurrent start connected it first; that endpoint is not ours.
+            # A concurrent start or the operator attached it first. That
+            # endpoint is not ours; it is used below only once verified.
             if "already exists" not in str(exc).lower():
                 raise
         else:
-            _record_traefik_endpoint(settings, network, container)
+            connected = True
+        try:
+            container.reload()
+        except docker.errors.DockerException as exc:
+            raise ConflictError(
+                f"Could not inspect the Oduflow container after attaching it "
+                f"to {settings.shared_network}; Traefik routes were not "
+                f"updated: {exc}"
+            ) from exc
+
+    endpoint = (
+        _verified_shared_endpoint(network, settings.shared_network, container)
+        if container.id == container_id
+        else None
+    )
+    if endpoint is None:
+        raise ConflictError(
+            f"The Oduflow container {name} is not verifiably attached to "
+            f"{settings.shared_network}, so Traefik could not reach it by name; "
+            "Traefik routes were not updated. Inspect the container's "
+            f"networks with 'docker inspect {name}' and the network with "
+            f"'docker network inspect {settings.shared_network}', fix or remove "
+            "the stale attachment, then start Oduflow again."
+        )
+    if connected:
+        _record_traefik_endpoint(settings, network, endpoint)
 
     bindings = host_config.get("PortBindings") or {}
     if bindings.get(f"{settings.port}/tcp"):
@@ -1132,6 +1171,109 @@ def _reconcile_traefik(
             if "already exists" not in str(exc).lower():
                 raise
     logger.info("Created container %s", settings.traefik_container)
+
+
+def _traefik_args(cmd: Any) -> dict[str, str]:
+    """``--key=value`` Traefik arguments, keys lowercased (Traefik ignores case)."""
+    args: dict[str, str] = {}
+    for arg in cmd if isinstance(cmd, list) else []:
+        text = str(arg)
+        if not text.startswith("--"):
+            continue
+        key, _, value = text.partition("=")
+        args[key.lower()] = value
+    return args
+
+
+def _traefik_stack_mismatches(client: DockerClient, settings: Settings) -> list[str]:
+    """How the live proxy falls short of what Stack routes need, or ``[]``.
+
+    Read-only. Environment, production and service labels follow the
+    current settings: ``websecure`` with TLS, ``web`` without, a certificate
+    resolver when :attr:`Settings.uses_acme`, and the certificate store, as a
+    volume mounted on the proxy, whenever :attr:`Settings.acme_enabled`
+    declares one. Forwarded-header
+    trust and static route targets do not affect those labels.
+    """
+    try:
+        proxy = client.containers.get(settings.traefik_container)
+    except docker.errors.NotFound:
+        return [f"the Traefik container {settings.traefik_container} is missing"]
+
+    problems: list[str] = []
+    if proxy.status != "running":
+        problems.append(f"{settings.traefik_container} is {proxy.status}, not running")
+    args = _traefik_args((proxy.attrs.get("Config") or {}).get("Cmd"))
+    redirect_to = args.get("--entrypoints.web.http.redirections.entrypoint.to")
+    redirect_scheme = args.get("--entrypoints.web.http.redirections.entrypoint.scheme")
+    if args.get("--entrypoints.web.address") != ":80":
+        problems.append("it has no web entrypoint on :80")
+    if settings.routing_tls:
+        if args.get("--entrypoints.websecure.address") != ":443":
+            problems.append("it has no websecure entrypoint on :443")
+        if (redirect_to or "").lower() != "websecure" or (
+            redirect_scheme or ""
+        ).lower() != "https":
+            problems.append("it does not redirect web to websecure over HTTPS")
+    elif any(key.startswith("--entrypoints.web.http.redirections.") for key in args):
+        problems.append("it redirects web traffic although TLS is off")
+
+    if settings.uses_acme and args.get(
+        "--certificatesresolvers.letsencrypt.acme.storage"
+    ) != ("/acme/acme.json"):
+        problems.append("it does not declare the letsencrypt resolver")
+    if settings.acme_enabled:
+        # Services mount this store read-only whenever it is declared.
+        store_mounted = any(
+            isinstance(mount, dict)
+            and mount.get("Type") == "volume"
+            and mount.get("Name") == settings.traefik_acme_volume
+            and os.path.normpath(str(mount.get("Destination") or "")) == "/acme"
+            for mount in proxy.attrs.get("Mounts") or []
+        )
+        if not store_mounted:
+            problems.append(
+                f"it does not mount the certificate store "
+                f"{settings.traefik_acme_volume} at /acme"
+            )
+        try:
+            client.volumes.get(settings.traefik_acme_volume)
+        except docker.errors.NotFound:
+            problems.append(
+                f"the certificate store volume {settings.traefik_acme_volume} "
+                "is missing"
+            )
+    return problems
+
+
+def check_traefik_for_stack(settings: Settings) -> None:
+    """Refuse Stack work that the running Traefik proxy cannot route.
+
+    A standalone run preserves a route file and proxy that belong to the HTTP
+    server (see :func:`_reconcile_traefik`), so a TLS or ACME change made
+    since then is not applied. Stack resources created now would carry labels
+    for entrypoints, a resolver or a certificate store the proxy lacks. This
+    check runs before any Stack build or mutation and changes nothing itself:
+    it never starts, recreates or reconfigures Traefik, writes route files or
+    creates the store.
+    """
+    if settings.routing_mode != "traefik":
+        return
+    problems = _traefik_stack_mismatches(get_client(), settings)
+    if not problems:
+        return
+    config_path = pathlib.Path(settings.etc_dir) / "traefik-dynamic" / "oduflow.yml"
+    raise PrerequisiteNotMetError(
+        "Traefik does not match the current [routing] settings, so the Stack "
+        "was not applied and no Stack resource was changed: "
+        + "; ".join(problems)
+        + ". Standalone commands keep the Traefik container and "
+        f"{config_path} when that file holds routes of the Oduflow HTTP "
+        "server. Start Oduflow in HTTP mode once to apply the settings, then "
+        "run the Stack again. If this installation never runs the HTTP "
+        "server, follow 'Static routes without the HTTP server' in the "
+        "Traefik documentation."
+    )
 
 
 def _destroy_traefik(

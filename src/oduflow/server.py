@@ -9317,10 +9317,18 @@ def _run_cli() -> None:
             quotas.apply_all(_settings)
             if args.stack_manifest:
                 from oduflow.stack_loader import load_stack, stack_environ
-                from oduflow.stack_ops import apply_stack, format_plan
+                from oduflow.stack_ops import (
+                    apply_stack,
+                    check_routing_prerequisites,
+                    format_plan,
+                )
 
                 stack_team = _settings.get_team(args.stack_team)
                 stack_manifest = load_stack(args.stack_manifest)
+                if args.transport != "http":
+                    # HTTP startup reconciled Traefik with these settings;
+                    # other transports may have kept the HTTP server's proxy.
+                    check_routing_prerequisites(_settings, stack_manifest)
                 applied = apply_stack(
                     _settings,
                     stack_team,
@@ -9469,7 +9477,13 @@ def _run_cli() -> None:
             p_stack.print_help()
             return
         from oduflow.stack_loader import load_stack, stack_environ
-        from oduflow.stack_ops import apply_stack, build_plan, format_plan, stack_status
+        from oduflow.stack_ops import (
+            apply_stack,
+            build_plan,
+            check_routing_prerequisites,
+            format_plan,
+            stack_status,
+        )
 
         manifest = load_stack(args.manifest)
         environ = stack_environ(args.manifest, args.env_file)
@@ -9492,6 +9506,7 @@ def _run_cli() -> None:
                 migrations.run_pending(_settings)
                 _ensure_initialized(_settings, serving_http=False)
                 quotas.apply_all(_settings)
+                check_routing_prerequisites(_settings, manifest)
                 stack_result = apply_stack(
                     _settings,
                     team,

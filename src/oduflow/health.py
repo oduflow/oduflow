@@ -18,7 +18,7 @@ import threading
 import time
 from typing import Any
 
-from oduflow.docker_ops.client import find_own_container
+from oduflow.docker_ops.client import covering_mount, find_own_container
 from oduflow.settings import Settings
 
 logger = logging.getLogger("oduflow")
@@ -194,16 +194,8 @@ def _dir_mount_verdict(
     path Oduflow derives from it names the same file on both sides.
     """
     path = os.path.normpath(path or "/")
-    best: dict[str, Any] | None = None
-    best_dest = ""
-    for mount in mounts:
-        if not isinstance(mount, dict):
-            continue
-        dest = os.path.normpath(str(mount.get("Destination") or ""))
-        if dest in ("", "/"):
-            continue
-        if (path == dest or path.startswith(dest + "/")) and len(dest) > len(best_dest):
-            best, best_dest = mount, dest
+    found = covering_mount(path, mounts)
+    best, best_dest = found if found is not None else (None, "")
 
     fix = (
         f"mount a host directory at the same path (-v {path}:{path}) "

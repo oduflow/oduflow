@@ -54,9 +54,27 @@ reconciles its scoped host firewall rules. A standalone Stack apply or stdio
 server can provision Traefik and refresh a generated file containing only
 declarative routes. If the file contains HTTP server routes, standalone commands
 preserve it and reuse the existing Traefik container with its original settings.
-HTTP startup applies changes to TLS or ACME for that deployment and can recreate
-its container if it is missing. Startup processes serialize the ownership check,
-atomic file replacement and container reconciliation through a shared lock.
+They may start that container but never recreate it. HTTP startup applies
+changes to TLS or ACME for that deployment and can recreate its container if it
+is missing. Startup processes serialize the ownership check, atomic file
+replacement and container reconciliation through a shared lock.
+
+A standalone Stack run with routed resources compares the running container
+with the current settings before any build or mutation. It checks the
+entrypoints, the HTTPS redirect, the resolver and the certificate store. The
+run is refused with migration guidance when they do not match. Preservation
+stays the default, and the check never changes the proxy.
+
+A containerized HTTP server routes to its own container by Docker DNS only when
+its identity is certain. The full `/proc` container ID is enough. A hostname
+must agree with the inspected container, the same-path data and configuration
+binds, and the absence of another running candidate. Before the route is
+published, the container must show a complete endpoint on the shared network's
+actual ID. Otherwise identity falls back to the host gateway, and an
+unverified attachment fails startup. Destroy releases only the endpoint
+Oduflow recorded, matched by network, container and endpoint ID. A changed
+endpoint ID, after a restart or a manual reconnect, is left in place for the
+operator.
 
 `_ensure_traefik` bind-mounts `<config-dir>/traefik-dynamic/` to
 `/etc/traefik/dynamic` and uses the file provider in directory mode
@@ -91,3 +109,6 @@ persists across recreation, so certificates survive.
   containers onto the directory provider.
 - [PR #453](https://github.com/oduflow/oduflow/pull/453) — scoped native gateway
   routing and coordination between HTTP startup and standalone route refreshes.
+  Also strict container identity and verified network membership for Docker DNS
+  routes, exact endpoint ownership on destroy, and a Stack guard against an
+  incompatible preserved proxy.

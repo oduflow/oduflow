@@ -28,10 +28,11 @@ _CGROUP_ID_RE = re.compile(r"\b([0-9a-f]{64})\b")
 def _own_container_id() -> str:
     """This container's full ID read from ``/proc``, or "" when not found.
 
-    The hostname is only the container ID when nothing overrode it, and
-    Compose always overrides it with the *service* name — which is not the
-    container's name either (``<project>-<service>-1``). So the ID is taken
-    from the runtime's own bookkeeping: the daemon bind-mounts
+    The hostname is not reliable evidence. Docker uses the short container ID
+    unless the configuration sets a hostname, Compose passes one only when the
+    service declares it, and nothing stops another container from using the
+    same hostname or being named after it. So the ID is taken from the
+    runtime's own bookkeeping: the daemon bind-mounts
     ``/var/lib/docker/containers/<id>/{hostname,hosts,resolv.conf}`` into every
     container, which shows up in ``/proc/self/mountinfo``; cgroup v1 hosts name
     the ID in ``/proc/self/cgroup``.
@@ -49,6 +50,42 @@ def _own_container_id() -> str:
         if match:
             return match.group(1)
     return ""
+
+
+def covering_mount(
+    path: str, mounts: list[Any] | None
+) -> tuple[dict[str, Any], str] | None:
+    """The most specific mount whose destination is *path* or one of its parents.
+
+    Returns ``(mount, normalized destination)``. A mount at ``/`` never counts:
+    it would cover every path without telling anything about it.
+    """
+    path = os.path.normpath(path or "/")
+    best: dict[str, Any] | None = None
+    best_dest = ""
+    for mount in mounts or []:
+        if not isinstance(mount, dict):
+            continue
+        dest = os.path.normpath(str(mount.get("Destination") or ""))
+        if dest in ("", "/", "."):
+            continue
+        if (path == dest or path.startswith(dest + "/")) and len(dest) > len(best_dest):
+            best, best_dest = mount, dest
+    if best is None:
+        return None
+    return best, best_dest
+
+
+def is_same_path_bind(path: str, mounts: list[Any] | None) -> bool:
+    """Whether *path* sits under a bind mount whose host source is its destination."""
+    found = covering_mount(path, mounts)
+    if found is None:
+        return False
+    mount, dest = found
+    return (
+        mount.get("Type") == "bind"
+        and os.path.normpath(str(mount.get("Source") or "")) == dest
+    )
 
 
 def _mounts_paths(container: Container, paths: tuple[str, ...]) -> bool:
@@ -152,6 +189,28 @@ def _strict_namespace_resolution(
     return member if member.id == member_id else None
 
 
+def _same_path_binds(container: Container, paths: tuple[str, ...]) -> bool:
+    mounts = container.attrs.get("Mounts")
+    return all(is_same_path_bind(path, mounts) for path in paths)
+
+
+def _other_running_candidates(
+    client: DockerClient, chosen: Container, paths: tuple[str, ...]
+) -> bool:
+    """Whether a running container other than *chosen* also mounts *paths*.
+
+    Every running container is considered, whatever its network namespace: a
+    hostname or a name proves nothing, so any other container that mounts the
+    same directories could be this process.
+    """
+    for summary in client.containers.list(sparse=True):
+        if summary.id == chosen.id:
+            continue
+        if _mounts_paths(summary, paths):
+            return True
+    return False
+
+
 def find_own_container_for_routing(
     client: DockerClient, *, mount_paths: tuple[str, ...]
 ) -> Container | None:
@@ -163,11 +222,18 @@ def find_own_container_for_routing(
     caller then avoids Docker DNS names and network changes.
 
     The full container ID from ``/proc`` is trusted when the inspected
-    container has exactly that ID. A hostname is only a name: Compose sets the
-    service name, and any container may be called that. A hostname candidate is
-    accepted when every hostname source that resolves names the same
-    container, that container (or its single namespace member) mounts every
-    directory in *mount_paths*, and the namespace has no other candidate.
+    container has exactly that ID. A hostname is only a name: Docker, Compose
+    or the operator may set it, and any container may have it or be named
+    after it. A hostname candidate is accepted only when all of these hold:
+
+    - the process hostname is known and ``$HOSTNAME``, when set, agrees;
+    - the container found by that name is running and reports that hostname;
+    - that container, or its single namespace member, has a same-path host
+      bind as the most specific mount over every directory in *mount_paths*;
+    - no other running container, in any network namespace, mounts them.
+
+    Conflicting, unavailable or ambiguous evidence returns ``None``. A better
+    mounted container is never chosen instead of the one the name resolves to.
     """
     paths = tuple(os.path.normpath(path) for path in mount_paths if path)
     own_id = _own_container_id()
@@ -183,20 +249,25 @@ def find_own_container_for_routing(
 
     if not paths:
         return None
-    candidates: dict[str, Container] = {}
-    for name in {os.environ.get("HOSTNAME", ""), socket.gethostname()}:
-        if not name:
-            continue
-        try:
-            container = client.containers.get(name)
-        except docker.errors.NotFound:
-            continue
-        candidates[container.id] = container
-    if len(candidates) != 1:
+    hostname = socket.gethostname()
+    env_hostname = os.environ.get("HOSTNAME", "")
+    if not hostname or (env_hostname and env_hostname != hostname):
         return None
-    (owner,) = candidates.values()
+    try:
+        owner = client.containers.get(hostname)
+    except docker.errors.NotFound:
+        return None
+    # This process runs, so a stopped container of that name is not it. A
+    # ``container:`` member reports the namespace owner's hostname.
+    if (
+        owner.status != "running"
+        or (owner.attrs.get("Config") or {}).get("Hostname") != hostname
+    ):
+        return None
     resolved = _strict_namespace_resolution(client, owner, paths)
-    if resolved is None or not _mounts_paths(resolved, paths):
+    if resolved is None or not _same_path_binds(resolved, paths):
+        return None
+    if _other_running_candidates(client, resolved, paths):
         return None
     return resolved
 

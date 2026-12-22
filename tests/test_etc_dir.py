@@ -469,6 +469,43 @@ class TestSelfMountCheck:
             is None
         )
 
+    @pytest.mark.parametrize("weakness", ["other_hostname", "twin_mounts"])
+    def test_diagnostics_accept_a_hostname_match_that_routing_refuses(
+        self, settings, monkeypatch, weakness
+    ):
+        # Diagnostic discovery stays permissive. Routing refuses the same
+        # container when its reported hostname differs or when another running
+        # container mounts the same directories.
+        monkeypatch.setattr(docker_client.socket, "gethostname", lambda: "abc123")
+        mounts = [
+            _same_path_bind(settings.base_data_dir),
+            _same_path_bind(settings.etc_dir),
+        ]
+        client = _self_client(mounts)
+        me = client.containers.get("abc123")
+        me.id = "a" * 64
+        me.status = "running"
+        me.attrs["Config"] = {
+            "Hostname": "other" if weakness == "other_hostname" else "abc123"
+        }
+        twin = MagicMock(id="c" * 64)
+        twin.attrs = {"Mounts": mounts if weakness == "twin_mounts" else []}
+        client.containers.list.return_value = [me, twin]
+        routing = (settings.base_data_dir, settings.etc_dir)
+
+        assert health._check_self_mounts(client, settings)["status"] == "ok"
+        assert (
+            docker_client.find_own_container_for_routing(client, mount_paths=routing)
+            is None
+        )
+        # Control: without the weakness, routing accepts the same container.
+        me.attrs["Config"]["Hostname"] = "abc123"
+        twin.attrs["Mounts"] = []
+        assert (
+            docker_client.find_own_container_for_routing(client, mount_paths=routing)
+            is me
+        )
+
     def test_identifies_itself_by_container_id_when_the_hostname_does_not(
         self, settings, monkeypatch
     ):

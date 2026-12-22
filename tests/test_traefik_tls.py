@@ -11,6 +11,7 @@ import docker
 from oduflow.docker_ops import client as docker_client
 from oduflow.docker_ops import env_ops, odoo_ops, system_ops
 from oduflow.docker_ops.env_ops import build_env_traefik_labels
+from oduflow.errors import ConflictError, PrerequisiteNotMetError
 from oduflow.settings import ExtraRoute, Settings, TeamSettings
 
 
@@ -196,21 +197,25 @@ def test_traefik_uses_host_gateway_for_shared_network_namespaces(
 def test_container_traefik_uses_docker_dns(tmp_path, connected, caplog):
     settings = _traefik_settings(tmp_path, False)
     client = MagicMock()
-    network = MagicMock()
+    network = MagicMock(id="d" * 64)
     team_network = MagicMock()
     client.networks.get.side_effect = {
         "oduflow-net": network,
         "oduflow-1-net": team_network,
     }.__getitem__
-    own = MagicMock(name="oduflow_container")
+    own = MagicMock(name="oduflow_container", id="a" * 64)
     own.name = "custom-project-oduflow-1"
+    attached = {"oduflow-net": {"NetworkID": "d" * 64, "EndpointID": "e" * 64}}
     own.attrs = {
         "HostConfig": {
             "NetworkMode": "custom-project_default",
             "PortBindings": {"8000/tcp": [{"HostIp": "", "HostPort": "8000"}]},
         },
-        "NetworkSettings": {"Networks": {"oduflow-net": {}} if connected else {}},
+        "NetworkSettings": {"Networks": dict(attached) if connected else {}},
     }
+    network.connect.side_effect = lambda container: container.attrs["NetworkSettings"][
+        "Networks"
+    ].update(attached)
     with (
         patch("oduflow.self_update.in_container", return_value=True),
         patch.object(system_ops, "find_own_container_for_routing", return_value=own),
@@ -245,10 +250,14 @@ def _bind(path):
     return {"Type": "bind", "Source": path, "Destination": path}
 
 
-def docker_container(cid, name, *, mounts=(), network_mode="bridge", networks=None):
-    container = MagicMock(id=cid, short_id=cid[:12])
+def docker_container(
+    cid, name, *, mounts=(), network_mode="bridge", networks=None, hostname=None
+):
+    container = MagicMock(id=cid, short_id=cid[:12], status="running")
     container.name = name
     container.attrs = {
+        # Docker's default hostname is the short container ID.
+        "Config": {"Hostname": cid[:12] if hostname is None else hostname},
         "Mounts": [_bind(path) for path in mounts],
         "HostConfig": {"NetworkMode": network_mode},
         "NetworkSettings": {"Networks": dict(networks or {})},
@@ -400,20 +409,200 @@ class TestOwnContainerForRouting:
         assert "oduflow:8000" not in json.dumps(config)
         fake.network.connect.assert_not_called()
 
-    @pytest.mark.parametrize("source", ["HOSTNAME", "gethostname", "both"])
-    def test_hostname_with_both_directories_mounted_is_confirmed(
-        self, tmp_path, monkeypatch, source
+    @pytest.mark.parametrize("env_hostname", ["", "oduflow"])
+    def test_unique_hostname_match_with_same_path_binds_is_confirmed(
+        self, tmp_path, monkeypatch, env_hostname
     ):
         settings = _routing_settings(tmp_path)
-        own = docker_container(OWN_ID, "oduflow", mounts=_mount_paths(settings))
-        fake = FakeDocker([own])
-        identify(
-            monkeypatch,
-            hostname="oduflow" if source in ("HOSTNAME", "both") else "",
-            node="oduflow" if source in ("gethostname", "both") else "",
+        own = docker_container(
+            OWN_ID, "oduflow", mounts=_mount_paths(settings), hostname="oduflow"
         )
+        unrelated = docker_container(FOREIGN_ID, "unrelated-app")
+        fake = FakeDocker([own, unrelated])
+        identify(monkeypatch, hostname=env_hostname, node="oduflow")
 
         assert system_ops._own_traefik_upstream(fake.client, settings) == "oduflow"
+        fake.network.connect.assert_called_once_with(own)
+        assert json.loads(_record_path(settings).read_text())["container_id"] == OWN_ID
+
+    def test_hostname_from_the_environment_alone_is_not_evidence(
+        self, tmp_path, monkeypatch
+    ):
+        settings = _routing_settings(tmp_path)
+        own = docker_container(
+            OWN_ID, "oduflow", mounts=_mount_paths(settings), hostname="oduflow"
+        )
+        fake = FakeDocker([own])
+        identify(monkeypatch, hostname="oduflow", node="")
+
+        upstream = system_ops._own_traefik_upstream(fake.client, settings)
+
+        assert upstream == "host.docker.internal"
+        fake.network.connect.assert_not_called()
+
+    @pytest.mark.parametrize("proc", ["empty", "not_found"])
+    @pytest.mark.parametrize("kind", ["other_source", "named_volume", "same_source"])
+    @pytest.mark.parametrize("foreign_connected", [False, True])
+    def test_hostname_collision_never_selects_either_container(
+        self, tmp_path, monkeypatch, caplog, proc, kind, foreign_connected
+    ):
+        # The Oduflow container sets hostname "oduflow"; another container is
+        # named "oduflow" and reports the same hostname. A name lookup finds
+        # the foreign one. Neither may be connected, recorded or routed to,
+        # and the better-mounted real container is not chosen instead.
+        settings = _routing_settings(tmp_path)
+        paths = _mount_paths(settings)
+        own = docker_container(
+            OWN_ID, "project-oduflow-1", mounts=paths, hostname="oduflow"
+        )
+        foreign = docker_container(
+            FOREIGN_ID,
+            "oduflow",
+            hostname="oduflow",
+            networks=endpoint(endpoint_id="4" * 64) if foreign_connected else None,
+        )
+        if kind == "other_source":
+            foreign.attrs["Mounts"] = [
+                {"Type": "bind", "Source": "/other" + path, "Destination": path}
+                for path in paths
+            ]
+        elif kind == "named_volume":
+            foreign.attrs["Mounts"] = [
+                {
+                    "Type": "volume",
+                    "Name": "data",
+                    "Source": "/var/lib/docker/volumes/data/_data",
+                    "Destination": path,
+                }
+                for path in paths
+            ]
+        else:
+            foreign.attrs["Mounts"] = [_bind(path) for path in paths]
+        before = json.dumps(foreign.attrs["NetworkSettings"], sort_keys=True)
+        fake = FakeDocker([own, foreign])
+        identify(
+            monkeypatch,
+            own_id="" if proc == "empty" else "9" * 64,
+            hostname="oduflow",
+            node="oduflow",
+        )
+        dynamic = tmp_path / "traefik-dynamic" / "oduflow.yml"
+
+        with patch("oduflow.self_update.in_container", return_value=True):
+            system_ops._ensure_traefik(fake.client, settings)
+
+        servers = json.loads(dynamic.read_text())["http"]["services"]["oduflow"]
+        assert servers["loadBalancer"]["servers"] == [
+            {"url": "http://host.docker.internal:8000"}
+        ]
+        assert "Cannot identify the Oduflow container" in caplog.text
+        assert "reachable at Docker's host-gateway address" in caplog.text
+        fake.network.connect.assert_not_called()
+        fake.network.disconnect.assert_not_called()
+        assert not _record_path(settings).exists()
+        assert json.dumps(foreign.attrs["NetworkSettings"], sort_keys=True) == before
+        assert own.attrs["NetworkSettings"]["Networks"] == {}
+
+    @pytest.mark.parametrize("shadow", ["volume", "other_bind"])
+    def test_more_specific_mount_shadowing_a_same_path_bind_is_rejected(
+        self, tmp_path, monkeypatch, shadow
+    ):
+        settings = _routing_settings(tmp_path)
+        data, etc = _mount_paths(settings)
+        parent = "/srv"
+        shadowing = (
+            {
+                "Type": "volume",
+                "Name": "data",
+                "Source": "/var/lib/x",
+                "Destination": data,
+            }
+            if shadow == "volume"
+            else {"Type": "bind", "Source": "/elsewhere", "Destination": data}
+        )
+        own = docker_container(OWN_ID, "oduflow", mounts=(etc,), hostname="oduflow")
+        own.attrs["Mounts"] += [_bind(parent), shadowing]
+        fake = FakeDocker([own])
+        identify(monkeypatch, node="oduflow")
+
+        upstream = system_ops._own_traefik_upstream(fake.client, settings)
+
+        assert upstream == "host.docker.internal"
+        fake.network.connect.assert_not_called()
+        # The ancestor bind alone would be enough without the shadow.
+        own.attrs["Mounts"].remove(shadowing)
+        assert system_ops._own_traefik_upstream(fake.client, settings) == "oduflow"
+
+    def test_stopped_container_with_the_hostname_is_rejected(
+        self, tmp_path, monkeypatch
+    ):
+        settings = _routing_settings(tmp_path)
+        stopped = docker_container(
+            OWN_ID, "oduflow", mounts=_mount_paths(settings), hostname="oduflow"
+        )
+        stopped.status = "exited"
+        fake = FakeDocker([stopped])
+        identify(monkeypatch, node="oduflow")
+
+        upstream = system_ops._own_traefik_upstream(fake.client, settings)
+
+        assert upstream == "host.docker.internal"
+        fake.network.connect.assert_not_called()
+
+    def test_container_reporting_another_hostname_is_rejected(
+        self, tmp_path, monkeypatch
+    ):
+        settings = _routing_settings(tmp_path)
+        # Named after the process hostname, with matching mounts, but its own
+        # hostname is Docker's default: it is not the container we run in.
+        named = docker_container(OWN_ID, "oduflow", mounts=_mount_paths(settings))
+        fake = FakeDocker([named])
+        identify(monkeypatch, hostname="oduflow", node="oduflow")
+
+        upstream = system_ops._own_traefik_upstream(fake.client, settings)
+
+        assert upstream == "host.docker.internal"
+        fake.network.connect.assert_not_called()
+
+    @pytest.mark.parametrize("other_mounts", ["same_path", "volume"])
+    def test_another_running_container_with_the_directories_is_ambiguous(
+        self, tmp_path, monkeypatch, other_mounts
+    ):
+        # Independently networked, so namespace checks never see it.
+        settings = _routing_settings(tmp_path)
+        paths = _mount_paths(settings)
+        own = docker_container(OWN_ID, "oduflow", mounts=paths, hostname="oduflow")
+        other = docker_container(
+            FOREIGN_ID, "copy", mounts=paths, network_mode="other_default"
+        )
+        if other_mounts == "volume":
+            for mount in other.attrs["Mounts"]:
+                mount.update(Type="volume", Source="/var/lib/docker/volumes/x")
+        fake = FakeDocker([own, other])
+        identify(monkeypatch, hostname="oduflow", node="oduflow")
+
+        upstream = system_ops._own_traefik_upstream(fake.client, settings)
+
+        assert upstream == "host.docker.internal"
+        fake.network.connect.assert_not_called()
+        fake.client.containers.list.assert_any_call(sparse=True)
+
+    def test_full_proc_id_is_trusted_despite_other_candidates(
+        self, tmp_path, monkeypatch
+    ):
+        settings = _routing_settings(tmp_path)
+        paths = _mount_paths(settings)
+        own = docker_container(OWN_ID, "project-oduflow-1", mounts=paths)
+        foreign = docker_container(
+            FOREIGN_ID, "oduflow", mounts=paths, hostname="oduflow"
+        )
+        fake = FakeDocker([own, foreign])
+        identify(monkeypatch, own_id=OWN_ID, hostname="oduflow", node="oduflow")
+
+        assert (
+            system_ops._own_traefik_upstream(fake.client, settings)
+            == "project-oduflow-1"
+        )
         fake.network.connect.assert_called_once_with(own)
 
     def test_hostname_sources_naming_different_containers_are_rejected(
@@ -421,8 +610,8 @@ class TestOwnContainerForRouting:
     ):
         settings = _routing_settings(tmp_path)
         paths = _mount_paths(settings)
-        first = docker_container(OWN_ID, "oduflow", mounts=paths)
-        second = docker_container(FOREIGN_ID, "other", mounts=paths)
+        first = docker_container(OWN_ID, "oduflow", mounts=paths, hostname="oduflow")
+        second = docker_container(FOREIGN_ID, "other", mounts=paths, hostname="other")
         fake = FakeDocker([first, second])
         identify(monkeypatch, hostname="oduflow", node="other")
 
@@ -475,7 +664,9 @@ class TestOwnContainerForRouting:
         settings = _routing_settings(tmp_path)
         paths = _mount_paths(settings)
         owner_paths = paths if layout in ("owner_mounts_sidecar", "both_mount") else ()
-        owner = docker_container(OWN_ID, "sidecar-owner", mounts=owner_paths)
+        owner = docker_container(
+            OWN_ID, "sidecar-owner", mounts=owner_paths, hostname="sidecar-owner"
+        )
         mode = f"container:{OWN_ID}"
         member_paths = paths if layout != "owner_mounts_sidecar" else ()
         if layout == "nobody_mounts":
@@ -507,14 +698,19 @@ class TestOwnContainerForRouting:
         else:
             fake.network.connect.assert_not_called()
 
+    @pytest.mark.parametrize("previous", [None, b'{"http": {"previous": true}}'])
     def test_denied_connect_fails_startup_without_writing_routes(
-        self, tmp_path, monkeypatch
+        self, tmp_path, monkeypatch, previous
     ):
         settings = _routing_settings(tmp_path)
         own = docker_container(OWN_ID, "project-oduflow-1")
         fake = FakeDocker([own])
         fake.network.connect.side_effect = docker.errors.APIError("permission denied")
         identify(monkeypatch, own_id=OWN_ID)
+        routes = tmp_path / "traefik-dynamic" / "oduflow.yml"
+        if previous is not None:
+            routes.parent.mkdir()
+            routes.write_bytes(previous)
 
         with (
             patch("oduflow.self_update.in_container", return_value=True),
@@ -522,7 +718,10 @@ class TestOwnContainerForRouting:
         ):
             system_ops._ensure_traefik(fake.client, settings)
 
-        assert not (tmp_path / "traefik-dynamic" / "oduflow.yml").exists()
+        if previous is None:
+            assert not routes.exists()
+        else:
+            assert routes.read_bytes() == previous
         assert not _record_path(settings).exists()
         fake.client.containers.run.assert_not_called()
 
@@ -533,8 +732,9 @@ class TestTraefikEndpointRecord:
         [
             ("fresh", True),
             ("preconnected", False),
+            ("compose_preattached", False),
             ("compose", False),
-            ("already_exists", False),
+            ("verified_conflict", False),
         ],
     )
     def test_only_a_new_connect_to_the_system_network_is_recorded(
@@ -544,23 +744,37 @@ class TestTraefikEndpointRecord:
         own = docker_container(
             OWN_ID,
             "project-oduflow-1",
-            networks=endpoint() if case == "preconnected" else None,
+            networks=endpoint()
+            if case in ("preconnected", "compose_preattached")
+            else None,
         )
         labels = (
             {"com.docker.compose.network": "oduflow-net"}
-            if case == "compose"
+            if case in ("compose", "compose_preattached")
             else SYSTEM_NETWORK_LABELS
         )
         fake = FakeDocker([own], network_labels=labels)
-        if case == "already_exists":
-            fake.network.connect.side_effect = docker.errors.APIError(
-                "endpoint with name project-oduflow-1 already exists in network"
-            )
+        if case == "verified_conflict":
+            # A concurrent start attached it between inspect and connect: the
+            # reload shows a complete endpoint, which is used but not owned.
+            def attached_elsewhere(container):
+                container.attrs["NetworkSettings"]["Networks"].update(endpoint())
+                raise docker.errors.APIError(
+                    "endpoint with name project-oduflow-1 already exists in network"
+                )
+
+            fake.network.connect.side_effect = attached_elsewhere
         identify(monkeypatch, own_id=OWN_ID)
 
-        system_ops._own_traefik_upstream(fake.client, settings)
+        upstream = system_ops._own_traefik_upstream(fake.client, settings)
 
+        assert upstream == "project-oduflow-1"
         assert _record_path(settings).exists() == recorded
+        if case in ("fresh", "compose", "verified_conflict"):
+            fake.network.connect.assert_called_once_with(own)
+            own.reload.assert_called_once_with()
+        else:
+            fake.network.connect.assert_not_called()
         if recorded:
             assert json.loads(_record_path(settings).read_text()) == {
                 "network_id": NETWORK_ID,
@@ -584,17 +798,153 @@ class TestTraefikEndpointRecord:
         again.network.connect.assert_not_called()
         assert _record_path(settings).read_bytes() == original
 
-    def test_unconfirmed_endpoint_is_not_recorded(self, tmp_path, monkeypatch, caplog):
+    def test_repeated_init_after_an_endpoint_change_does_not_adopt_it(
+        self, tmp_path, monkeypatch
+    ):
+        # A container restart or a manual disconnect and reconnect gives the
+        # same container a new endpoint ID on the same network. Both look the
+        # same here, so the attachment is used for routing but never recorded.
         settings = _routing_settings(tmp_path)
         own = docker_container(OWN_ID, "project-oduflow-1")
-        fake = FakeDocker([own], endpoint_id="not-a-docker-id")
+        identify(monkeypatch, own_id=OWN_ID)
+        system_ops._own_traefik_upstream(FakeDocker([own]).client, settings)
+        original = _record_path(settings).read_bytes()
+
+        own.attrs["NetworkSettings"]["Networks"] = endpoint(endpoint_id="7" * 64)
+        again = FakeDocker([own])
+        upstream = system_ops._own_traefik_upstream(again.client, settings)
+
+        assert upstream == "project-oduflow-1"
+        assert again.events == []
+        assert _record_path(settings).read_bytes() == original
+        assert json.loads(original)["endpoint_id"] == ENDPOINT_ID
+
+    def test_record_write_failure_warns_when_membership_is_proven(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        settings = _routing_settings(tmp_path)
+        own = docker_container(OWN_ID, "project-oduflow-1")
+        fake = FakeDocker([own])
+        identify(monkeypatch, own_id=OWN_ID)
+        unwritable = tmp_path / "missing-dir" / "record.json"
+
+        with patch.object(
+            system_ops, "_traefik_endpoint_record_path", return_value=unwritable
+        ):
+            upstream = system_ops._own_traefik_upstream(fake.client, settings)
+
+        assert upstream == "project-oduflow-1"
+        assert not unwritable.exists()
+        assert "destroy will leave it connected" in caplog.text
+
+
+class TestSharedNetworkMembership:
+    """Docker DNS is published only for a verified attachment."""
+
+    @pytest.mark.parametrize(
+        "case",
+        [
+            "conflict_without_entry",
+            "conflict_with_incomplete_entry",
+            "preconnected_incomplete",
+            "preconnected_empty_ids",
+            "preconnected_wrong_network",
+            "connected_invalid_endpoint",
+            "connected_wrong_network",
+            "reload_failure",
+        ],
+    )
+    @pytest.mark.parametrize("previous", [None, b'{"http": {"previous": true}}'])
+    def test_unverified_attachment_fails_before_route_publication(
+        self, tmp_path, monkeypatch, case, previous
+    ):
+        settings = _routing_settings(tmp_path)
+        preconnected = {
+            "preconnected_incomplete": {SHARED: {}},
+            "preconnected_empty_ids": {SHARED: {"NetworkID": "", "EndpointID": ""}},
+            "preconnected_wrong_network": endpoint(network_id="1" * 64),
+        }.get(case)
+        own = docker_container(OWN_ID, "project-oduflow-1", networks=preconnected)
+        endpoint_id = (
+            "not-a-docker-id" if case == "connected_invalid_endpoint" else (ENDPOINT_ID)
+        )
+        network_id = "1" * 64 if case == "connected_wrong_network" else NETWORK_ID
+        fake = FakeDocker([own], endpoint_id=endpoint_id)
+        if case == "connected_wrong_network":
+
+            def connect(container):
+                container.attrs["NetworkSettings"]["Networks"].update(
+                    endpoint(network_id, ENDPOINT_ID)
+                )
+
+            fake.network.connect.side_effect = connect
+        if case.startswith("conflict"):
+
+            def conflict(container):
+                if case == "conflict_with_incomplete_entry":
+                    container.attrs["NetworkSettings"]["Networks"].update(
+                        {SHARED: {"NetworkID": NETWORK_ID, "EndpointID": ""}}
+                    )
+                raise docker.errors.APIError(
+                    "endpoint with name project-oduflow-1 already exists in network"
+                )
+
+            fake.network.connect.side_effect = conflict
+        if case == "reload_failure":
+            own.reload.side_effect = docker.errors.APIError("container gone")
+        identify(monkeypatch, own_id=OWN_ID)
+        routes = tmp_path / "traefik-dynamic" / "oduflow.yml"
+        if previous is not None:
+            routes.parent.mkdir()
+            routes.write_bytes(previous)
+
+        with (
+            patch("oduflow.self_update.in_container", return_value=True),
+            pytest.raises(ConflictError, match="Traefik routes were not updated"),
+        ):
+            system_ops._ensure_traefik(fake.client, settings)
+
+        if previous is None:
+            assert not routes.exists()
+        else:
+            assert routes.read_bytes() == previous
+        assert not _record_path(settings).exists()
+        fake.client.containers.run.assert_not_called()
+        fake.network.disconnect.assert_not_called()
+        assert fake.network.connect.called == (preconnected is None)
+
+    @pytest.mark.parametrize("path", ["automatic", "compose"])
+    def test_verified_attachment_publishes_the_container_name(
+        self, tmp_path, monkeypatch, path
+    ):
+        settings = _routing_settings(tmp_path)
+        own = docker_container(
+            OWN_ID,
+            "project-oduflow-1",
+            networks=endpoint() if path == "compose" else None,
+        )
+        proxy = docker_container("f" * 64, settings.traefik_container)
+        proxy.status = "running"
+        proxy.attrs["Config"] = {
+            "Cmd": ["--providers.file.directory=/etc/traefik/dynamic"]
+        }
+        labels = (
+            {"com.docker.compose.network": "oduflow-net"}
+            if path == "compose"
+            else SYSTEM_NETWORK_LABELS
+        )
+        fake = FakeDocker([own, proxy], network_labels=labels)
         identify(monkeypatch, own_id=OWN_ID)
 
-        system_ops._own_traefik_upstream(fake.client, settings)
+        with patch("oduflow.self_update.in_container", return_value=True):
+            system_ops._ensure_traefik(fake.client, settings)
 
-        fake.network.connect.assert_called_once_with(own)
-        assert not _record_path(settings).exists()
-        assert "destroy will leave it connected" in caplog.text
+        config = json.loads((tmp_path / "traefik-dynamic" / "oduflow.yml").read_text())
+        assert config["http"]["services"]["oduflow"]["loadBalancer"]["servers"] == [
+            {"url": "http://project-oduflow-1:8000"}
+        ]
+        assert _record_path(settings).exists() == (path == "automatic")
+        assert fake.events == (["connect"] if path == "automatic" else [])
 
 
 @pytest.mark.parametrize("quote", ["", '"'])
@@ -1363,3 +1713,209 @@ def test_wait_for_odoo_ready_probe_context(tmp_path, mode, verifies):
 
     context = mock_open.call_args.kwargs["context"]
     assert (context is None) is verifies
+
+
+# ---------------------------------------------------------------------------
+# Stack prerequisites on a preserved Traefik proxy
+# ---------------------------------------------------------------------------
+
+
+class ProxyDocker:
+    """Stateful Traefik container and certificate store, created like Docker."""
+
+    def __init__(self, settings, *, proxy_mode=None, status="running"):
+        self.settings = settings
+        self.client = MagicMock()
+        self.containers = {}
+        self.volumes = set()
+        self.client.containers.get.side_effect = self._get
+        self.client.containers.run.side_effect = self._run
+        self.client.volumes.get.side_effect = self._get_volume
+        self.client.volumes.create.side_effect = lambda name, **_: self.volumes.add(
+            name
+        )
+        self.client.networks.get.side_effect = docker.errors.NotFound("none")
+        if proxy_mode is not None:
+            self.proxy = self._create(**_fresh_proxy_kwargs(settings, proxy_mode))
+            self.proxy.status = status
+            if _resolver_declared(proxy_mode):
+                self.volumes.add(settings.traefik_acme_volume)
+        self.client.reset_mock()
+
+    def _get(self, name):
+        try:
+            return self.containers[name]
+        except KeyError:
+            raise docker.errors.NotFound(name) from None
+
+    def _get_volume(self, name):
+        if name not in self.volumes:
+            raise docker.errors.NotFound(name)
+        return MagicMock(name=name)
+
+    def _create(self, *, name, command, volumes, **_):
+        proxy = MagicMock()
+        proxy.name = name
+        proxy.status = "running"
+        proxy.attrs = {
+            "Config": {"Cmd": list(command)},
+            "Mounts": [
+                {"Type": "bind", "Source": source, "Destination": spec["bind"]}
+                if source.startswith("/")
+                else {"Type": "volume", "Name": source, "Destination": spec["bind"]}
+                for source, spec in volumes.items()
+            ],
+        }
+
+        def start():
+            proxy.status = "running"
+
+        def remove(**_):
+            self.containers.pop(name, None)
+
+        proxy.start.side_effect = start
+        proxy.remove.side_effect = remove
+        self.containers[name] = proxy
+        return proxy
+
+    def _run(self, image, **kwargs):
+        return self._create(**kwargs)
+
+
+def _fresh_proxy_kwargs(settings, mode):
+    """The ``containers.run`` arguments Oduflow uses for a proxy in *mode*."""
+    import tempfile
+
+    client = MagicMock()
+    client.containers.get.side_effect = docker.errors.NotFound("none")
+    client.volumes.get.side_effect = docker.errors.NotFound("none")
+    client.networks.get.side_effect = docker.errors.NotFound("none")
+    with tempfile.TemporaryDirectory() as seed:
+        system_ops._ensure_traefik(
+            client,
+            replace(_mode_settings(settings, mode), etc_dir=seed),
+            serving_http=False,
+        )
+    return client.containers.run.call_args.kwargs
+
+
+def _check(fake, settings):
+    with patch.object(system_ops, "get_client", return_value=fake.client):
+        system_ops.check_traefik_for_stack(settings)
+
+
+class TestStackTraefikGuard:
+    @pytest.mark.parametrize("proxy_mode", _TLS_MODES)
+    @pytest.mark.parametrize("settings_mode", _TLS_MODES)
+    def test_proxy_must_serve_the_current_routing_settings(
+        self, tmp_path, proxy_mode, settings_mode
+    ):
+        base = _traefik_settings(tmp_path, True)
+        fake = ProxyDocker(base, proxy_mode=proxy_mode)
+        settings = _mode_settings(base, settings_mode)
+        compatible = (proxy_mode == "http") == (settings_mode == "http") and (
+            not _resolver_declared(settings_mode) or _resolver_declared(proxy_mode)
+        )
+
+        if compatible:
+            _check(fake, settings)
+        else:
+            with pytest.raises(PrerequisiteNotMetError, match="was not applied"):
+                _check(fake, settings)
+        fake.client.containers.run.assert_not_called()
+        fake.client.volumes.create.assert_not_called()
+        fake.proxy.start.assert_not_called()
+        fake.proxy.stop.assert_not_called()
+        fake.proxy.remove.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("case", "message"),
+        [
+            ("missing_proxy", "is missing"),
+            ("stopped_proxy", "not running"),
+            ("redirect_substring_only", "does not redirect web to websecure"),
+            ("missing_resolver", "does not declare the letsencrypt resolver"),
+            ("store_not_mounted", "does not mount the certificate store"),
+            ("missing_store_volume", "store volume oduflow-traefik-acme is missing"),
+            ("missing_websecure", "no websecure entrypoint"),
+        ],
+    )
+    def test_missing_prerequisites_are_named(self, tmp_path, case, message):
+        settings = _mode_settings(_traefik_settings(tmp_path, True), "acme")
+        fake = ProxyDocker(settings, proxy_mode="acme")
+        cmd = fake.proxy.attrs["Config"]["Cmd"]
+        if case == "missing_proxy":
+            fake.containers.clear()
+        elif case == "stopped_proxy":
+            fake.proxy.status = "exited"
+        elif case == "redirect_substring_only":
+            cmd[:] = [arg for arg in cmd if "redirections" not in arg]
+            cmd.append("--entrypoints.web.http.redirections.entryPoint.permanent=true")
+        elif case == "missing_resolver":
+            cmd[:] = [arg for arg in cmd if "certificatesresolvers" not in arg]
+        elif case == "store_not_mounted":
+            fake.proxy.attrs["Mounts"] = [
+                m for m in fake.proxy.attrs["Mounts"] if m["Destination"] != "/acme"
+            ]
+        elif case == "missing_store_volume":
+            fake.volumes.clear()
+        elif case == "missing_websecure":
+            cmd[:] = [arg for arg in cmd if "websecure.address" not in arg]
+
+        with pytest.raises(PrerequisiteNotMetError, match=message) as err:
+            _check(fake, settings)
+        assert "Start Oduflow in HTTP mode" in str(err.value)
+        assert "Static routes without the HTTP server" in str(err.value)
+
+    def test_redirect_arguments_are_matched_case_insensitively(self, tmp_path):
+        settings = _mode_settings(_traefik_settings(tmp_path, True), "acme")
+        fake = ProxyDocker(settings, proxy_mode="acme")
+        cmd = fake.proxy.attrs["Config"]["Cmd"]
+        cmd[:] = [arg.replace("entryPoint", "entrypoint") for arg in cmd]
+        _check(fake, settings)
+
+    @pytest.mark.parametrize("store", ["mounted", "volume_only"])
+    def test_manual_certificates_need_the_store_but_not_the_resolver(
+        self, tmp_path, store
+    ):
+        # tls = {} with acme_email declares the resolver and its store, but
+        # no managed route references the resolver. Services still mount the
+        # store, so the proxy must have it mounted.
+        settings = _mode_settings(_traefik_settings(tmp_path, True), "manual")
+        fake = ProxyDocker(
+            settings, proxy_mode="manual" if store == "mounted" else "manual_noacme"
+        )
+        fake.volumes.add(settings.traefik_acme_volume)
+        cmd = fake.proxy.attrs["Config"]["Cmd"]
+        cmd[:] = [arg for arg in cmd if "certificatesresolvers" not in arg]
+        if store == "mounted":
+            _check(fake, settings)
+        else:
+            with pytest.raises(
+                PrerequisiteNotMetError, match="does not mount the certificate store"
+            ) as err:
+                _check(fake, settings)
+            assert "resolver" not in str(err.value)
+
+    @pytest.mark.parametrize("difference", ["forwarded_headers", "static_routes"])
+    def test_forwarded_headers_and_static_routes_alone_do_not_refuse(
+        self, tmp_path, difference
+    ):
+        settings = _mode_settings(_traefik_settings(tmp_path, False), "http")
+        fake = ProxyDocker(settings, proxy_mode="http")
+        if difference == "forwarded_headers":
+            fake.proxy.attrs["Config"]["Cmd"].append(
+                "--entrypoints.web.forwardedHeaders.insecure=true"
+            )
+        else:
+            settings = replace(
+                settings,
+                extra_routes=(ExtraRoute("api", "api.example.com", "http://10.0.0.5"),),
+            )
+        _check(fake, settings)
+
+    def test_port_mode_needs_no_docker(self, tmp_path):
+        settings = replace(_traefik_settings(tmp_path, True), routing_mode="port")
+        with patch.object(system_ops, "get_client") as get_client:
+            system_ops.check_traefik_for_stack(settings)
+        get_client.assert_not_called()
