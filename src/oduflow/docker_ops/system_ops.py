@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import fcntl
 import gzip
 import hashlib
@@ -1262,18 +1263,84 @@ def check_traefik_for_stack(settings: Settings) -> None:
     problems = _traefik_stack_mismatches(get_client(), settings)
     if not problems:
         return
-    config_path = pathlib.Path(settings.etc_dir) / "traefik-dynamic" / "oduflow.yml"
     raise PrerequisiteNotMetError(
-        "Traefik does not match the current [routing] settings, so the Stack "
-        "was not applied and no Stack resource was changed: "
+        _traefik_mismatch_message(
+            settings,
+            "so the Stack was not applied and no Stack resource was changed",
+            problems,
+            "run the Stack again",
+        )
+    )
+
+
+def _traefik_mismatch_message(
+    settings: Settings, outcome: str, problems: list[str], retry: str
+) -> str:
+    config_path = pathlib.Path(settings.etc_dir) / "traefik-dynamic" / "oduflow.yml"
+    return (
+        f"Traefik does not match the current [routing] settings, {outcome}: "
         + "; ".join(problems)
         + ". Standalone commands keep the Traefik container and "
         f"{config_path} when that file holds routes of the Oduflow HTTP "
         "server. Start Oduflow in HTTP mode once to apply the settings, then "
-        "run the Stack again. If this installation never runs the HTTP "
+        f"{retry}. If this installation never runs the HTTP "
         "server, follow 'Static routes without the HTTP server' in the "
         "Traefik documentation."
     )
+
+
+# Set by the MCP tool wrapper for requests served over stdio: that server never
+# reconciled Traefik with the current settings (see _reconcile_traefik), so a
+# tool that publishes routing labels checks the live proxy first. Unset for
+# HTTP requests, ``oduflow call``, startup Stack runs and background threads.
+MCP_ROUTING_GUARD: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "oduflow_mcp_routing_guard", default=False
+)
+
+
+def mcp_routing_problems(settings: Settings) -> list[str]:
+    """Why the live proxy cannot route new labels for this MCP request, or ``[]``.
+
+    Empty outside a stdio MCP request (see :data:`MCP_ROUTING_GUARD`) and
+    outside Traefik mode. Read-only and evaluated on every call, so a repaired
+    proxy is accepted on the next attempt in the same session.
+    """
+    if not MCP_ROUTING_GUARD.get() or settings.routing_mode != "traefik":
+        return []
+    return _traefik_stack_mismatches(get_client(), settings)
+
+
+def mcp_routing_refusal(
+    operation: str,
+    problems: list[str],
+    settings: Settings,
+    outcome: str = "",
+) -> str:
+    """The refusal text for *operation* given :func:`mcp_routing_problems`.
+
+    *outcome* replaces the default "was refused before it changed anything"
+    for a caller that already did in-place work, such as a code pull.
+    """
+    return _traefik_mismatch_message(
+        settings,
+        f"so {operation} {outcome or 'was refused before it changed anything'}",
+        problems,
+        "retry",
+    )
+
+
+def check_traefik_for_mcp(settings: Settings, operation: str) -> None:
+    """Refuse a stdio MCP *operation* whose routing labels Traefik lacks.
+
+    Called before the operation pulls images, creates or deletes anything, so
+    the refused request leaves containers, route files, volumes and firewall
+    rules exactly as they were. Changes nothing itself.
+    """
+    problems = mcp_routing_problems(settings)
+    if problems:
+        raise PrerequisiteNotMetError(
+            mcp_routing_refusal(operation, problems, settings)
+        )
 
 
 def _destroy_traefik(

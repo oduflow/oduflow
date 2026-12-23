@@ -3717,3 +3717,238 @@ class TestDeployCompletesOdumcpTakeover:
         assert result["deploy"]["odumcp_takeover"] == "failed"
         assert "sync_production_mcp" in result["message"]
         assert "docker is away" in caplog.text
+
+
+_TRAEFIK_PROBLEMS = ["it has no websecure entrypoint on :443"]
+
+
+@pytest.fixture
+def traefik_mismatch(monkeypatch):
+    """A stdio MCP request whose live Traefik proxy lacks the TLS entrypoint.
+
+    Clearing the returned list repairs the proxy for the next check.
+    """
+    problems = list(_TRAEFIK_PROBLEMS)
+    token = system_ops.MCP_ROUTING_GUARD.set(True)
+    monkeypatch.setattr(
+        system_ops, "_traefik_stack_mismatches", lambda client, s: list(problems)
+    )
+    monkeypatch.setattr(system_ops, "get_client", MagicMock)
+    try:
+        yield problems
+    finally:
+        system_ops.MCP_ROUTING_GUARD.reset(token)
+
+
+@pytest.fixture
+def traefik_settings(settings):
+    return replace(settings, routing_mode="traefik")
+
+
+class TestStdioRoutingGuard:
+    """Indirect production recreates refuse before they replace a container."""
+
+    ROUTER = TestServerMode.ROUTER
+    OLD, NEW = (
+        TestDeployCompletesOdumcpTakeover.OLD,
+        TestDeployCompletesOdumcpTakeover.NEW,
+    )
+    _managed_checkout = TestDeployCompletesOdumcpTakeover._managed_checkout
+    _repository_module = TestDeployCompletesOdumcpTakeover._repository_module
+    _container = TestDeployCompletesOdumcpTakeover._container
+
+    def _drifted(self):
+        old = MagicMock(status="running")
+        old.labels = {f"{self.ROUTER}.rule": "Host(`erp.example.com`)"}
+        old.attrs = {"Mounts": []}
+        return old
+
+    def test_restart_with_routing_drift_refuses_before_the_recreate(
+        self, traefik_settings, team, traefik_mismatch
+    ):
+        _seed_prod_record(team)
+        old = self._drifted()
+        with (
+            patch.object(production_ops, "get_client"),
+            patch.object(production_ops, "_require_container", return_value=old),
+            patch.object(
+                production_ops, "reconfigure_production", return_value={"healthy": True}
+            ) as reconfigure,
+        ):
+            with pytest.raises(PrerequisiteNotMetError, match="restart_production"):
+                production_ops.restart_production(traefik_settings, team, "erp")
+            reconfigure.assert_not_called()
+            old.restart.assert_not_called()
+            old.stop.assert_not_called()
+
+            traefik_mismatch.clear()
+            result = production_ops.restart_production(traefik_settings, team, "erp")
+        reconfigure.assert_called_once_with(traefik_settings, team, "erp")
+        assert result["recreated"] is True
+
+    def test_restart_without_drift_stays_available(
+        self, traefik_settings, team, traefik_mismatch
+    ):
+        _seed_prod_record(team)
+        record = production_registry.get_production(team, "erp")
+        current = MagicMock()
+        current.labels = {
+            "oduflow.server_mode": "workers",
+            **production_ops.prod_routing_labels(traefik_settings, team, "erp", record),
+        }
+        with (
+            patch.object(production_ops, "get_client"),
+            patch.object(production_ops, "_require_container", return_value=current),
+            patch.object(production_ops, "reconfigure_production") as reconfigure,
+        ):
+            production_ops.restart_production(traefik_settings, team, "erp")
+        reconfigure.assert_not_called()
+        current.restart.assert_called_once()
+
+    def test_deploy_with_known_drift_refuses_before_the_pull(
+        self, traefik_settings, team, traefik_mismatch
+    ):
+        _seed_prod_record(team)
+        with (
+            patch.object(production_ops, "get_client", return_value=MagicMock()),
+            patch.object(
+                production_ops, "_require_container", return_value=self._drifted()
+            ),
+            patch("oduflow.docker_ops.env_ops.pull_environment") as pull,
+            patch.object(production_ops, "reconfigure_production") as reconfigure,
+        ):
+            with pytest.raises(PrerequisiteNotMetError, match="update_production"):
+                production_ops.update_production(traefik_settings, team, "erp")
+        pull.assert_not_called()
+        reconfigure.assert_not_called()
+        record = production_registry.get_production(team, "erp")
+        assert not record.get("deploy_in_progress")
+        assert production_ops.read_deploys(team, "erp") == []
+
+    def test_deploy_with_a_pending_takeover_refuses_before_the_pull(
+        self, traefik_settings, team, traefik_mismatch
+    ):
+        _seed_prod_record(team)
+        self._managed_checkout(team)
+        self._repository_module(team)
+        record = production_registry.get_production(team, "erp")
+        container = self._container()
+        container.labels.update(
+            {
+                "oduflow.server_mode": "workers",
+                **production_ops.prod_routing_labels(
+                    traefik_settings, team, "erp", record
+                ),
+            }
+        )
+        with (
+            patch.object(production_ops, "get_client", return_value=MagicMock()),
+            patch.object(production_ops, "_require_container", return_value=container),
+            patch("oduflow.docker_ops.env_ops.pull_environment") as pull,
+        ):
+            with pytest.raises(PrerequisiteNotMetError, match="update_production"):
+                production_ops.update_production(traefik_settings, team, "erp")
+        pull.assert_not_called()
+
+    def test_takeover_found_by_the_pull_is_deferred_not_forced(
+        self, traefik_settings, team, traefik_mismatch
+    ):
+        """The pull brought odumcp in: the in-place deploy stands, the
+        container is not recreated and the message says so."""
+        from oduflow.production_mcp import addon_checkout
+
+        _seed_prod_record(team)
+        self._managed_checkout(team)
+        record = production_registry.get_production(team, "erp")
+        container = self._container()
+        container.labels.update(
+            {
+                "oduflow.server_mode": "workers",
+                **production_ops.prod_routing_labels(
+                    traefik_settings, team, "erp", record
+                ),
+            }
+        )
+
+        def pull(*args, **kwargs):
+            self._repository_module(team)
+            return {"action": "restart", "exit_code": 0, "changed_files": ["x"]}
+
+        reconfigure = MagicMock()
+        with (
+            patch.object(production_ops, "get_client", return_value=MagicMock()),
+            patch.object(production_ops, "_require_container", return_value=container),
+            patch("oduflow.docker_ops.env_ops.pull_environment", side_effect=pull),
+            patch.object(production_ops, "wait_production_healthy", return_value=True),
+            patch("oduflow.git_ops.rev_parse", side_effect=[self.OLD, self.NEW]),
+            patch.object(production_ops, "reconfigure_production", reconfigure),
+        ):
+            result = production_ops.update_production(traefik_settings, team, "erp")
+
+        reconfigure.assert_not_called()
+        assert addon_checkout(team, "erp").exists()
+        assert result["deploy"]["status"] == "success"
+        assert result["deploy"]["odumcp_takeover"] == "deferred"
+        assert "was not recreated" in result["message"]
+        assert "recreating the container was refused" in result["message"]
+
+    def test_post_deploy_routing_repair_is_skipped_with_a_named_note(
+        self, traefik_settings, team, traefik_mismatch
+    ):
+        _seed_prod_record(team)
+        with patch.object(production_ops, "reconfigure_production") as reconfigure:
+            note = production_ops._repair_routing_after_deploy(
+                traefik_settings, team, "erp", self._drifted()
+            )
+        reconfigure.assert_not_called()
+        assert note.startswith(
+            "The container's Traefik routing is outdated, and it was not recreated"
+        )
+        assert _TRAEFIK_PROBLEMS[0] in note
+
+    def test_drift_free_deploy_stays_available(
+        self, traefik_settings, team, traefik_mismatch
+    ):
+        _seed_prod_record(team)
+        record = production_registry.get_production(team, "erp")
+        container = self._container(mounted=False)
+        container.labels.update(
+            {
+                "oduflow.server_mode": "workers",
+                **production_ops.prod_routing_labels(
+                    traefik_settings, team, "erp", record
+                ),
+            }
+        )
+        with (
+            patch.object(production_ops, "get_client", return_value=MagicMock()),
+            patch.object(production_ops, "_require_container", return_value=container),
+            patch(
+                "oduflow.docker_ops.env_ops.pull_environment",
+                return_value={"action": "restart", "exit_code": 0},
+            ) as pull,
+            patch.object(production_ops, "wait_production_healthy", return_value=True),
+            patch("oduflow.git_ops.rev_parse", side_effect=[self.OLD, self.NEW]),
+            patch.object(production_ops, "reconfigure_production") as reconfigure,
+        ):
+            result = production_ops.update_production(traefik_settings, team, "erp")
+        pull.assert_called_once()
+        reconfigure.assert_not_called()
+        assert result["deploy"]["status"] == "success"
+
+    def test_guard_is_inert_outside_a_stdio_request(self, traefik_settings, team):
+        _seed_prod_record(team)
+        old = self._drifted()
+        with (
+            patch.object(
+                system_ops, "_traefik_stack_mismatches", return_value=_TRAEFIK_PROBLEMS
+            ) as mismatches,
+            patch.object(production_ops, "get_client"),
+            patch.object(production_ops, "_require_container", return_value=old),
+            patch.object(
+                production_ops, "reconfigure_production", return_value={"healthy": True}
+            ) as reconfigure,
+        ):
+            production_ops.restart_production(traefik_settings, team, "erp")
+        reconfigure.assert_called_once()
+        mismatches.assert_not_called()

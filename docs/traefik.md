@@ -237,6 +237,47 @@ Stack again, or move the file as described below. Forwarded-header trust and
 environment, production or service. Migrations and shared initialization can
 already have run when the check refuses.
 
+#### MCP tools over stdio with a preserved Traefik container
+
+`oduflow --transport stdio` starts and serves reads as usual when it keeps
+the HTTP server's Traefik container. Each MCP request that would publish new
+routing labels runs the same check first, against the live proxy:
+
+- `create_environment`, `recreate_environment`, `update_environment` and
+  `switch_branch` to another branch, with changed extra addons or with a new
+  name;
+- `pull_and_apply` when extra-addon mounts switch or the environment is
+  renamed, which recreates the container;
+- `create_service`, `update_service` and `restore_service`;
+- `create_production` and `reconfigure_production`;
+- `restart_production`, `update_production` and `sync_production_mcp` when
+  they would recreate the production container, for example to repair its
+  routing labels.
+
+A mismatch refuses the request with `Traefik does not match the current
+[routing] settings, so <tool> was refused before it changed anything`, and
+names what is missing. The refused request pulls no image, creates, replaces
+or deletes no container, and does not touch Traefik, the route file, the
+store volume or firewall rules. A stopped environment that `switch_branch` or
+`pull_and_apply` wakes stays started.
+
+`pull_and_apply` learns that extra-addon mounts switch only after it has
+pulled the code, as for any apply. It then stops before it recreates the
+container or applies the changes, and says so. The pulled code's diff is
+kept, so the retry applies it. Likewise, when `update_production` finds only
+after a successful deploy that the container would need to be recreated, it
+keeps the running container, and its message says why it was not recreated.
+
+Other requests, such as starts, restarts, module installs and in-place
+`pull_and_apply`, stay available. To recover, apply the current managed
+settings by starting Oduflow in HTTP mode once, or follow the static-route
+procedure below. Then retry the request; the check runs again on every call.
+The same rules for the resolver, the store, forwarded headers and `[route.*]`
+targets apply as for Stack runs. HTTP requests are not checked, because the
+HTTP server reconciles Traefik at startup. Neither are one-shot
+`oduflow call` commands nor background jobs; a startup Stack run is checked
+as described above.
+
 #### Static routes without the HTTP server
 
 Older versions wrote the HTTP server's routes to the generated file on every

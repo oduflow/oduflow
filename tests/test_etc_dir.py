@@ -706,6 +706,178 @@ def test_container_id_is_read_from_mountinfo(tmp_path, monkeypatch):
     assert docker_client._own_container_id() == cid
 
 
+OWN = "b" * 64
+FOREIGN = "f" * 64
+
+
+def _row(root, mount_point, mount_id=7, source="/dev/sda1"):
+    return f"{mount_id} 1 8:1 {root} {mount_point} rw,relatime - ext4 {source} rw"
+
+
+def _runtime_rows(cid, prefix="/var/lib/docker"):
+    return [
+        _row(f"{prefix}/containers/{cid}/{name}", f"/etc/{name}", mount_id=10 + i)
+        for i, name in enumerate(("resolv.conf", "hostname", "hosts"))
+    ]
+
+
+@pytest.fixture
+def procfs(monkeypatch):
+    """Serve /proc/self/{mountinfo,cgroup} from the given texts; None = absent."""
+    files: dict[str, str | None] = {"mountinfo": None, "cgroup": None}
+    real_open = open
+
+    def _open(path, *a, **kw):
+        for name, text in files.items():
+            if path == f"/proc/self/{name}":
+                if text is None:
+                    raise OSError("no such file")
+                import io
+
+                return io.StringIO(text)
+        return real_open(path, *a, **kw)
+
+    monkeypatch.setattr("builtins.open", _open)
+    return files
+
+
+class TestMountinfoEvidence:
+    """Only the runtime's own /etc bind mounts name this container."""
+
+    @pytest.mark.parametrize("foreign_first", [True, False])
+    def test_foreign_binds_are_ignored_in_either_order(self, procfs, foreign_first):
+        foreign = [
+            # Another container's log and config directories bound in.
+            _row(f"/var/lib/docker/containers/{FOREIGN}", "/var/log/foreign"),
+            _row(
+                f"/var/lib/docker/containers/{FOREIGN}/{FOREIGN}-json.log",
+                "/logs/app.log",
+            ),
+            _row(f"/var/lib/docker/containers/{FOREIGN}/hosts", "/data/hosts"),
+        ]
+        own = _runtime_rows(OWN)
+        rows = foreign + own if foreign_first else own + foreign
+        procfs["mountinfo"] = "\n".join(rows) + "\n"
+        assert docker_client._own_container_id() == OWN
+
+    def test_data_root_on_its_own_filesystem(self, procfs):
+        procfs["mountinfo"] = "\n".join(_runtime_rows(OWN, prefix="")) + "\n"
+        assert docker_client._own_container_id() == OWN
+
+    @pytest.mark.parametrize(
+        "row",
+        [
+            # Mount point of another file.
+            _row(f"/var/lib/docker/containers/{FOREIGN}/hosts", "/etc/hostname"),
+            # Not directly under /etc.
+            _row(f"/var/lib/docker/containers/{FOREIGN}/hosts", "/srv/etc/hosts"),
+            # Another file of the container directory.
+            _row(f"/var/lib/docker/containers/{FOREIGN}/config.v2.json", "/etc/hosts"),
+            # Short or upper-case IDs are not Docker container directories.
+            _row(f"/var/lib/docker/containers/{'f' * 12}/hosts", "/etc/hosts"),
+            _row(f"/var/lib/docker/containers/{'F' * 64}/hosts", "/etc/hosts"),
+            # The ID only in the mount source or in the mount point.
+            _row("/", "/etc/hosts", source=f"/containers/{FOREIGN}/hosts"),
+            _row("/hosts", f"/containers/{FOREIGN}/hosts"),
+            # A path that merely continues past the file name.
+            _row(f"/var/lib/docker/containers/{FOREIGN}/hosts/x", "/etc/hosts"),
+        ],
+    )
+    def test_misleading_rows_are_not_evidence(self, procfs, row):
+        procfs["mountinfo"] = "\n".join([row, *_runtime_rows(OWN)]) + "\n"
+        assert docker_client._own_container_id() == OWN
+        procfs["mountinfo"] = row + "\n"
+        assert docker_client._own_container_id() == ""
+
+    def test_conflicting_runtime_mounts_raise_instead_of_falling_back(self, procfs):
+        procfs["mountinfo"] = (
+            "\n".join(
+                [
+                    *_runtime_rows(OWN),
+                    _row(f"/var/lib/docker/containers/{FOREIGN}/hosts", "/etc/hosts"),
+                ]
+            )
+            + "\n"
+        )
+        procfs["cgroup"] = f"12:pids:/docker/{OWN}\n"
+        with pytest.raises(docker_client.ConflictingContainerIdError):
+            docker_client._own_container_id()
+
+    def test_missing_procfs_is_absent_evidence(self, procfs):
+        assert docker_client._own_container_id() == ""
+
+    @pytest.mark.parametrize("mountinfo", [None, _row("/", "/") + "\n"])
+    def test_cgroup_v1_fallback_when_mountinfo_names_nobody(self, procfs, mountinfo):
+        procfs["mountinfo"] = mountinfo
+        procfs["cgroup"] = f"12:pids:/docker/{OWN}\n"
+        assert docker_client._own_container_id() == OWN
+
+
+class TestRoutingOnConflictingMountinfo:
+    """Conflicting /proc evidence selects no container, however plausible."""
+
+    def _two_containers(self, settings, monkeypatch):
+        mounts = [
+            _same_path_bind(settings.base_data_dir),
+            _same_path_bind(settings.etc_dir),
+        ]
+        own = MagicMock(id=OWN, status="running")
+        own.name = "oduflow"
+        own.attrs = {"Mounts": mounts, "Config": {"Hostname": "oduflow"}}
+        foreign = MagicMock(id=FOREIGN, status="running")
+        foreign.name = "foreign"
+        foreign.attrs = {"Mounts": [], "Config": {"Hostname": "foreign"}}
+        by_name = {OWN: own, FOREIGN: foreign, "oduflow": own}
+        client = MagicMock()
+
+        def _get(name):
+            try:
+                return by_name[name]
+            except KeyError:
+                raise docker.errors.NotFound(name) from None
+
+        client.containers.get.side_effect = _get
+        client.containers.list.return_value = [own, foreign]
+        # A hostname that would pass the strict fallback on its own.
+        monkeypatch.setenv("HOSTNAME", "oduflow")
+        monkeypatch.setattr(docker_client.socket, "gethostname", lambda: "oduflow")
+        return client, own
+
+    @pytest.mark.parametrize("foreign_first", [True, False])
+    def test_conflicting_pairs_route_nowhere_even_with_a_plausible_hostname(
+        self, settings, procfs, monkeypatch, foreign_first
+    ):
+        client, own = self._two_containers(settings, monkeypatch)
+        rows = [*_runtime_rows(OWN), *_runtime_rows(FOREIGN)]
+        procfs["mountinfo"] = "\n".join(rows[::-1] if foreign_first else rows)
+        paths = (settings.base_data_dir, settings.etc_dir)
+
+        assert (
+            docker_client.find_own_container_for_routing(client, mount_paths=paths)
+            is None
+        )
+        client.containers.get.assert_not_called()
+        # Diagnostics treat the conflict as absent and still find the mounts.
+        assert docker_client.find_own_container(client, mount_paths=paths) is own
+
+    def test_consistent_metadata_selects_the_container(
+        self, settings, procfs, monkeypatch
+    ):
+        client, own = self._two_containers(settings, monkeypatch)
+        procfs["mountinfo"] = "\n".join(
+            [
+                _row(f"/var/lib/docker/containers/{FOREIGN}", "/var/log/foreign"),
+                *_runtime_rows(OWN),
+            ]
+        )
+        assert (
+            docker_client.find_own_container_for_routing(
+                client, mount_paths=(settings.base_data_dir, settings.etc_dir)
+            )
+            is own
+        )
+
+
 def test_dashboard_renders_the_mounts_chip():
     root = Path(__file__).resolve().parents[1]
     html = (root / "src/oduflow/templates/dashboard.html").read_text(encoding="utf-8")

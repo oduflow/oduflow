@@ -426,6 +426,7 @@ class TestDestroyReleasesOwnTraefikEndpoint:
             "unlabeled_network",
             "destroy_from_another_container",
             "destroy_outside_docker",
+            "conflicting_mountinfo",
         ],
     )
     def test_destroy_keeps_endpoints_it_cannot_prove_it_created(
@@ -433,6 +434,9 @@ class TestDestroyReleasesOwnTraefikEndpoint:
     ):
         if case == "destroy_from_another_container":
             identify(monkeypatch, own_id="9" * 64)
+        elif case == "conflicting_mountinfo":
+            # /proc names the recording container and another one.
+            identify(monkeypatch, own_id=OWN_ID, conflict=True)
         else:
             identify(monkeypatch, own_id=OWN_ID)
         network_id = "1" * 64 if case == "network_recreated" else NETWORK_ID

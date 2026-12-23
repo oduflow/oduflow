@@ -21,8 +21,36 @@ _ABS_PATH_RE = re.compile(r"(?<![\w.-])/[\w.@:+-]+(?:/[\w.@:+-]+)*")
 
 
 # Container ID as it appears in this process' own /proc (see _own_container_id).
-_MOUNTINFO_ID_RE = re.compile(r"/containers/([0-9a-f]{64})")
+# The daemon bind-mounts these files from the container's own directory.
+_RUNTIME_FILES = ("hosts", "hostname", "resolv.conf")
+_MOUNTINFO_ROOT_RE = re.compile(
+    r"/containers/([0-9a-f]{64})/(" + "|".join(map(re.escape, _RUNTIME_FILES)) + r")$"
+)
 _CGROUP_ID_RE = re.compile(r"\b([0-9a-f]{64})\b")
+
+
+class ConflictingContainerIdError(Exception):
+    """``/proc/self/mountinfo`` names more than one container as this one."""
+
+
+def _mountinfo_container_ids(text: str) -> set[str]:
+    """Container IDs named by the runtime's own bind mounts in *text*.
+
+    Only the mount root and the mount point count (fields 4 and 5 of
+    ``proc_pid_mountinfo(5)``): a root ending in
+    ``/containers/<64 hex>/<file>`` mounted on ``/etc/<file>`` for the same
+    ``hosts``, ``hostname`` or ``resolv.conf``. Any other row, such as a bind
+    of another container's log or configuration directory, is ignored.
+    """
+    ids: set[str] = set()
+    for line in text.splitlines():
+        fields = line.split()
+        if len(fields) < 5:
+            continue
+        match = _MOUNTINFO_ROOT_RE.search(fields[3])
+        if match and fields[4] == f"/etc/{match.group(2)}":
+            ids.add(match.group(1))
+    return ids
 
 
 def _own_container_id() -> str:
@@ -36,20 +64,28 @@ def _own_container_id() -> str:
     ``/var/lib/docker/containers/<id>/{hostname,hosts,resolv.conf}`` into every
     container, which shows up in ``/proc/self/mountinfo``; cgroup v1 hosts name
     the ID in ``/proc/self/cgroup``.
+
+    Raises :class:`ConflictingContainerIdError` when those mounts name more
+    than one container. That is conflicting evidence, not absent evidence: the
+    cgroup and hostname fallbacks must not choose a container then.
     """
-    for path, pattern in (
-        ("/proc/self/mountinfo", _MOUNTINFO_ID_RE),
-        ("/proc/self/cgroup", _CGROUP_ID_RE),
-    ):
-        try:
-            with open(path) as f:
-                text = f.read()
-        except OSError:
-            continue
-        match = pattern.search(text)
-        if match:
-            return match.group(1)
-    return ""
+    try:
+        with open("/proc/self/mountinfo") as f:
+            ids = _mountinfo_container_ids(f.read())
+    except OSError:
+        ids = set()
+    if len(ids) > 1:
+        raise ConflictingContainerIdError(
+            "/proc/self/mountinfo names more than one container"
+        )
+    if ids:
+        return ids.pop()
+    try:
+        with open("/proc/self/cgroup") as f:
+            match = _CGROUP_ID_RE.search(f.read())
+    except OSError:
+        return ""
+    return match.group(1) if match else ""
 
 
 def covering_mount(
@@ -145,8 +181,13 @@ def find_own_container(
     """Identify this process, using its mounts to disambiguate a namespace owner."""
     seen: set[str] = set()
     paths = tuple(os.path.normpath(path) for path in mount_paths if path)
+    try:
+        own_id = _own_container_id()
+    except ConflictingContainerIdError:
+        # Diagnostics only: fall back to the hostnames as if no ID were found.
+        own_id = ""
     for name in (
-        _own_container_id(),
+        own_id,
         os.environ.get("HOSTNAME", ""),
         socket.gethostname(),
     ):
@@ -232,11 +273,20 @@ def find_own_container_for_routing(
       bind as the most specific mount over every directory in *mount_paths*;
     - no other running container, in any network namespace, mounts them.
 
+    Runtime mounts that name two containers return ``None`` at once, without
+    the hostname fallback.
     Conflicting, unavailable or ambiguous evidence returns ``None``. A better
     mounted container is never chosen instead of the one the name resolves to.
     """
     paths = tuple(os.path.normpath(path) for path in mount_paths if path)
-    own_id = _own_container_id()
+    try:
+        own_id = _own_container_id()
+    except ConflictingContainerIdError:
+        logger.warning(
+            "Not routing to this container: /proc/self/mountinfo names more "
+            "than one container as this one"
+        )
+        return None
     if own_id:
         try:
             owner = client.containers.get(own_id)

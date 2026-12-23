@@ -5410,6 +5410,13 @@ address, not the internal one — do not use it for in-cluster connections.
 `host_mode` services are not on the team network, so they are not resolvable by
 container name; reach them via `host.docker.internal` instead.
 
+Traefik reaches a `host_mode` service the same way, through
+`host.docker.internal`, whether it publishes the single `port` or restricted
+`routes`. The operator must allow Traefik to reach each such backend port
+through the host firewall. Oduflow's
+[automatic firewall rules](security.md#traefik-backend-and-the-host-firewall)
+exclude ports selected by auxiliary services.
+
 ### Restricted HTTP Path Routes
 
 In Traefik mode, `routes` can replace the single catch-all `port`. Each route
@@ -5417,10 +5424,8 @@ publishes a URL prefix on the service's hostname and forwards it to another
 HTTP port of the **same service**. This works in both networking modes:
 
 - Bridge services are reached on their private IP in the team's Docker network.
-- `host_mode` services are reached through `host.docker.internal`. The operator
-  must allow Traefik to reach each backend port through the host firewall.
-  Oduflow's [automatic firewall rules](security.md#traefik-backend-and-the-host-firewall)
-  exclude ports selected by auxiliary services.
+- `host_mode` services are reached through `host.docker.internal`. Allow each
+  route's backend port through the host firewall, as described above.
 
 Routes are prefix matches on path-segment boundaries: `/api` accepts `/api` and
 `/api/...`, but not `/apix`. When routes are present Oduflow does not create the
@@ -11508,6 +11513,47 @@ Stack again, or move the file as described below. Forwarded-header trust and
 `[route.*]` targets do not block a Stack. Neither do manifests without an
 environment, production or service. Migrations and shared initialization can
 already have run when the check refuses.
+
+#### MCP tools over stdio with a preserved Traefik container
+
+`oduflow --transport stdio` starts and serves reads as usual when it keeps
+the HTTP server's Traefik container. Each MCP request that would publish new
+routing labels runs the same check first, against the live proxy:
+
+- `create_environment`, `recreate_environment`, `update_environment` and
+  `switch_branch` to another branch, with changed extra addons or with a new
+  name;
+- `pull_and_apply` when extra-addon mounts switch or the environment is
+  renamed, which recreates the container;
+- `create_service`, `update_service` and `restore_service`;
+- `create_production` and `reconfigure_production`;
+- `restart_production`, `update_production` and `sync_production_mcp` when
+  they would recreate the production container, for example to repair its
+  routing labels.
+
+A mismatch refuses the request with `Traefik does not match the current
+[routing] settings, so <tool> was refused before it changed anything`, and
+names what is missing. The refused request pulls no image, creates, replaces
+or deletes no container, and does not touch Traefik, the route file, the
+store volume or firewall rules. A stopped environment that `switch_branch` or
+`pull_and_apply` wakes stays started.
+
+`pull_and_apply` learns that extra-addon mounts switch only after it has
+pulled the code, as for any apply. It then stops before it recreates the
+container or applies the changes, and says so. The pulled code's diff is
+kept, so the retry applies it. Likewise, when `update_production` finds only
+after a successful deploy that the container would need to be recreated, it
+keeps the running container, and its message says why it was not recreated.
+
+Other requests, such as starts, restarts, module installs and in-place
+`pull_and_apply`, stay available. To recover, apply the current managed
+settings by starting Oduflow in HTTP mode once, or follow the static-route
+procedure below. Then retry the request; the check runs again on every call.
+The same rules for the resolver, the store, forwarded headers and `[route.*]`
+targets apply as for Stack runs. HTTP requests are not checked, because the
+HTTP server reconciles Traefik at startup. Neither are one-shot
+`oduflow call` commands nor background jobs; a startup Stack run is checked
+as described above.
 
 #### Static routes without the HTTP server
 

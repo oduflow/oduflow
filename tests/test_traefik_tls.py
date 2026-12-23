@@ -1,4 +1,5 @@
 import json
+import logging
 import ssl
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -330,9 +331,19 @@ class FakeDocker:
         self.network.remove.side_effect = remove
 
 
-def identify(monkeypatch, *, own_id="", hostname="", node=""):
-    """Set what this process sees: the /proc ID and both hostname sources."""
-    monkeypatch.setattr(docker_client, "_own_container_id", lambda: own_id)
+def identify(monkeypatch, *, own_id="", hostname="", node="", conflict=False):
+    """Set what this process sees: the /proc ID and both hostname sources.
+
+    ``conflict`` makes /proc name more than one container, as runtime mounts
+    of two containers would.
+    """
+
+    def proc_id():
+        if conflict:
+            raise docker_client.ConflictingContainerIdError("two containers")
+        return own_id
+
+    monkeypatch.setattr(docker_client, "_own_container_id", proc_id)
     if hostname:
         monkeypatch.setenv("HOSTNAME", hostname)
     else:
@@ -724,6 +735,35 @@ class TestOwnContainerForRouting:
             assert routes.read_bytes() == previous
         assert not _record_path(settings).exists()
         fake.client.containers.run.assert_not_called()
+
+
+@pytest.mark.parametrize("hostname", ["", "project-oduflow-1"])
+def test_conflicting_proc_ids_route_through_the_host_gateway(
+    tmp_path, monkeypatch, caplog, hostname
+):
+    """Conflicting runtime mounts: neither container is connected, recorded
+    or named in a route, whatever the hostname says."""
+    settings = _routing_settings(tmp_path)
+    own = docker_container(
+        OWN_ID,
+        "project-oduflow-1",
+        mounts=_mount_paths(settings),
+        hostname=hostname or None,
+    )
+    foreign = docker_container(FOREIGN_ID, "foreign-app")
+    fake = FakeDocker([foreign, own])
+    identify(
+        monkeypatch, own_id=OWN_ID, hostname=hostname, node=hostname, conflict=True
+    )
+
+    with caplog.at_level(logging.WARNING, logger="oduflow"):
+        upstream = system_ops._own_traefik_upstream(fake.client, settings)
+
+    assert upstream == system_ops._DOCKER_HOST_GATEWAY
+    fake.network.connect.assert_not_called()
+    assert fake.events == []
+    assert not _record_path(settings).exists()
+    assert "names more than one container" in caplog.text
 
 
 class TestTraefikEndpointRecord:

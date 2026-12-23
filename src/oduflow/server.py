@@ -453,6 +453,11 @@ _team_io_slots: dict[str, threading.BoundedSemaphore] = {}
 _team_slots_lock = threading.Lock()
 
 
+# True once this process serves MCP over stdio (see _start_stdio). Its tool
+# calls then check the live Traefik proxy before publishing routing labels.
+_serving_stdio_mcp = False
+
+
 def handle_errors(fn: Callable[P, R]) -> Callable[P, Awaitable[R]]:
     @functools.wraps(fn)
     async def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
@@ -523,11 +528,13 @@ def handle_errors(fn: Callable[P, R]) -> Callable[P, Awaitable[R]]:
                     str(bound.arguments.get("env_name") or "")
                 )
                 io_token = bounded.team_io.set(io_slots)
+                guard_token = system_ops.MCP_ROUTING_GUARD.set(_serving_stdio_mcp)
                 try:
                     return await anyio.to_thread.run_sync(
                         _run, limiter=anyio.CapacityLimiter(1)
                     )
                 finally:
+                    system_ops.MCP_ROUTING_GUARD.reset(guard_token)
                     bounded.team_io.reset(io_token)
                     _output_environment.reset(token)
             finally:
@@ -1321,6 +1328,9 @@ def create_environment(
                 ),
             )
 
+        # Adopting an existing environment publishes no new labels; anything
+        # past this point does.
+        system_ops.check_traefik_for_mcp(settings, "create_environment")
         # Only now, past the adopt-existing fast path: publishing a production
         # template dumps a live production database, far too expensive to do
         # for a call that turns out to be a no-op.
@@ -2377,6 +2387,7 @@ def recreate_environment(env_name: str, ctx: Context | None = None) -> str:
     """
     settings = _get_settings()
     team = _resolve_team(ctx)
+    system_ops.check_traefik_for_mcp(settings, "recreate_environment")
     result = env_ops.recreate_environment(
         settings, team, env_name, check_unsanitized=_check_unsanitized_production_copy
     )
@@ -2636,6 +2647,7 @@ def update_environment(
     """
     settings = _get_settings()
     team = _resolve_team(ctx)
+    system_ops.check_traefik_for_mcp(settings, "update_environment")
     parsed_env = parse_env_vars(env_vars) or None
     rename_to = (new_name or "").strip()
     if rename_to == env_name:
@@ -5319,6 +5331,7 @@ def create_service(
     """
     settings = _get_settings()
     team = _resolve_team(ctx)
+    system_ops.check_traefik_for_mcp(settings, "create_service")
     parsed_env = None
     if env_vars:
         parsed_env = parse_env_vars(env_vars)
@@ -5412,6 +5425,7 @@ def update_service(
     """
     settings = _get_settings()
     team = _resolve_team(ctx)
+    system_ops.check_traefik_for_mcp(settings, "update_service")
 
     # Parse optional overrides
     parsed_env = None
@@ -5694,6 +5708,7 @@ def restore_service(name: str, ctx: Context | None = None) -> str:
     """
     settings = _get_settings()
     team = _resolve_team(ctx)
+    system_ops.check_traefik_for_mcp(settings, "restore_service")
     service_ops.assert_service_not_protected(team, name, "restoring")
     preset = service_presets.get_preset(team, name)
     preset_volumes = preset.get("volumes") or None
@@ -6153,6 +6168,7 @@ def create_production(
     """
     settings = _get_settings()
     team = _resolve_team(ctx)
+    system_ops.check_traefik_for_mcp(settings, "create_production")
     if repo_url:
         git_ops.validate_repo_url(repo_url)
     # The source env's lock is scoped inside create_production to the brief
@@ -6632,6 +6648,7 @@ def reconfigure_production(
     """
     settings = _get_settings()
     team = _resolve_team(ctx)
+    system_ops.check_traefik_for_mcp(settings, "reconfigure_production")
     if repo_url:
         git_ops.validate_repo_url(repo_url)
     result = production_ops.reconfigure_production(
@@ -9567,10 +9584,16 @@ def _start_stdio() -> None:
     from oduflow.wal_monitor import start_monitor
 
     start_monitor(_get_settings)
+    global _serving_stdio_mcp
+    # Only requests of this server check Traefik before publishing routes:
+    # unlike HTTP startup, stdio startup kept the proxy it found.
+    _serving_stdio_mcp = True
     try:
         asyncio.run(mcp.run_stdio_async())
     except KeyboardInterrupt:
         logger.info("Shutting down.")
+    finally:
+        _serving_stdio_mcp = False
 
 
 def _traefik_forwarded_allow_ips(settings: Settings) -> list[str]:
