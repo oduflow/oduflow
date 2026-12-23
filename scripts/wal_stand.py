@@ -82,6 +82,23 @@ if gated:
     sys.stdin.readline()
 main()
 """
+STOPS = "wal-stand: server stops"
+# The real server, telling each protective stop it begins: the `race` control
+# must prove that the server, not a crash or someone else, stopped PostgreSQL.
+SERVER = f"""
+import sys, time
+from oduflow import wal_monitor
+original = getattr(wal_monitor, "_stop_container", None)
+if original is None:
+    print("wal-stand: cannot trace protective stops", file=sys.stderr, flush=True)
+else:
+    def traced(container):
+        print(f"{STOPS} {{container.id}} at {{time.time()}}", file=sys.stderr, flush=True)
+        return original(container)
+    wal_monitor._stop_container = traced
+from oduflow.server import main
+main()
+"""
 client: docker.DockerClient
 server: subprocess.Popen | None = None
 evidence: dict | None = None  # why the last run failed, where a scenario tells
@@ -139,7 +156,11 @@ port_range = [52100, 52200]
 def start_server(timeout: int = 900) -> None:
     global server
     with LOG.open("a") as log:
-        server = subprocess.Popen([*CLI, "--transport", "http"], stdout=log, stderr=log)
+        server = subprocess.Popen(
+            [sys.executable, "-c", SERVER, *CLI[1:], "--transport", "http"],
+            stdout=log,
+            stderr=log,
+        )
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if server.poll() is not None:
@@ -297,47 +318,90 @@ def release() -> None:
 def race(slow: float) -> None:
     global evidence
     latch()
-    since = time.time()
+    since, offset = time.time(), LOG.stat().st_size
     try:
         recover_and_release(slow)
     except BaseException:
-        evidence = race_evidence(since)
+        evidence = race_evidence(since, offset)
         print(f"race evidence: {json.dumps(evidence)}", flush=True)
         raise
 
 
-def race_evidence(since: float) -> dict:
+def race_evidence(since: float, offset: int) -> dict:
     """Whether the server stopped the PostgreSQL that `recover` had started,
-    before the recovery was recorded: the race the control must reproduce.
-
-    The CLI stops PostgreSQL itself only before starting it.
-    """
-    name = settings().prod_db_container
-    stream = client.events(
-        since=int(since),
-        until=int(time.time()) + 1,
-        decode=True,
-        filters={"type": "container", "container": name},
+    before the recovery was recorded: the race the control must reproduce."""
+    current = settings()
+    pg_id = pg().id
+    events = list(
+        client.events(
+            since=int(since),
+            until=int(time.time()) + 1,
+            decode=True,
+            filters={"type": "container", "container": current.prod_db_container},
+        )
     )
-    seen = [
-        (event["timeNano"] / 1e9, event.get("Action") or event.get("status"))
-        for event in stream
-    ]
-    seen = [(at, what) for at, what in seen if at >= since and what in {"start", "die"}]
-    recorded = wal.state(settings()).get("recovery_started_at")
+    stops = server_stops(log_since(offset))
+    recorded = wal.state(current).get("recovery_started_at")
     if not isinstance(recorded, (int, float)) or recorded < since:
         recorded = None  # left by an earlier run
-    started = [at for at, what in seen if what == "start"]
-    stopped = [
-        at
-        for at, what in seen
-        if what == "die" and started and at > started[0]
-        if recorded is None or at < recorded
-    ]
+    return judge_race(events, stops, pg_id, recorded, since)
+
+
+def server_stops(log: str) -> list[tuple[str, float]]:
+    """The protective stops the server began: container ID and time."""
+    stops = []
+    for line in log.splitlines():
+        if line.startswith(STOPS):
+            container, _, at = line[len(STOPS) :].split()
+            stops.append((container, float(at)))
+    return stops
+
+
+def judge_race(
+    events: list[dict],
+    stops: list[tuple[str, float]],
+    pg_id: str,
+    recorded: float | None,
+    since: float,
+) -> dict:
+    """A run fails the race only if the server began stopping PostgreSQL after
+    it was started, Docker then sent it a signal and it exited, without running
+    out of memory, all before the recovery was recorded. A crash, an OOM kill
+    or a stop by anyone else lacks the server's stop of that container."""
+    seen = sorted(
+        (
+            event["timeNano"] / 1e9,
+            event.get("Action") or event.get("status"),
+            event.get("Actor", {}).get("Attributes", {}).get("exitCode"),
+        )
+        for event in events
+        if (event.get("Actor", {}).get("ID") or event.get("id")) == pg_id
+        and (event.get("Action") or event.get("status"))
+        in {"start", "kill", "die", "stop", "oom"}
+    )
+    proven = []
+    for container, at in stops:
+        if container != pg_id:
+            continue
+        started = [t for t, what, _ in seen if what == "start" and t < at]
+        died = [t for t, what, _ in seen if what == "die" and t > at]
+        if not started or not died or (recorded is not None and died[0] >= recorded):
+            continue
+        window = [what for t, what, _ in seen if started[-1] < t <= died[0]]
+        signalled = [what for t, what, _ in seen if at <= t <= died[0]]
+        if "oom" not in window and "kill" in signalled:
+            proven.append(at)
     return {
-        "pg_events": [f"{what} +{at - since:.1f}s" for at, what in seen],
+        "pg_events": [
+            f"{what} +{t - since:.1f}s" + (f" exit={code}" if code is not None else "")
+            for t, what, code in seen
+        ],
+        "server_stops": [
+            f"{'pg' if container == pg_id else container[:12]} +{at - since:.1f}s"
+            for container, at in stops
+        ],
         "recovering_at": None if recorded is None else f"+{recorded - since:.1f}s",
-        "stopped_under_recover": bool(stopped),
+        "stopped_by_server": bool(proven),
     }
 
 
