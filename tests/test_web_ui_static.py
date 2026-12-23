@@ -1536,6 +1536,7 @@ def test_secret_editor_masks_values_and_keeps_update_and_replace_independent():
             "clearSecretKeyResult",
             "canUpdateSecretKey",
             "secretKeyPath",
+            "secretValueField",
             "updateSecretValueMode",
             "validateSecretKey",
             "validateSecretValue",
@@ -1565,7 +1566,7 @@ var document = {getElementById: function(id) {
     };
   }
   if (!fields[id]) fields[id] = {
-    value: '', checked: false, disabled: false, hidden: false, textContent: '',
+    id: id, value: '', checked: false, disabled: false, hidden: false, textContent: '',
     style: {}, setAttribute: function(k, v) { this[k] = v; }, focus: function() {}
   };
   return fields[id];
@@ -1632,7 +1633,7 @@ async function fetch(url, options) {
   assert.equal(field('key-result').hidden, true);
   assert.equal(field('key-result').textContent, '');
   closeSecretModal();
-  ['value', 'key', 'key-value', 'json-value'].forEach(id => assert.equal(field(id).value, ''));
+  ['value', 'multiline-value', 'key', 'key-value', 'json-value'].forEach(id => assert.equal(field(id).value, ''));
 
   openSecretModal('config');
   field('key').value = '   ';
@@ -1651,7 +1652,7 @@ async function fetch(url, options) {
 
   openSecretModal('plain');
   field('value').value = 'masked-draft';
-  field('is-json').checked = true;
+  field('value-type').value = 'json';
   updateSecretValueMode();
   assert.equal(field('json-value').value, '');
   assert.equal(field('key').disabled, true);
@@ -1660,7 +1661,7 @@ async function fetch(url, options) {
   updateSecretValueMode();
   assert.equal(field('key-value').type, 'text');
   assert.equal(field('json-fields').hidden, false);
-  field('is-json').checked = false;
+  field('value-type').value = 'text';
   updateSecretValueMode();
   assert.equal(field('value').value, 'masked-draft');
   assert.equal(field('value').type, 'text');
@@ -1670,9 +1671,38 @@ async function fetch(url, options) {
     url: '/api/secrets/plain/set', body: {value: 'masked-draft', value_type: 'text'}
   });
 
+  var multiline = '\n  test-only\n\nsecond line  \n';
+  for (const name of ['', 'plain']) {
+    openSecretModal(name);
+    field('name').value = name || 'new-secret';
+    field('value-type').value = 'multiline';
+    updateSecretValueMode();
+    assert.equal(field('multiline-value').value, '');
+    assert.equal(field('multiline-value')['data-masked'], 'true');
+    assert.equal(field('multiline-value').hidden, false);
+    assert.equal(field('value').hidden, true);
+    assert.equal(field('value-label').htmlFor, 'secret-multiline-value');
+    field('multiline-value').value = multiline;
+    field('hide-value').checked = false;
+    updateSecretValueMode();
+    assert.equal(field('multiline-value')['data-masked'], 'false');
+    field('hide-value').checked = true;
+    field('value-type').value = 'json';
+    updateSecretValueMode();
+    assert.equal(field('json-value').value, '');
+    field('value-type').value = 'multiline';
+    updateSecretValueMode();
+    await submitSecret();
+    assert.deepEqual(requests.pop(), {
+      url: '/api/secrets/' + (name || 'new-secret') + '/set',
+      body: {value: multiline, value_type: 'text'}
+    });
+    assert.equal(field('multiline-value').value, '');
+  }
+
   openSecretModal();
   field('name').value = 'new-secret';
-  field('is-json').checked = true;
+  field('value-type').value = 'json';
   updateSecretValueMode();
   assert.equal(field('update-submit').disabled, true);
   assert.equal(field('replace-submit').textContent, 'Save JSON');
@@ -1697,7 +1727,7 @@ async function fetch(url, options) {
   var pending = submitSecret('update');
   assert.equal(field('update-submit').textContent, 'Saving…');
   assert.equal(field('replace-submit').disabled, true);
-  assert.equal(field('is-json').disabled, true);
+  assert.equal(field('value-type').disabled, true);
   await submitSecret('update');
   closeSecretModal();
   assert.equal(visible, true);

@@ -3060,14 +3060,15 @@ class TestServiceSecrets:
     def _team(self, tmp_path):
         return TeamSettings(team_id="1", data_dir=str(tmp_path))
 
+    @pytest.mark.parametrize("value", ["hunter2", "\n  test-only\n\nsecond line  \n"])
     def test_create_resolves_refs_but_persists_references(
-        self, mock_docker_client, tmp_path
+        self, mock_docker_client, tmp_path, value
     ):
         from oduflow import secret_store
         from oduflow.docker_ops import service_presets
 
         team = self._team(tmp_path)
-        secret_store.set_secret(team, "master-key", "hunter2")
+        secret_store.set_secret(team, "master-key", value)
         mock_docker_client.containers.get.side_effect = docker.errors.NotFound("nf")
         mock_docker_client.containers.run.return_value = MagicMock()
 
@@ -3082,7 +3083,7 @@ class TestServiceSecrets:
 
         run_kwargs = mock_docker_client.containers.run.call_args[1]
         assert run_kwargs["environment"] == {
-            "MEILI_MASTER_KEY": "hunter2",
+            "MEILI_MASTER_KEY": value,
             "MEILI_ENV": "dev",
         }
         assert json.loads(run_kwargs["labels"]["oduflow.secret_env"]) == {

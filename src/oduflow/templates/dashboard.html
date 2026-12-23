@@ -625,7 +625,16 @@
     box-sizing: border-box;
   }
   .form-group textarea { resize: vertical; }
-  #secret-json-value, #secret-key { font-family: var(--font-mono); }
+  #secret-multiline-value, #secret-json-value, #secret-key { font-family: var(--font-mono); }
+  #secret-multiline-value[data-masked="true"] { -webkit-text-security: disc; }
+  @supports not (-webkit-text-security: disc) {
+    #secret-multiline-value[data-masked="true"] {
+      color: transparent;
+      caret-color: var(--text);
+      forced-color-adjust: none;
+    }
+    #secret-multiline-value[data-masked="true"]::selection { color: transparent; }
+  }
   .secret-key-row { display: flex; flex-wrap: wrap; gap: 12px; }
   .secret-key-row > .form-group { flex: 1 1 180px; min-width: 0; margin-bottom: 0; }
   .secret-section-action { margin-top: 10px; }
@@ -3089,19 +3098,22 @@
         <div class="hint">Lowercase letters, digits, dots, hyphens, underscores. Referenced from env vars as <code>KEY=secret:&lt;name&gt;</code>.</div>
       </div>
       <div class="form-group">
-        <div class="check-row">
-          <input type="checkbox" id="secret-hide-value" checked onchange="updateSecretValueMode()">
-          <label for="secret-hide-value">Hide value</label>
-        </div>
-        <div class="check-row" style="margin-top:6px;">
-          <input type="checkbox" id="secret-is-json" onchange="updateSecretValueMode()">
-          <label for="secret-is-json">JSON value</label>
-        </div>
+        <label for="secret-value-type">Value type</label>
+        <select id="secret-value-type" onchange="updateSecretValueMode()">
+          <option value="text">Single-line text</option>
+          <option value="multiline">Multiline text</option>
+          <option value="json">JSON</option>
+        </select>
+      </div>
+      <div class="form-group check-row">
+        <input type="checkbox" id="secret-hide-value" checked onchange="updateSecretValueMode()">
+        <label for="secret-hide-value">Hide value</label>
       </div>
       <div class="form-group" id="secret-text-fields">
-        <label for="secret-value">Value</label>
-        <input type="password" id="secret-value" autocomplete="new-password" spellcheck="false" oninput="validateSecretValue()">
-        <div class="hint">Write-only: stored values are never shown here.</div>
+        <label id="secret-value-label" for="secret-value">Value</label>
+        <input type="password" id="secret-value" autocomplete="new-password" spellcheck="false" aria-describedby="secret-text-hint" oninput="validateSecretValue()">
+        <textarea id="secret-multiline-value" rows="5" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" aria-describedby="secret-text-hint" data-masked="true" oninput="validateSecretValue()" hidden></textarea>
+        <div class="hint" id="secret-text-hint">Write-only: stored values are never shown here.</div>
       </div>
       <div id="secret-json-fields" hidden>
         <div class="form-group">
@@ -10621,7 +10633,7 @@ function renderSecrets(secrets) {
 
 function canUpdateSecretKey() {
   return !!secretEditingName && secretTypes[secretEditingName] === 'json' &&
-    document.getElementById('secret-is-json').checked;
+    document.getElementById('secret-value-type').value === 'json';
 }
 
 function clearSecretKeyResult() {
@@ -10630,10 +10642,23 @@ function clearSecretKeyResult() {
   result.hidden = true;
 }
 
+function secretValueField() {
+  var fields = {text: 'secret-value', multiline: 'secret-multiline-value', json: 'secret-json-value'};
+  return document.getElementById(fields[document.getElementById('secret-value-type').value]);
+}
+
 function updateSecretValueMode() {
-  var isJson = document.getElementById('secret-is-json').checked;
+  var type = document.getElementById('secret-value-type').value;
+  var isJson = type === 'json';
+  var multiline = type === 'multiline';
   var masked = document.getElementById('secret-hide-value').checked;
-  document.getElementById('secret-value').type = masked ? 'password' : 'text';
+  var singleLineField = document.getElementById('secret-value');
+  var multilineField = document.getElementById('secret-multiline-value');
+  singleLineField.type = masked ? 'password' : 'text';
+  singleLineField.hidden = multiline;
+  multilineField.setAttribute('data-masked', String(masked));
+  multilineField.hidden = !multiline;
+  document.getElementById('secret-value-label').htmlFor = multiline ? multilineField.id : singleLineField.id;
   document.getElementById('secret-key-value').type = masked ? 'password' : 'text';
   document.getElementById('secret-text-fields').hidden = isJson;
   document.getElementById('secret-json-fields').hidden = !isJson;
@@ -10677,9 +10702,9 @@ function validateSecretKey() {
 }
 
 function validateSecretValue() {
-  var isJson = document.getElementById('secret-is-json').checked;
+  var isJson = document.getElementById('secret-value-type').value === 'json';
   var textarea = document.getElementById('secret-json-value');
-  var value = isJson ? textarea.value : document.getElementById('secret-value').value;
+  var value = secretValueField().value;
   var status = document.getElementById('secret-json-status');
   var valid = !!value;
   var message = '';
@@ -10705,7 +10730,7 @@ function validateSecretValue() {
   replaceButton.className = (canUpdateSecretKey() ? 'btn btn-update' : 'btn-create') + ' secret-section-action';
   document.getElementById('secret-update-submit').className =
     (canUpdateSecretKey() ? 'btn-create' : 'btn') + ' secret-section-action';
-  ['secret-name', 'secret-hide-value', 'secret-is-json', 'secret-value', 'secret-json-value'].forEach(function(id) {
+  ['secret-name', 'secret-hide-value', 'secret-value-type', 'secret-value', 'secret-multiline-value', 'secret-json-value'].forEach(function(id) {
     document.getElementById(id).disabled = !!secretSaving;
   });
   validateSecretKey();
@@ -10720,22 +10745,22 @@ function openSecretModal(name) {
   var nameEl = document.getElementById('secret-name');
   nameEl.value = secretEditingName;
   nameEl.readOnly = !!name;
-  ['secret-value', 'secret-json-value', 'secret-key', 'secret-key-value'].forEach(function(id) {
+  ['secret-value', 'secret-multiline-value', 'secret-json-value', 'secret-key', 'secret-key-value'].forEach(function(id) {
     document.getElementById(id).value = '';
   });
   document.getElementById('secret-hide-value').checked = true;
-  document.getElementById('secret-is-json').checked = secretTypes[name] === 'json';
+  document.getElementById('secret-value-type').value = secretTypes[name] === 'json' ? 'json' : 'text';
   updateSecretValueMode();
   document.getElementById('secret-error').style.display = 'none';
   showModal('secret-modal');
-  (name ? document.getElementById(canUpdateSecretKey() ? 'secret-key' : 'secret-value') : nameEl).focus();
+  (name ? (canUpdateSecretKey() ? document.getElementById('secret-key') : secretValueField()) : nameEl).focus();
 }
 
 function closeSecretModal(event) {
   if (secretSaving || (event && event.target !== event.currentTarget)) return;
   clearSecretKeyResult();
   secretEditingName = '';
-  ['secret-value', 'secret-json-value', 'secret-key', 'secret-key-value'].forEach(function(id) {
+  ['secret-value', 'secret-multiline-value', 'secret-json-value', 'secret-key', 'secret-key-value'].forEach(function(id) {
     document.getElementById(id).value = '';
   });
   hideModal('secret-modal');
@@ -10745,12 +10770,12 @@ async function submitSecret(action) {
   var updateKey = action === 'update';
   if (secretSaving || !(updateKey ? validateSecretKey() : validateSecretValue())) return;
   var name = document.getElementById('secret-name').value.trim();
-  var isJson = document.getElementById('secret-is-json').checked;
+  var isJson = document.getElementById('secret-value-type').value === 'json';
   var keyEl = document.getElementById('secret-key');
   if (updateKey) keyEl.value = secretKeyPath();
   var body = updateKey
     ? {path: keyEl.value, value: document.getElementById('secret-key-value').value}
-    : {value: document.getElementById(isJson ? 'secret-json-value' : 'secret-value').value, value_type: isJson ? 'json' : 'text'};
+    : {value: secretValueField().value, value_type: isJson ? 'json' : 'text'};
   var errEl = document.getElementById('secret-error');
   errEl.style.display = 'none';
   clearSecretKeyResult();
