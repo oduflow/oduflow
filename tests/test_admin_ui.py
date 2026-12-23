@@ -711,3 +711,36 @@ class TestClusterDr:
             headers={"Origin": "https://evil.example"},
         )
         assert r.status_code == 403
+
+
+def test_maintenance_schedule_uses_admin_session_and_revision(srv):
+    from oduflow import maintenance
+
+    endpoint = "/admin/api/maintenance"
+    assert srv.client.get(endpoint).status_code == 401
+    assert srv.client.post(endpoint, json={}).status_code == 401
+    srv.login()
+    assert not srv.client.get(endpoint).json()["active"]
+
+    directory = srv.data / maintenance.DIRECTORY
+    directory.mkdir(parents=True)
+    maintenance.dispatch(directory, srv.data / "maintenance.lock", {})
+    initial = srv.client.get(endpoint).json()
+    assert initial["active"]
+    schedule = {
+        job: {"enabled": False, "cron": settings["cron"]}
+        for job, settings in initial["jobs"].items()
+    }
+    body = {"jobs": schedule, "paused": True, "revision": initial["revision"]}
+
+    schedule["cleanup"] = {"enabled": True, "cron": "0 25 * * *"}
+    assert srv.client.post(endpoint, json=body).status_code == 400
+    schedule["cleanup"]["cron"] = "15 5 * * 1-5"
+    saved = srv.client.post(endpoint, json=body)
+    assert saved.status_code == 200
+    assert saved.json()["jobs"]["cleanup"]["enabled"]
+    assert saved.json()["jobs"]["cleanup"]["cron"] == "15 5 * * 1-5"
+    assert saved.json()["paused"]
+    assert saved.json()["jobs"]["cleanup"]["next_run"] is None
+    assert srv.client.get(endpoint).json()["revision"] == saved.json()["revision"]
+    assert srv.client.post(endpoint, json=body).status_code == 409

@@ -276,6 +276,7 @@
   table.grid tr.removed td { opacity: 0.6; text-decoration: line-through; }
   table.grid tr.removed td.actions { opacity: 1; text-decoration: none; }
   .table-wrap { overflow-x: auto; }
+  .maintenance-output { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 16rem; overflow: auto; }
 
   .env-rows { display: flex; flex-direction: column; gap: 6px; }
   .env-row { display: grid; grid-template-columns: minmax(140px, 240px) minmax(0, 1fr) auto auto; gap: 8px; align-items: center; }
@@ -480,6 +481,7 @@ const SECTIONS = [
   { id: 'agent', title: 'Coding agent', groups: ['agent', 'agent_opencode_provider'] },
   { id: 'production', title: 'Production', groups: ['production', 'production_wal'] },
   { id: 'backup', title: 'Backups', groups: ['backup'] },
+  { id: 'maintenance', title: 'Nightly maintenance' },
   { id: 'cluster', title: 'Cluster DR' },
   { id: 'storage', title: 'Storage', groups: ['storage'] },
   { id: 'database', title: 'Database', groups: ['database'] },
@@ -1094,6 +1096,7 @@ function renderSection() {
   var sec = SECTIONS.find(function (s) { return s.id === SECTION; }) || SECTIONS[0];
   if (sec.id === 'raw') { renderRaw(main); return; }
   if (sec.id === 'history') { renderHistory(main); return; }
+  if (sec.id === 'maintenance') { renderMaintenance(main); return; }
   if (sec.id === 'cluster') { renderCluster(main); return; }
   if (STATE.file_error && !STATE.values) { main.innerHTML = '<div class="panel"><p class="empty">Fix the file in Raw TOML first.</p></div>'; return; }
   if (sec.collection === 'team') { DETAIL ? renderTeam(main, DETAIL) : renderTeams(main); return; }
@@ -1344,6 +1347,93 @@ async function showHistory(id) {
   openModal('diff-modal');
 }
 function revertHistory(id) { startReview({ restore: id, revision: STATE.revision }, 'restore'); }
+
+// ── Nightly maintenance ─────────────────────────────────────────────────────
+const MAINTENANCE_JOBS = {
+  'refresh-template': 'Refresh template',
+  'cleanup': 'Clean up orphaned resources',
+  'restart': 'Restart configured containers'
+};
+const MAINTENANCE_RESULTS = {
+  running: 'Running', succeeded: 'Succeeded', failed: 'Failed',
+  skipped: 'Skipped', interrupted: 'Interrupted'
+};
+function maintenanceTime(stamp) {
+  return stamp ? stamp.replace('T', ' ').replace('+00:00', '') : '—';
+}
+function maintenanceHistory(history) {
+  if (!history.length) return '<p class="empty">No runs recorded.</p>';
+  var rows = history.map(function (run) {
+    var status = MAINTENANCE_RESULTS[run.result] || run.result;
+    var output = run.output ? '<details><summary>' +
+      (run.output_truncated ? 'Output tail' : 'Output') + '</summary>' +
+      '<pre class="maintenance-output mono">' + esc(run.output) + '</pre></details>' : '';
+    return '<tr><th scope="row">' + esc(MAINTENANCE_JOBS[run.job] || run.job) + '</th>' +
+      '<td class="mono">' + esc(maintenanceTime(run.slot)) + '</td>' +
+      '<td class="mono">' + esc(maintenanceTime(run.started_at)) + '</td>' +
+      '<td class="mono">' + esc(maintenanceTime(run.finished_at)) + '</td>' +
+      '<td class="mono">' + (run.duration_seconds === null ? '—' : esc(run.duration_seconds) + ' s') + '</td>' +
+      '<td><strong>' + esc(status) + '</strong><div class="field-help">' + esc(run.detail) + '</div>' + output + '</td></tr>';
+  }).join('');
+  return '<div class="table-wrap"><table class="grid"><thead><tr><th>Job</th><th>Slot (UTC)</th>' +
+    '<th>Started (UTC)</th><th>Finished (UTC)</th><th>Duration</th><th>Result</th></tr></thead><tbody>' +
+    rows + '</tbody></table></div>';
+}
+async function renderMaintenance(main) {
+  main.innerHTML = '<section class="panel"><div class="panel-head"><h2>Nightly maintenance</h2>' +
+    '<div class="panel-actions"><button class="btn" type="button" onclick="renderSection()">Reload</button></div>' +
+    '</div><div data-maintenance><p class="empty" role="status">Loading…</p></div></section>';
+  var panel = main.querySelector('[data-maintenance]');
+  var data = await api('/maintenance');
+  if (!panel.isConnected) return;
+  if (!data.ok) {
+    panel.innerHTML = '<div class="callout error" role="alert">' + esc(data.error) + '</div>';
+    return;
+  }
+  var hostStatus = data.active ? 'Host dispatcher active' : data.ready
+    ? 'Host dispatcher offline' : data.heartbeat ? 'Host dispatcher update required' : 'Host dispatcher setup required';
+  var disabled = data.ready ? '' : ' disabled';
+  var rows = Object.entries(MAINTENANCE_JOBS).map(function ([id, label]) {
+    var job = data.jobs[id];
+    return '<tr><th scope="row">' + esc(label) + '</th><td><input type="checkbox" name="' + id + '-enabled" ' +
+      'aria-label="' + esc('Enable ' + label) + '"' + (job.enabled ? ' checked' : '') + disabled + '></td>' +
+      '<td><input class="text-input mono" type="text" name="' + id + '-cron" value="' + esc(job.cron) +
+      '" aria-label="' + esc(label + ' cron expression in UTC') + '" aria-describedby="maintenance-cron-help"' +
+      ' maxlength="256" autocapitalize="off" spellcheck="false" required' + disabled + '></td>' +
+      '<td class="mono">' + esc(maintenanceTime(job.next_run)) + '</td></tr>';
+  }).join('');
+  panel.innerHTML = '<p class="panel-desc"><strong>' + esc(hostStatus) + '</strong>' +
+    (data.heartbeat ? ' · Last seen ' + esc(maintenanceTime(data.heartbeat)) + ' UTC' : '') + '</p>' +
+    '<form><p class="panel-desc"><label><input type="checkbox" name="paused"' +
+    (data.paused ? ' checked' : '') + disabled + '> Pause all jobs</label></p>' +
+    '<p class="panel-desc" id="maintenance-cron-help">Enter minute, hour, day of month, month, and weekday. ' +
+    '<code>0 4 * * 1-5</code> runs at 04:00 UTC on weekdays.</p>' +
+    '<div class="table-wrap"><table class="grid"><thead><tr><th>Job</th><th>Enabled</th>' +
+    '<th>Cron (UTC)</th><th>Next slot (UTC)</th></tr></thead><tbody>' +
+    rows + '</tbody></table></div>' +
+    '<div class="panel-actions"><button class="btn-create" type="submit"' + disabled +
+    '>Save schedule</button></div></form>' +
+    '<section class="panel"><div class="panel-head"><h2>Run history</h2></div>' +
+    maintenanceHistory(data.history) + '</section>';
+  panel.querySelector('form').addEventListener('submit', async function (event) {
+    event.preventDefault();
+    var form = event.currentTarget;
+    var save = form.querySelector('button[type="submit"]');
+    var jobs = {};
+    for (var id of Object.keys(MAINTENANCE_JOBS)) {
+      jobs[id] = { enabled: form.elements[id + '-enabled'].checked, cron: form.elements[id + '-cron'].value };
+    }
+    save.disabled = true;
+    var result = await api('/maintenance', { jobs: jobs, paused: form.elements.paused.checked, revision: data.revision });
+    if (!result.ok) {
+      showToast(result.error || 'Cannot save the maintenance schedule', true);
+      save.disabled = false;
+      return;
+    }
+    showToast('Maintenance schedule saved');
+    if (panel.isConnected) renderMaintenance(main);
+  });
+}
 
 // ── Cluster backup / DR ────────────────────────────────────────────────────
 // Operator-only surface for the shared production cluster: WAL archiving
