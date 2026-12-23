@@ -632,6 +632,40 @@ def execute(
         ) from None
 
 
+def _sync_may_recreate(
+    settings: Settings,
+    team: TeamSettings,
+    name: str,
+    record: dict[str, Any],
+    container: Any,
+    extras: list[tuple[str, str]],
+    *,
+    refresh: bool,
+) -> bool:
+    """Whether :func:`synchronize` could recreate *container*; read-only.
+
+    Errs towards ``True``: it decides whether a stdio MCP request is refused
+    before :func:`prepare_addon` changes the checkout the container mounts.
+    """
+    from oduflow.odoo_version import detect_odoo_major, major_from_image_reference
+
+    if repository_provides_addon(team, name, [host for host, _ in extras]):
+        # Takeover; a refresh is then a documented no-op.
+        return _has_managed_mount(container)
+    checkout = addon_checkout(team, name)
+    if refresh or not (checkout / _MANIFEST).is_file():
+        return True
+    if not _has_managed_mount(container):
+        return True
+    current = _checkout_major(checkout)
+    if _mounted_major(container) != current:
+        return True
+    major = major_from_image_reference(record.get("odoo_image", ""))
+    if major is None:
+        major = detect_odoo_major(container, settings.image_label)
+    return major is None or current not in (None, major)
+
+
 def synchronize(
     settings: Settings, team: TeamSettings, name: str, *, refresh: bool = False
 ) -> dict[str, Any]:
@@ -656,10 +690,25 @@ def synchronize(
         raise PrerequisiteNotMetError(
             "Start the production before synchronizing OduMCP."
         )
+    from oduflow.docker_ops.system_ops import (
+        check_traefik_for_mcp,
+        mcp_routing_problems,
+        mcp_routing_refusal,
+    )
+
     workspace = Path(get_workspace_path(prod_env_name(name), team.workspaces_dir))
     extras = [
         (str(workspace / "extra" / repo), "") for repo in record.get("extra_addons", {})
     ]
+    routing_problems = mcp_routing_problems(settings)
+    if routing_problems and _sync_may_recreate(
+        settings, team, name, record, container, extras, refresh=refresh
+    ):
+        # Refuse before prepare_addon replaces or removes the checkout that
+        # the running container mounts.
+        raise PrerequisiteNotMetError(
+            mcp_routing_refusal("sync_production_mcp", routing_problems, settings)
+        )
     try:
         prepared = prepare_addon(
             settings,
@@ -693,6 +742,9 @@ def synchronize(
         # never mounted (its recreation failed) needs no downtime now.
         recreate = _has_managed_mount(container)
     if recreate:
+        # Normally refused above already; this covers a proxy that changed
+        # since. The next synchronization compares the mount again.
+        check_traefik_for_mcp(settings, "sync_production_mcp")
         production_ops.reconfigure_production(settings, team, name, force_recreate=True)
     # A refreshed checkout is re-cloned code of the same series; the manifest
     # version need not have moved, so the upgrade is forced.

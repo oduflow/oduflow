@@ -121,6 +121,13 @@ address, not the internal one — do not use it for in-cluster connections.
 `host_mode` services are not on the team network, so they are not resolvable by
 container name; reach them via `host.docker.internal` instead.
 
+Traefik reaches a `host_mode` service the same way, through
+`host.docker.internal`, whether it publishes the single `port` or restricted
+`routes`. The operator must allow Traefik to reach each such backend port
+through the host firewall. Oduflow's
+[automatic firewall rules](security.md#traefik-backend-and-the-host-firewall)
+exclude ports selected by auxiliary services.
+
 ### Restricted HTTP Path Routes
 
 In Traefik mode, `routes` can replace the single catch-all `port`. Each route
@@ -128,7 +135,8 @@ publishes a URL prefix on the service's hostname and forwards it to another
 HTTP port of the **same service**. This works in both networking modes:
 
 - Bridge services are reached on their private IP in the team's Docker network.
-- `host_mode` services are reached through `host.docker.internal`.
+- `host_mode` services are reached through `host.docker.internal`. Allow each
+  route's backend port through the host firewall, as described above.
 
 Routes are prefix matches on path-segment boundaries: `/api` accepts `/api` and
 `/api/...`, but not `/apix`. When routes are present Oduflow does not create the

@@ -924,7 +924,7 @@ def test_refresh_without_a_known_odoo_version_is_refused(configured, monkeypatch
             settings, team, "erp", [], "acme/erp:latest", refresh=True
         )
     clone.assert_not_called()
-    assert (connector.addon_checkout(team, "erp") / "addons/odumcp").is_dir()
+    assert connector.managed_module(team, "erp").is_dir()
 
 
 def test_unsupported_odoo_is_not_reported_as_a_failed_sync(configured, monkeypatch):
@@ -979,3 +979,111 @@ def test_unknown_version_keeps_an_existing_checkout(configured, monkeypatch):
     )
     with pytest.raises(PrerequisiteNotMetError, match="Cannot determine"):
         connector.prepare_addon(settings, team, "erp", [], "acme/erp:latest")
+
+
+@pytest.fixture
+def traefik_mismatch(monkeypatch):
+    """A stdio MCP request whose live Traefik proxy lacks the TLS entrypoint."""
+    from oduflow.docker_ops import system_ops
+
+    problems = ["it has no websecure entrypoint on :443"]
+    token = system_ops.MCP_ROUTING_GUARD.set(True)
+    monkeypatch.setattr(
+        system_ops, "_traefik_stack_mismatches", lambda client, s: list(problems)
+    )
+    monkeypatch.setattr(system_ops, "get_client", MagicMock)
+    try:
+        yield problems
+    finally:
+        system_ops.MCP_ROUTING_GUARD.reset(token)
+
+
+def test_sync_refuses_the_recreate_and_retries_after_repair(
+    configured, monkeypatch, traefik_mismatch
+):
+    settings, team = configured
+    _managed_checkout(team, "19.0.1.4.2")
+    container, reconfigure = _synced_container(monkeypatch, {"version": "19.0.1.4.2"})
+    monkeypatch.setattr(
+        connector, "prepare_addon", lambda *a, **k: _prepared("replaced")
+    )
+
+    with pytest.raises(PrerequisiteNotMetError, match="sync_production_mcp"):
+        connector.synchronize(settings, team, "erp")
+    reconfigure.assert_not_called()
+    container.provision.assert_not_called()
+
+    # The container still mounts the replaced checkout's old directory; the
+    # next synchronization sees that and recreates once Traefik matches.
+    traefik_mismatch.clear()
+    monkeypatch.setattr(connector, "prepare_addon", lambda *a, **k: _prepared("kept"))
+    container.exec_run.return_value = (0, repr({"version": "18.0.1.4.0"}).encode())
+    connector.synchronize(settings, team, "erp")
+    reconfigure.assert_called_once_with(settings, team, "erp", force_recreate=True)
+
+
+def test_sync_refresh_is_refused_before_the_checkout_is_replaced(
+    configured, monkeypatch, traefik_mismatch
+):
+    settings, team = configured
+    _managed_checkout(team, "19.0.1.4.2")
+    _, reconfigure = _synced_container(monkeypatch, {"version": "19.0.1.4.2"})
+    prepare = MagicMock(return_value=_prepared("refreshed"))
+    monkeypatch.setattr(connector, "prepare_addon", prepare)
+
+    with pytest.raises(PrerequisiteNotMetError, match="sync_production_mcp"):
+        connector.synchronize(settings, team, "erp", refresh=True)
+    prepare.assert_not_called()
+    reconfigure.assert_not_called()
+
+
+def test_sync_without_a_recreate_stays_available(
+    configured, monkeypatch, traefik_mismatch
+):
+    settings, team = configured
+    production_registry.update_production(team, "erp", {"odoo_image": "odoo:19.0"})
+    _managed_checkout(team, "19.0.1.4.2")
+    container, reconfigure = _synced_container(monkeypatch, {"version": "19.0.1.4.2"})
+    monkeypatch.setattr(connector, "prepare_addon", lambda *a, **k: _prepared("kept"))
+
+    connector.synchronize(settings, team, "erp")
+
+    reconfigure.assert_not_called()
+    container.provision.assert_called_once()
+
+
+def test_sync_refuses_a_takeover_before_removing_the_checkout(
+    configured, monkeypatch, traefik_mismatch
+):
+    """The real prepare_addon would retire the checkout the container mounts."""
+    settings, team = configured
+    _managed_checkout(team, "19.0.1.4.2")
+    _repository_module(team)
+    container, reconfigure = _synced_container(monkeypatch, {"version": "19.0.1.4.2"})
+
+    with pytest.raises(PrerequisiteNotMetError, match="sync_production_mcp"):
+        connector.synchronize(settings, team, "erp")
+
+    assert connector.managed_module(team, "erp").is_dir()
+    reconfigure.assert_not_called()
+    container.provision.assert_not_called()
+
+    traefik_mismatch.clear()
+    result = connector.synchronize(settings, team, "erp")
+    assert not connector.addon_checkout(team, "erp").exists()
+    reconfigure.assert_called_once_with(settings, team, "erp", force_recreate=True)
+    assert result["container_recreated"] is True
+
+
+def test_sync_refresh_of_a_repository_module_stays_a_no_op(
+    configured, monkeypatch, traefik_mismatch
+):
+    settings, team = configured
+    _repository_module(team)
+    container, reconfigure = _synced_container(monkeypatch, None)
+    container.attrs = {"Mounts": []}
+
+    result = connector.synchronize(settings, team, "erp", refresh=True)
+
+    reconfigure.assert_not_called()
+    assert result["container_recreated"] is False

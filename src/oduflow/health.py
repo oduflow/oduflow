@@ -13,23 +13,18 @@ from __future__ import annotations
 
 import logging
 import os
-import re
 import shutil
-import socket
 import threading
 import time
 from typing import Any
 
+from oduflow.docker_ops.client import covering_mount, find_own_container
 from oduflow.settings import Settings
 
 logger = logging.getLogger("oduflow")
 
 _CACHE_TTL_SECONDS = 15
 DISK_WARN_PERCENT = 85
-# Container ID as it appears in this process' own /proc (see _own_container_id).
-_MOUNTINFO_ID_RE = re.compile(r"/containers/([0-9a-f]{64})")
-_CGROUP_ID_RE = re.compile(r"\b([0-9a-f]{64})\b")
-
 _cache_lock = threading.Lock()
 _cache: dict[str, Any] = {"at": 0.0, "result": None}
 
@@ -181,52 +176,6 @@ def _check_overlays(settings: Settings) -> dict[str, Any]:
     }
 
 
-def _own_container_id() -> str:
-    """This container's full ID read from ``/proc``, or "" when not found.
-
-    The hostname is only the container ID when nothing overrode it, and
-    Compose always overrides it with the *service* name — which is not the
-    container's name either (``<project>-<service>-1``). So the ID is taken
-    from the runtime's own bookkeeping: the daemon bind-mounts
-    ``/var/lib/docker/containers/<id>/{hostname,hosts,resolv.conf}`` into every
-    container, which shows up in ``/proc/self/mountinfo``; cgroup v1 hosts name
-    the ID in ``/proc/self/cgroup``.
-    """
-    for path, pattern in (
-        ("/proc/self/mountinfo", _MOUNTINFO_ID_RE),
-        ("/proc/self/cgroup", _CGROUP_ID_RE),
-    ):
-        try:
-            with open(path) as f:
-                text = f.read()
-        except OSError:
-            continue
-        match = pattern.search(text)
-        if match:
-            return match.group(1)
-    return ""
-
-
-def _own_container(client: Any) -> Any | None:
-    """The container this process runs in, or None when it cannot be identified."""
-    import docker
-
-    seen: set[str] = set()
-    for name in (
-        _own_container_id(),
-        os.environ.get("HOSTNAME", ""),
-        socket.gethostname(),
-    ):
-        if not name or name in seen:
-            continue
-        seen.add(name)
-        try:
-            return client.containers.get(name)
-        except docker.errors.NotFound:
-            continue
-    return None
-
-
 # (label, setting key) for the two directories whose children Oduflow hands
 # to the daemon as bind-mount sources.
 _DAEMON_VISIBLE_DIRS: tuple[tuple[str, str], ...] = (
@@ -245,16 +194,8 @@ def _dir_mount_verdict(
     path Oduflow derives from it names the same file on both sides.
     """
     path = os.path.normpath(path or "/")
-    best: dict[str, Any] | None = None
-    best_dest = ""
-    for mount in mounts:
-        if not isinstance(mount, dict):
-            continue
-        dest = os.path.normpath(str(mount.get("Destination") or ""))
-        if dest in ("", "/"):
-            continue
-        if (path == dest or path.startswith(dest + "/")) and len(dest) > len(best_dest):
-            best, best_dest = mount, dest
+    found = covering_mount(path, mounts)
+    best, best_dest = found if found is not None else (None, "")
 
     fix = (
         f"mount a host directory at the same path (-v {path}:{path}) "
@@ -311,7 +252,9 @@ def _self_mount_verdict(client: Any, settings: Settings) -> tuple[str, str, str]
     if not in_container():
         return "off", "not running in a container", ""
     try:
-        me = _own_container(client)
+        me = find_own_container(
+            client, mount_paths=(settings.base_data_dir, settings.etc_dir)
+        )
     except Exception as exc:  # noqa: BLE001 - diagnostics must not raise
         return "off", "cannot inspect own container", str(exc)[:200]
     if me is None:

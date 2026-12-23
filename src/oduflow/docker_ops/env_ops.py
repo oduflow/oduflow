@@ -56,11 +56,14 @@ from oduflow.docker_ops.system_ops import (
     _resolve_instance_conf,
     check_db_quota,
     check_disk_space,
+    check_traefik_for_mcp,
     drop_signaling_sequences,
     enable_vector_in_empty_database,
     ensure_team_network,
     ensure_team_tablespace,
     estimate_new_db_bytes,
+    mcp_routing_problems,
+    mcp_routing_refusal,
     owns_dev_database,
     owns_dev_pg_name,
     pg_clone_strategy_clause,
@@ -6851,6 +6854,22 @@ def pull_environment(
         len(all_changed),
         all_changed,
     )
+    if extra_mount_switch_needed or rename_to:
+        # Both recreate the container below. Refuse before any action runs,
+        # keeping the pulled code's base so that a retry applies the same diff.
+        routing_problems = mcp_routing_problems(settings)
+        if routing_problems:
+            if tracked:
+                remember_base(old_head)
+            raise PrerequisiteNotMetError(
+                mcp_routing_refusal(
+                    "pull_and_apply",
+                    routing_problems,
+                    settings,
+                    "pulled the code but did not recreate the container or apply "
+                    "it; a retry applies the same changes",
+                )
+            )
 
     # --- 2. Determine actions: explicit (agent-driven) vs auto (classify) ---
     explicit = bool(install) or bool(upgrade) or restart
@@ -7238,6 +7257,10 @@ def switch_environment_branch(
     extra_override = (
         _normalize_extra_addons(extra_addons) if extra_addons is not None else None
     )
+    if rename_to or branch != current_branch or extra_override is not None:
+        # Each of these recreates the container. Otherwise this is a pull,
+        # which checks Traefik itself if extra mounts must switch.
+        check_traefik_for_mcp(settings, "switch_branch")
 
     if branch == current_branch and extra_override is None:
         # Not an error: the caller wanted this environment on this branch, and it
