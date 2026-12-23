@@ -4768,7 +4768,7 @@ async function publicOdooRequest(method) {
     if (generation !== _publicOdooGeneration) return;
     if (!data.ok) {
       var message = data.error || 'Cannot manage the public Odoo link';
-      if (method !== 'GET') _publicOdooActionError = message;
+      if (method !== 'GET' && !isAmbiguousGatewayStatus(response.status)) _publicOdooActionError = message;
       throw new Error(message);
     }
     var result = data.result;

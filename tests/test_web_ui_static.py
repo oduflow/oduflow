@@ -3139,7 +3139,9 @@ def test_public_odoo_poll_preserves_rejections_but_clears_network_errors():
         )
     ]
     result = _run_node(
-        source
+        _js_function(dashboard, "isAmbiguousGatewayStatus")
+        + _js_function(dashboard, "readResult")
+        + source
         + """
 const elements = {}, API = '/api';
 const document = {getElementById: id => elements[id] ||= {value: '', style: {}}};
@@ -3149,14 +3151,15 @@ const replies = [
   {ok: true, result: {status: 'published', provider: 'ngrok'}},
   {ok: true, result: {status: 'error', provider: 'ngrok', error: 'Agent stopped'}},
   new Error('Failed to fetch'),
+  {ok: true, result: {status: 'published', provider: 'ngrok'}},
+  {status: 504, text: async () => '<html>Gateway Time-out</html>'},
   {ok: true, result: {status: 'published', provider: 'ngrok'}}
 ];
 const fetch = async () => {
   const reply = replies.shift();
   if (reply instanceof Error) throw reply;
-  return reply;
+  return reply.text ? reply : {status: reply.ok ? 200 : 400, text: async () => JSON.stringify(reply)};
 };
-const readResult = async r => r;
 (async () => {
   _publicOdooBranch = 'main';
   await publicOdooRequest('POST');
@@ -3167,7 +3170,11 @@ const readResult = async r => r;
   const updated = error.textContent;
   await publicOdooRequest('POST');
   await publicOdooRequest('GET');
-  console.log(JSON.stringify({message, updated, cleared: error.style.display === 'none'}));
+  const cleared = error.style.display === 'none';
+  await publicOdooRequest('POST');
+  const timeout = error.textContent.includes('HTTP 504');
+  await publicOdooRequest('GET');
+  console.log(JSON.stringify({message, updated, cleared, timeout, recovered: error.style.display === 'none'}));
 })();
 """
     )
@@ -3175,4 +3182,6 @@ const readResult = async r => r;
         "message": "Invalid hostname",
         "updated": "Invalid hostname",
         "cleared": True,
+        "timeout": True,
+        "recovered": True,
     }
