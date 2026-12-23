@@ -47,6 +47,7 @@ def publish(
     record: dict[str, Any],
     registry: Registry,
     upstream: str,
+    domain: str,
 ) -> str:
     instance = registry.data["instance"]
     team_key = containers.fingerprint(team.team_id)[:10]
@@ -100,11 +101,6 @@ def publish(
             "upstream": {"url": upstream},
             "inspect": False,
         }
-        domain = (
-            record.get("hostname")
-            or settings.tunnel.ngrok_domain
-            or record.get("reserved_host")
-        )
         if domain:
             body["url"] = f"https://{domain}"
         # The local API may be up before the outbound session is ready.

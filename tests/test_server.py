@@ -1432,6 +1432,13 @@ class TestInfoTool:
         env_share.revoke(team, "main")
         assert "UI shared: no" in _call_tool("get_environment_info", env_name="main")
 
+    def test_info_reports_shared_alias(self, access_settings, basic_info):
+        _, team = access_settings
+        env_share.create_or_get(team, "feature/x")
+        assert "UI shared: yes" in _call_tool(
+            "get_environment_info", env_name="feature-x"
+        )
+
     def test_info_access_is_isolated_by_team_and_environment(
         self, access_settings, basic_info
     ):

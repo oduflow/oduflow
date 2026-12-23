@@ -4710,6 +4710,7 @@ var _publicOdooGeneration = 0;
 var _publicOdooTimer = null;
 var _publicOdooBusy = false;
 var _publicOdooHostDirty = false;
+var _publicOdooActionError = '';
 
 function openPublicOdoo(branch) {
   _publicOdooGeneration += 1;
@@ -4717,6 +4718,8 @@ function openPublicOdoo(branch) {
   _publicOdooBranch = branch;
   _publicOdooBusy = false;
   _publicOdooHostDirty = false;
+  _publicOdooActionError = '';
+  document.getElementById('public-odoo-error').style.display = 'none';
   document.getElementById('public-odoo-title').textContent = 'Publish Odoo — ' + branch;
   document.getElementById('public-odoo-url').value = '';
   document.getElementById('public-odoo-host').value = '';
@@ -4749,8 +4752,11 @@ async function publicOdooRequest(method) {
   var error = document.getElementById('public-odoo-error');
   publish.disabled = true;
   disable.disabled = true;
-  error.style.display = 'none';
-  if (method !== 'GET') document.getElementById('public-odoo-status').textContent = method === 'POST' ? 'Publishing…' : 'Disabling…';
+  if (method !== 'GET') {
+    _publicOdooActionError = '';
+    error.style.display = 'none';
+    document.getElementById('public-odoo-status').textContent = method === 'POST' ? 'Publishing…' : 'Disabling…';
+  }
   try {
     var options = {method: method};
     if (method === 'POST') {
@@ -4776,10 +4782,12 @@ async function publicOdooRequest(method) {
     publish.textContent = result.enabled ? 'Apply / retry' : 'Publish';
     publish.disabled = result.provider === 'none';
     disable.hidden = !result.enabled && result.status !== 'error';
-    if (result.error) { error.textContent = result.error; error.style.display = 'block'; }
+    error.textContent = _publicOdooActionError || result.error || '';
+    error.style.display = error.textContent ? 'block' : 'none';
   } catch (exc) {
     if (generation !== _publicOdooGeneration) return;
-    error.textContent = exc.message;
+    if (method !== 'GET') _publicOdooActionError = exc.message;
+    error.textContent = _publicOdooActionError || exc.message;
     error.style.display = 'block';
     publish.disabled = false;
   } finally {

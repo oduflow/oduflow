@@ -299,3 +299,33 @@ def test_failed_removal_prevents_rename(lifecycle, monkeypatch):
     move.assert_not_called()
     client.containers.run.assert_not_called()
     assert port_registry.get_port(team.port_registry_path, "main") is None
+
+
+def test_rename_retires_stale_tunnel_at_destination(lifecycle, tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    from oduflow.tunnels import manager, store
+
+    settings, team, old, client = lifecycle
+    settings = replace(settings, base_data_dir=str(tmp_path))
+    monkeypatch.setattr(manager, "get_client", lambda: client)
+    monkeypatch.setattr(env_ops, "check_rename_target", Mock())
+    monkeypatch.setattr(env_ops, "_db_exists", Mock(return_value=True))
+    monkeypatch.setattr(env_ops, "_exec_sql", Mock())
+    with store.Registry(settings) as registry:
+        for name in ("main", "next"):
+            registry.publications[store.key(team.team_id, name)] = {
+                "id": name,
+                "team_id": team.team_id,
+                "env_name": name,
+                "desired": True,
+                "provider": "cloudflare_quick",
+                "status": "stopped",
+            }
+    run_lifecycle(
+        (settings, team, old, client),
+        "update",
+        rename_to="next",
+        sync_agent_checkout=False,
+    )
+    assert not store.read(settings)["publications"]

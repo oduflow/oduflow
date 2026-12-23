@@ -7891,6 +7891,10 @@ def update_environment(
         # ------------------------------------------------------------------
         # 2. Stop and remove ONLY the container
         # ------------------------------------------------------------------
+        if rename_to:
+            # A failed recreate may have left publication intent behind even
+            # when the target has no workspace, database or container.
+            tunnel_manager.pause_environment(settings, team, rename_to, delete=True)
         tunnel_manager.pause_environment(
             settings, team, env_name, delete=bool(rename_to)
         )

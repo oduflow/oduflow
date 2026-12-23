@@ -92,6 +92,7 @@ from oduflow.naming import (
     parse_service_command,
     production_template_name,
     redact_url_credentials,
+    same_env_names,
 )
 from oduflow.odoo_version import major_from_image_reference
 from oduflow.output_cache import CachedOutput, CliOutputCache, OutputCache
@@ -2852,9 +2853,8 @@ def get_environment_info(env_name: str, ctx: Context | None = None) -> str:
             if publication["error"]:
                 lines.append(f"Tunnel error: {publication['error']}")
             lines.append(f"Tunnel provider: {publication['provider']}")
-        lines.append(
-            f"UI shared: {'yes' if env_name in env_share.shared_environments(team) else 'no'}"
-        )
+        shared = same_env_names(env_share.shared_environments(team), env_name)
+        lines.append(f"UI shared: {'yes' if shared else 'no'}")
     if info.get("workspace"):
         lines.append(f"Workspace: {info['workspace']}")
     for key in ("odoo", "db"):

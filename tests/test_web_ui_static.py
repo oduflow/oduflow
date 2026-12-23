@@ -3128,3 +3128,37 @@ function showToast(message, error) { notices.push([message, !!error]); }
     assert rollback[1] and "unhealthy" in rollback[0]
     assert warning[1] and "Newer version" in warning[0]
     assert not success[1]
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is not installed")
+def test_public_odoo_poll_keeps_action_error_until_retry():
+    dashboard = _DASHBOARD.read_text(encoding="utf-8")
+    source = dashboard[
+        dashboard.index("var _publicOdooBranch =") : dashboard.index(
+            "var _shareBranch ="
+        )
+    ]
+    result = _run_node(
+        source
+        + """
+const elements = {}, API = '/api';
+const document = {getElementById: id => elements[id] ||= {value: '', style: {}}};
+const setTimeout = () => null, updateEnvironmentAccess = () => {};
+const replies = [
+  {ok: false, error: 'Invalid hostname'},
+  {ok: true, result: {status: 'disabled', provider: 'ngrok'}},
+  {ok: true, result: {status: 'published', provider: 'ngrok'}}
+];
+const fetch = async () => replies.shift(), readResult = async r => r;
+(async () => {
+  _publicOdooBranch = 'main';
+  await publicOdooRequest('POST');
+  await publicOdooRequest('GET');
+  const error = elements['public-odoo-error'];
+  const message = error.style.display === 'block' && error.textContent;
+  await publicOdooRequest('POST');
+  console.log(JSON.stringify({message, cleared: error.style.display === 'none'}));
+})();
+"""
+    )
+    assert result == {"message": "Invalid hostname", "cleared": True}

@@ -72,13 +72,11 @@ def runtime(settings, monkeypatch):
         containers, "remove", lambda *args, **kwargs: events.append(("stop",))
     )
 
-    def publish(client, settings, team, record, registry, upstream):
+    def publish(client, settings, team, record, registry, upstream, domain=""):
         events.append(("publish", record["provider"], upstream))
         record["connector"] = "connector-" + record["id"]
         if record["provider"] == "ngrok":
-            return "https://" + (
-                record.get("reserved_host") or record["id"] + ".ngrok.app"
-            )
+            return "https://" + (domain or record["id"] + ".ngrok.app")
         return "https://demo.example.com"
 
     def stop(client, record, registry, **kwargs):
@@ -386,6 +384,7 @@ def test_ngrok_multiple_endpoints_use_one_agent_without_exposing_its_api(
                     record,
                     registry,
                     f"http://odoo-{name}:8069",
+                    f"{name}.ngrok.app",
                 )
                 == f"https://{name}.ngrok.app"
             )
@@ -920,7 +919,7 @@ def test_paused_ngrok_retains_assigned_domain(settings, runtime, monkeypatch):
     with pytest.raises(ConflictError, match="already assigned"):
         manager.publish(settings, runtime.team, "second", host)
 
-    def assigned(client, settings, team, record, registry, upstream):
+    def assigned(client, settings, team, record, registry, upstream, domain=""):
         record["connector"] = "unexpected"
         return result["url"]
 
@@ -1022,6 +1021,7 @@ def test_ngrok_retries_session_startup(settings, monkeypatch):
                 record,
                 registry,
                 "http://odoo:8069",
+                "demo.ngrok.app",
             )
             == "https://demo.ngrok.app"
         )
@@ -1405,10 +1405,73 @@ def test_slot_allocator_skips_tunnel_and_cleanup_names(settings, runtime):
     assert {"demo1", "demo2"} <= used
 
 
-def test_unused_tunnels_do_not_read_config(settings, runtime, tmp_path):
+def test_unreadable_config_does_not_break_unused_tunnels(settings, runtime, tmp_path):
     settings = replace(settings, toml_path=str(tmp_path / "missing.toml"))
     assert manager.status(settings, runtime.team, "feature/x")["status"] == "disabled"
     assert (
         manager.summaries(settings, runtime.team, ["feature/x"])["feature/x"]["status"]
         == "disabled"
     )
+
+
+def test_paused_address_stays_reserved_through_ngrok_token_rotation(
+    settings, runtime, monkeypatch
+):
+    first = replace(
+        settings, tunnel=TunnelSettings(provider="ngrok", ngrok_authtoken="a")
+    )
+    result = manager.publish(first, runtime.team, "feature/x")
+    hostname = result["url"].removeprefix("https://")
+    manager.pause_environment(first, runtime.team, "feature/x")
+    runtime.odoo.status = "exited"
+    rotated = replace(first, tunnel=replace(first.tunnel, ngrok_authtoken="b"))
+    manager.sweep(lambda: rotated, LockManager())
+    with pytest.raises(ConflictError):
+        manager.publish(rotated, runtime.team, "second", hostname)
+    runtime.odoo.status = "running"
+    calls = []
+
+    def endpoint(client, settings, team, record, registry, upstream, domain):
+        calls.append(domain)
+        assert set(store.reserved_hosts(settings)) == {domain or hostname}
+        return "https://replacement.ngrok.app"
+
+    monkeypatch.setattr(ngrok, "publish", endpoint)
+    manager.sweep(lambda: rotated, LockManager())
+    assert calls == ["", "replacement.ngrok.app"]
+    assert set(store.reserved_hosts(settings)) == {"replacement.ngrok.app"}
+
+
+def test_status_reads_current_provider_before_first_publication(
+    settings, runtime, tmp_path
+):
+    path = tmp_path / "oduflow.toml"
+    path.write_text(
+        '[team.1]\n[tunnel]\nprovider = "ngrok"\nngrok_authtoken = "token"\n'
+    )
+    stale = replace(settings, toml_path=str(path), tunnel=TunnelSettings())
+    assert manager.status(stale, runtime.team, "feature/x")["provider"] == "ngrok"
+    assert not store.exists(settings)
+
+
+def test_stuck_ngrok_agent_is_stopped_and_retried_with_backoff(
+    settings, runtime, monkeypatch
+):
+    settings = replace(
+        settings,
+        tunnel=TunnelSettings(provider="ngrok", ngrok_authtoken="test-ngrok-secret"),
+    )
+
+    def stuck(client, settings, team, record, registry, upstream, domain):
+        record["connector"] = "slow-agent"
+        raise ngrok.AgentStarting
+
+    monkeypatch.setattr(ngrok, "publish", stuck)
+    assert manager.publish(settings, runtime.team, "feature/x")["status"] == "starting"
+    for _ in range(2):
+        manager.sweep(lambda: settings, LockManager())
+    result = manager.status(settings, runtime.team, "feature/x")
+    assert result["status"] == "error" and "authtoken" in result["error"]
+    assert [event[0] for event in runtime.events] == ["stop"]
+    manager.sweep(lambda: settings, LockManager())
+    assert manager.status(settings, runtime.team, "feature/x") == result

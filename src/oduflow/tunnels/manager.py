@@ -142,6 +142,8 @@ def _payload(settings: Settings, record: dict[str, Any] | None) -> dict[str, Any
 
 def status(settings: Settings, team: TeamSettings, env_name: str) -> dict[str, Any]:
     if not store.exists(settings):
+        with suppress(FlowError):
+            settings = _live_settings(settings)
         return _payload(settings, None)
     settings = _live_settings(settings)
     record = store.read(settings)["publications"].get(store.key(team.team_id, env_name))
@@ -229,6 +231,7 @@ def _stop(
     delete: bool = False,
 ) -> None:
     record["url"] = None
+    record.pop("starting_attempts", None)
     record["status"] = "stopped" if record.get("desired") else "disabled"
     if record["provider"] == "ngrok":
         ngrok.stop(client, record, registry)
@@ -319,15 +322,6 @@ def _reconcile(
             record["hostname"] = ""
         if record.get("reserved_provider") != active["provider"]:
             record.pop("reserved_host", None)
-        elif active["provider"] == "ngrok":
-            fixed = record.get("hostname") or settings.tunnel.ngrok_domain
-            if fixed:
-                if fixed != record.get("reserved_host"):
-                    record.pop("reserved_host", None)
-            elif record.get("assigned_account") != containers.fingerprint(
-                active["ngrok_authtoken"]
-            ):
-                record.pop("reserved_host", None)
         # Reserve the hostname before adopting the new config. Otherwise two
         # publications switching to the same fixed domain could both claim it.
         record["status"] = "starting"
@@ -379,22 +373,25 @@ def _reconcile(
     try:
         if settings.tunnel.provider == "ngrok":
             configured = record.get("hostname") or settings.tunnel.ngrok_domain
-            host = configured or record.get("reserved_host")
+            # A rotated token may still own the same domain. Keep its
+            # reservation until a successful probe can replace it atomically.
+            token_hash = containers.fingerprint(settings.tunnel.ngrok_authtoken)
+            host = configured
+            if not host and record.get("discovery_token_hash") == token_hash:
+                host = record.get("reserved_host", "")
             if not host:
                 # Learn the account-assigned URL without forwarding any traffic
                 # to Odoo. The next call replaces this loopback-only upstream
                 # with the real one under the explicitly reserved hostname.
                 probe = ngrok.publish(
-                    client, settings, team, record, registry, "http://127.0.0.1:1"
+                    client, settings, team, record, registry, "http://127.0.0.1:1", ""
                 )
                 host = validate_domain(urlsplit(probe).hostname or "")
-            record["assigned_account"] = (
-                None
-                if configured
-                else containers.fingerprint(settings.tunnel.ngrok_authtoken)
-            )
             _reserve_host(client, settings, team, record, registry, host)
-            url = ngrok.publish(client, settings, team, record, registry, upstream)
+            record["discovery_token_hash"] = None if configured else token_hash
+            url = ngrok.publish(
+                client, settings, team, record, registry, upstream, host
+            )
             if validate_domain(urlsplit(url).hostname or "") != host:
                 raise ConflictError(
                     "ngrok returned a different hostname than requested."
@@ -411,14 +408,21 @@ def _reconcile(
                 )
             url = cloudflare.publish(client, settings, team, record, registry, upstream)
     except ngrok.AgentStarting:
-        # Keep a slow session alive for the next sweep. No endpoint was
-        # accepted and all ownership failures still take the teardown path.
+        # Give a cold agent two more sweeps to connect. A stuck session
+        # then follows the normal error and retry path.
+        record["starting_attempts"] = record.get("starting_attempts", 0) + 1
+        if record["starting_attempts"] >= 3:
+            _stop(client, record, registry)
+            raise FlowError(
+                "ngrok did not become ready. Check the authtoken and outbound connection."
+            ) from None
         record.update(url=None, status="starting", retry_at=0)
         return
     except Exception:
         if record.get("connector"):
             _stop(client, record, registry)
         raise
+    record.pop("starting_attempts", None)
     record.update(
         url=url, status="published" if url else "starting", failures=0, retry_at=0
     )
