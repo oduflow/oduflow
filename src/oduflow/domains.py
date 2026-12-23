@@ -185,12 +185,14 @@ def build_name_index(
                     tuple(d.lower().rstrip(".") for d in domains if d),
                 )
             )
-    return NameIndex(
-        productions=tuple(productions),
-        live=_live_host_rules(
-            settings, own_team=own_team, exclude_env=exclude_env, client=client
-        ),
+    live = _live_host_rules(
+        settings, own_team=own_team, exclude_env=exclude_env, client=client
     )
+    from oduflow.tunnels.store import reserved_hosts
+
+    for host, owner in reserved_hosts(settings).items():
+        live.setdefault(host, owner)
+    return NameIndex(productions=tuple(productions), live=live)
 
 
 def find_owner(
@@ -239,7 +241,7 @@ def find_owner(
     owner = index.live.get(fqdn)
     if owner:
         team_id, kind, resource = owner
-        excluded = exclude_env if kind == "environment" else exclude_service
+        excluded = {"environment": exclude_env, "service": exclude_service}.get(kind)
         if not (team_id == own_team and resource == excluded):
             return f"{kind} '{resource}' (team '{team_id}')"
     return ""

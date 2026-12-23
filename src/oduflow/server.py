@@ -48,6 +48,7 @@ from oduflow import (
     production_registry,
     quotas,
     reaper,
+    scoped_access,
     secret_store,
 )
 from oduflow import settings as settings_module
@@ -91,6 +92,7 @@ from oduflow.naming import (
     parse_service_command,
     production_template_name,
     redact_url_credentials,
+    same_env_names,
 )
 from oduflow.odoo_version import major_from_image_reference
 from oduflow.output_cache import CachedOutput, CliOutputCache, OutputCache
@@ -2769,6 +2771,10 @@ def get_environment_info(env_name: str, ctx: Context | None = None) -> str:
 
     Returns database name, URL, repository, image, template, extra addons,
     workspace path, container status, and CPU/RAM stats.
+    With full team access, also returns the saved public Odoo publication
+    status, provider, URL (only when published), errors, and whether Share UI
+    is enabled. Share keys are never returned. Use this tool to check a
+    starting publication; publication status is not a live reachability check.
 
     Fails with a not-found error if the environment does not exist.
 
@@ -2822,6 +2828,33 @@ def get_environment_info(env_name: str, ctx: Context | None = None) -> str:
         lines.append(f"Extra addons: {addons}")
     if info.get("env_vars"):
         lines.append(f"Env vars: {_env_pairs(info['env_vars'])}")
+    # Publication metadata remains operator-only, as in the dashboard API.
+    if (
+        not scoped_access.scoped_env_from_request()
+        and not scoped_access.env_from_access_token()
+    ):
+        from oduflow.tunnels.manager import status as publication_status
+
+        try:
+            publication = publication_status(settings, team, env_name)
+        except FlowError as exc:
+            # Optional publication metadata must not hide the environment's
+            # ordinary diagnostics when its registry cannot be read.
+            lines.extend(["Public Odoo: unknown", f"Tunnel error: {exc}"])
+        else:
+            lines.append(f"Public Odoo: {publication['status']}")
+            lines.append(
+                f"Publication enabled: {'yes' if publication['enabled'] else 'no'}"
+            )
+            if publication["url"]:
+                lines.append(f"Public URL: {publication['url']}")
+            if publication["hostname"]:
+                lines.append(f"Public hostname: {publication['hostname']}")
+            if publication["error"]:
+                lines.append(f"Tunnel error: {publication['error']}")
+            lines.append(f"Tunnel provider: {publication['provider']}")
+        shared = same_env_names(env_share.shared_environments(team), env_name)
+        lines.append(f"UI shared: {'yes' if shared else 'no'}")
     if info.get("workspace"):
         lines.append(f"Workspace: {info['workspace']}")
     for key in ("odoo", "db"):
@@ -2884,6 +2917,41 @@ def start_environment(
                 "Warning: Odoo did not become ready within 120 seconds. Check logs with get_environment_logs."
             )
     return "\n".join(lines)
+
+
+@mcp.tool()
+@handle_errors
+@with_env_lock
+def publish_environment(
+    env_name: str, hostname: str = "", ctx: Context | None = None
+) -> str:
+    """Publish this Odoo environment over HTTPS using the configured tunnel provider.
+
+    This publishes Odoo, with its existing login and permissions. It does not
+    grant dashboard access. hostname is optional; Quick Tunnel assigns its own.
+    The first publication may restart Odoo to enable proxy mode. Use
+    get_environment_info to check a starting publication. Automatic retry
+    and restoration run while the Oduflow server is running.
+    """
+    from oduflow.tunnels.manager import publish
+
+    _reject_prod_env(env_name)
+    return json.dumps(
+        publish(_get_settings(), _resolve_team(ctx), env_name, hostname), indent=2
+    )
+
+
+@mcp.tool()
+@handle_errors
+@with_env_lock
+def unpublish_environment(env_name: str, ctx: Context | None = None) -> str:
+    """Revoke this environment's public Odoo tunnel and remove its owned routes."""
+    from oduflow.tunnels.manager import unpublish
+
+    _reject_prod_env(env_name)
+    return json.dumps(
+        unpublish(_get_settings(), _resolve_team(ctx), env_name), indent=2
+    )
 
 
 @mcp.tool()
@@ -9573,6 +9641,7 @@ def _warn_local_path_security(settings: Settings) -> None:
 def _start_stdio() -> None:
     """Start the MCP server (stdio transport)."""
     import asyncio
+    import signal
 
     from oduflow.backup_scheduler import start_backup_scheduler
 
@@ -9584,16 +9653,36 @@ def _start_stdio() -> None:
     from oduflow.wal_monitor import start_monitor
 
     start_monitor(_get_settings)
+    from oduflow.tunnels.manager import Worker as TunnelWorker
+
+    tunnel_worker = TunnelWorker(_get_settings, _locks)
+    tunnel_worker.start()
     global _serving_stdio_mcp
     # Only requests of this server check Traefik before publishing routes:
     # unlike HTTP startup, stdio startup kept the proxy it found.
     _serving_stdio_mcp = True
+
+    def terminate(signum: int, frame: object) -> None:
+        # FastMCP can be blocked on stdin in an executor thread. Waiting for
+        # asyncio.run to join it would require the parent to close its pipe.
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        try:
+            tunnel_worker.stop()
+        finally:
+            os._exit(128 + signum)
+
+    previous = signal.signal(signal.SIGTERM, terminate)
     try:
         asyncio.run(mcp.run_stdio_async())
     except KeyboardInterrupt:
         logger.info("Shutting down.")
     finally:
+        # A client may escalate from EOF to SIGTERM during teardown. Let
+        # the first pass finish instead of re-entering stop and exiting early.
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
         _serving_stdio_mcp = False
+        tunnel_worker.stop()
+        signal.signal(signal.SIGTERM, previous)
 
 
 def _traefik_forwarded_allow_ips(settings: Settings) -> list[str]:
@@ -9768,7 +9857,7 @@ def _start_http() -> None:
     # StreamableHTTP streams (SSE GET/keep-alive) that never close on their own,
     # so without a cap uvicorn waits indefinitely on SIGTERM and systemd escalates
     # to SIGKILL after TimeoutStopSec (~90s). Force-close lingering connections
-    # after 10s so a stop/restart completes cleanly instead of being killed.
+    # after 5s to leave time for lifespan teardown within Docker's 10s grace.
     # Server/Config instead of uvicorn.run() so the console's restart can stop
     # the server gracefully without a signal (uvicorn re-raises captured
     # signals after shutdown, which would kill the process before re-exec).
@@ -9777,7 +9866,7 @@ def _start_http() -> None:
         host=host,
         port=port,
         ws="websockets-sansio",
-        timeout_graceful_shutdown=10,
+        timeout_graceful_shutdown=5,
         proxy_headers=True,
         forwarded_allow_ips=forwarded_allow_ips,
         # Follow --log-level, so its access log is quieted along with ours.
@@ -9786,6 +9875,11 @@ def _start_http() -> None:
     server = uvicorn.Server(config)
     global _uvicorn_server
     _uvicorn_server = server
+    from oduflow.tunnels.manager import Worker as TunnelWorker
+
+    # Uvicorn re-raises SIGTERM before server.run() returns. Stop connectors
+    # inside the existing FastMCP lifespan, while shutdown is still graceful.
+    TunnelWorker(_get_settings, _locks).install(app)
     server.run()
     if _restart_requested.is_set():
         _reexec()
