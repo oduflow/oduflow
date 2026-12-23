@@ -20,6 +20,7 @@ import pytest
 import docker
 from oduflow import config_schema, health
 from oduflow import settings as settings_mod
+from oduflow.docker_ops import client as docker_client
 from oduflow.docker_ops import system_ops
 from oduflow.errors import ConfigError
 from oduflow.settings import Settings, TeamSettings
@@ -353,7 +354,7 @@ class TestSelfMountCheck:
         monkeypatch.setenv("HOSTNAME", "abc123")
         with (
             patch("oduflow.self_update.in_container", return_value=True),
-            patch.object(health, "_own_container_id", return_value=""),
+            patch.object(docker_client, "_own_container_id", return_value=""),
         ):
             yield
 
@@ -449,6 +450,62 @@ class TestSelfMountCheck:
         assert result["status"] == "warn"
         assert "data_dir" in result["detail"] and "etc_dir" in result["detail"]
 
+    @pytest.mark.parametrize("mounted", ["none", "data_only"])
+    def test_diagnostics_still_warn_where_routing_refuses_the_hostname(
+        self, settings, mounted
+    ):
+        # The hostname-only match is too weak to route traffic to, but the
+        # mount check must still name the container's missing mounts.
+        mounts = [] if mounted == "none" else [_same_path_bind(settings.base_data_dir)]
+        client = _self_client(mounts)
+        result = health._check_self_mounts(client, settings)
+        assert result["status"] == "warn"
+        assert "etc_dir" in result["detail"]
+        assert ("data_dir" in result["detail"]) == (mounted == "none")
+        assert (
+            docker_client.find_own_container_for_routing(
+                client, mount_paths=(settings.base_data_dir, settings.etc_dir)
+            )
+            is None
+        )
+
+    @pytest.mark.parametrize("weakness", ["other_hostname", "twin_mounts"])
+    def test_diagnostics_accept_a_hostname_match_that_routing_refuses(
+        self, settings, monkeypatch, weakness
+    ):
+        # Diagnostic discovery stays permissive. Routing refuses the same
+        # container when its reported hostname differs or when another running
+        # container mounts the same directories.
+        monkeypatch.setattr(docker_client.socket, "gethostname", lambda: "abc123")
+        mounts = [
+            _same_path_bind(settings.base_data_dir),
+            _same_path_bind(settings.etc_dir),
+        ]
+        client = _self_client(mounts)
+        me = client.containers.get("abc123")
+        me.id = "a" * 64
+        me.status = "running"
+        me.attrs["Config"] = {
+            "Hostname": "other" if weakness == "other_hostname" else "abc123"
+        }
+        twin = MagicMock(id="c" * 64)
+        twin.attrs = {"Mounts": mounts if weakness == "twin_mounts" else []}
+        client.containers.list.return_value = [me, twin]
+        routing = (settings.base_data_dir, settings.etc_dir)
+
+        assert health._check_self_mounts(client, settings)["status"] == "ok"
+        assert (
+            docker_client.find_own_container_for_routing(client, mount_paths=routing)
+            is None
+        )
+        # Control: without the weakness, routing accepts the same container.
+        me.attrs["Config"]["Hostname"] = "abc123"
+        twin.attrs["Mounts"] = []
+        assert (
+            docker_client.find_own_container_for_routing(client, mount_paths=routing)
+            is me
+        )
+
     def test_identifies_itself_by_container_id_when_the_hostname_does_not(
         self, settings, monkeypatch
     ):
@@ -465,7 +522,7 @@ class TestSelfMountCheck:
             ],
             hostname=cid,
         )
-        with patch.object(health, "_own_container_id", return_value=cid):
+        with patch.object(docker_client, "_own_container_id", return_value=cid):
             assert health._check_self_mounts(client, settings)["status"] == "ok"
 
     def test_off_when_own_container_is_not_found(self, settings):
@@ -473,6 +530,45 @@ class TestSelfMountCheck:
         result = health._check_self_mounts(client, settings)
         assert result["status"] == "off"
         assert "not verified" in result["detail"]
+
+    @pytest.mark.parametrize("both_mount_paths", [False, True])
+    def test_identifies_member_when_mountinfo_names_the_namespace_owner(
+        self, settings, both_mount_paths
+    ):
+        owner_id = "a" * 64
+        member_id = "b" * 64
+        owner = MagicMock(id=owner_id, short_id=owner_id[:12])
+        owner.name = "project-sidecar-1"
+        owner.attrs = {"Mounts": None}
+        member = MagicMock(id=member_id)
+        member.attrs = {
+            "HostConfig": {"NetworkMode": f"container:{owner_id}"},
+            "Mounts": [
+                _same_path_bind(settings.base_data_dir),
+                _same_path_bind(settings.etc_dir),
+            ],
+        }
+        if both_mount_paths:
+            owner.attrs["Mounts"] = member.attrs["Mounts"]
+        unrelated = MagicMock(id="c" * 64)
+        unrelated.attrs = {
+            "HostConfig": member.attrs["HostConfig"],
+            "Mounts": [_same_path_bind(settings.etc_dir)],
+        }
+        client = MagicMock()
+        client.containers.get.side_effect = {
+            owner_id: owner,
+            member_id: member,
+        }.__getitem__
+        client.containers.list.return_value = [owner, unrelated, member]
+        with patch.object(docker_client, "_own_container_id", return_value=owner_id):
+            result = health._check_self_mounts(client, settings)
+        if both_mount_paths:
+            assert result["status"] == "off"
+            client.containers.get.assert_called_once_with(owner_id)
+        else:
+            assert result["status"] == "ok"
+            client.containers.get.assert_called_with(member_id)
 
     def test_off_when_inspecting_own_container_raises(self, settings):
         client = MagicMock()
@@ -544,15 +640,16 @@ class TestSelfMountCheck:
             patch.object(
                 server.system_ops,
                 "init_system",
-                side_effect=lambda s: order.append("init"),
-            ),
+                side_effect=lambda s, **kwargs: order.append("init"),
+            ) as init,
             patch("oduflow.backup_ops.register_pre_update_hook"),
             patch.object(server.git_ops, "ensure_ssh_key", return_value=False),
             patch.object(server, "_managed_bundled_files", return_value=[]),
             patch.object(server.env_ops, "reconcile_overlay_mounts", return_value=[]),
             patch("oduflow.telemetry.record_startup", return_value="id"),
         ):
-            server._ensure_initialized(settings)
+            server._ensure_initialized(settings, serving_http=False)
+        init.assert_called_once_with(settings, serving_http=False)
         assert order == ["check", "init"]
 
     def test_collect_health_reports_but_does_not_degrade(self, settings):
@@ -606,7 +703,179 @@ def test_container_id_is_read_from_mountinfo(tmp_path, monkeypatch):
         raise OSError("no such file")
 
     monkeypatch.setattr("builtins.open", _open)
-    assert health._own_container_id() == cid
+    assert docker_client._own_container_id() == cid
+
+
+OWN = "b" * 64
+FOREIGN = "f" * 64
+
+
+def _row(root, mount_point, mount_id=7, source="/dev/sda1"):
+    return f"{mount_id} 1 8:1 {root} {mount_point} rw,relatime - ext4 {source} rw"
+
+
+def _runtime_rows(cid, prefix="/var/lib/docker"):
+    return [
+        _row(f"{prefix}/containers/{cid}/{name}", f"/etc/{name}", mount_id=10 + i)
+        for i, name in enumerate(("resolv.conf", "hostname", "hosts"))
+    ]
+
+
+@pytest.fixture
+def procfs(monkeypatch):
+    """Serve /proc/self/{mountinfo,cgroup} from the given texts; None = absent."""
+    files: dict[str, str | None] = {"mountinfo": None, "cgroup": None}
+    real_open = open
+
+    def _open(path, *a, **kw):
+        for name, text in files.items():
+            if path == f"/proc/self/{name}":
+                if text is None:
+                    raise OSError("no such file")
+                import io
+
+                return io.StringIO(text)
+        return real_open(path, *a, **kw)
+
+    monkeypatch.setattr("builtins.open", _open)
+    return files
+
+
+class TestMountinfoEvidence:
+    """Only the runtime's own /etc bind mounts name this container."""
+
+    @pytest.mark.parametrize("foreign_first", [True, False])
+    def test_foreign_binds_are_ignored_in_either_order(self, procfs, foreign_first):
+        foreign = [
+            # Another container's log and config directories bound in.
+            _row(f"/var/lib/docker/containers/{FOREIGN}", "/var/log/foreign"),
+            _row(
+                f"/var/lib/docker/containers/{FOREIGN}/{FOREIGN}-json.log",
+                "/logs/app.log",
+            ),
+            _row(f"/var/lib/docker/containers/{FOREIGN}/hosts", "/data/hosts"),
+        ]
+        own = _runtime_rows(OWN)
+        rows = foreign + own if foreign_first else own + foreign
+        procfs["mountinfo"] = "\n".join(rows) + "\n"
+        assert docker_client._own_container_id() == OWN
+
+    def test_data_root_on_its_own_filesystem(self, procfs):
+        procfs["mountinfo"] = "\n".join(_runtime_rows(OWN, prefix="")) + "\n"
+        assert docker_client._own_container_id() == OWN
+
+    @pytest.mark.parametrize(
+        "row",
+        [
+            # Mount point of another file.
+            _row(f"/var/lib/docker/containers/{FOREIGN}/hosts", "/etc/hostname"),
+            # Not directly under /etc.
+            _row(f"/var/lib/docker/containers/{FOREIGN}/hosts", "/srv/etc/hosts"),
+            # Another file of the container directory.
+            _row(f"/var/lib/docker/containers/{FOREIGN}/config.v2.json", "/etc/hosts"),
+            # Short or upper-case IDs are not Docker container directories.
+            _row(f"/var/lib/docker/containers/{'f' * 12}/hosts", "/etc/hosts"),
+            _row(f"/var/lib/docker/containers/{'F' * 64}/hosts", "/etc/hosts"),
+            # The ID only in the mount source or in the mount point.
+            _row("/", "/etc/hosts", source=f"/containers/{FOREIGN}/hosts"),
+            _row("/hosts", f"/containers/{FOREIGN}/hosts"),
+            # A path that merely continues past the file name.
+            _row(f"/var/lib/docker/containers/{FOREIGN}/hosts/x", "/etc/hosts"),
+        ],
+    )
+    def test_misleading_rows_are_not_evidence(self, procfs, row):
+        procfs["mountinfo"] = "\n".join([row, *_runtime_rows(OWN)]) + "\n"
+        assert docker_client._own_container_id() == OWN
+        procfs["mountinfo"] = row + "\n"
+        assert docker_client._own_container_id() == ""
+
+    def test_conflicting_runtime_mounts_raise_instead_of_falling_back(self, procfs):
+        procfs["mountinfo"] = (
+            "\n".join(
+                [
+                    *_runtime_rows(OWN),
+                    _row(f"/var/lib/docker/containers/{FOREIGN}/hosts", "/etc/hosts"),
+                ]
+            )
+            + "\n"
+        )
+        procfs["cgroup"] = f"12:pids:/docker/{OWN}\n"
+        with pytest.raises(docker_client.ConflictingContainerIdError):
+            docker_client._own_container_id()
+
+    def test_missing_procfs_is_absent_evidence(self, procfs):
+        assert docker_client._own_container_id() == ""
+
+    @pytest.mark.parametrize("mountinfo", [None, _row("/", "/") + "\n"])
+    def test_cgroup_v1_fallback_when_mountinfo_names_nobody(self, procfs, mountinfo):
+        procfs["mountinfo"] = mountinfo
+        procfs["cgroup"] = f"12:pids:/docker/{OWN}\n"
+        assert docker_client._own_container_id() == OWN
+
+
+class TestRoutingOnConflictingMountinfo:
+    """Conflicting /proc evidence selects no container, however plausible."""
+
+    def _two_containers(self, settings, monkeypatch):
+        mounts = [
+            _same_path_bind(settings.base_data_dir),
+            _same_path_bind(settings.etc_dir),
+        ]
+        own = MagicMock(id=OWN, status="running")
+        own.name = "oduflow"
+        own.attrs = {"Mounts": mounts, "Config": {"Hostname": "oduflow"}}
+        foreign = MagicMock(id=FOREIGN, status="running")
+        foreign.name = "foreign"
+        foreign.attrs = {"Mounts": [], "Config": {"Hostname": "foreign"}}
+        by_name = {OWN: own, FOREIGN: foreign, "oduflow": own}
+        client = MagicMock()
+
+        def _get(name):
+            try:
+                return by_name[name]
+            except KeyError:
+                raise docker.errors.NotFound(name) from None
+
+        client.containers.get.side_effect = _get
+        client.containers.list.return_value = [own, foreign]
+        # A hostname that would pass the strict fallback on its own.
+        monkeypatch.setenv("HOSTNAME", "oduflow")
+        monkeypatch.setattr(docker_client.socket, "gethostname", lambda: "oduflow")
+        return client, own
+
+    @pytest.mark.parametrize("foreign_first", [True, False])
+    def test_conflicting_pairs_route_nowhere_even_with_a_plausible_hostname(
+        self, settings, procfs, monkeypatch, foreign_first
+    ):
+        client, own = self._two_containers(settings, monkeypatch)
+        rows = [*_runtime_rows(OWN), *_runtime_rows(FOREIGN)]
+        procfs["mountinfo"] = "\n".join(rows[::-1] if foreign_first else rows)
+        paths = (settings.base_data_dir, settings.etc_dir)
+
+        assert (
+            docker_client.find_own_container_for_routing(client, mount_paths=paths)
+            is None
+        )
+        client.containers.get.assert_not_called()
+        # Diagnostics treat the conflict as absent and still find the mounts.
+        assert docker_client.find_own_container(client, mount_paths=paths) is own
+
+    def test_consistent_metadata_selects_the_container(
+        self, settings, procfs, monkeypatch
+    ):
+        client, own = self._two_containers(settings, monkeypatch)
+        procfs["mountinfo"] = "\n".join(
+            [
+                _row(f"/var/lib/docker/containers/{FOREIGN}", "/var/log/foreign"),
+                *_runtime_rows(OWN),
+            ]
+        )
+        assert (
+            docker_client.find_own_container_for_routing(
+                client, mount_paths=(settings.base_data_dir, settings.etc_dir)
+            )
+            is own
+        )
 
 
 def test_dashboard_renders_the_mounts_chip():
@@ -618,4 +887,4 @@ def test_dashboard_renders_the_mounts_chip():
 @pytest.mark.skipif(sys.platform != "linux", reason="shape of /proc is Linux-only")
 def test_own_container_id_does_not_raise_outside_a_container():
     # Either "" or a real ID; the point is it never raises.
-    assert isinstance(health._own_container_id(), str)
+    assert isinstance(docker_client._own_container_id(), str)

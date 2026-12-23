@@ -33,7 +33,7 @@ $nrconf{override_rc}{qr(^oduflow\\.service$)} = 0;
 UNIT_TEMPLATE = """\
 [Unit]
 Description=Oduflow MCP Server
-After=docker.service containerd.service network-online.target
+After=docker.service containerd.service network-online.target ufw.service
 Requires=docker.service
 Wants=network-online.target
 # Never give up on restarting: a host that upgrades Docker underneath Oduflow

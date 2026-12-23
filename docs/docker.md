@@ -50,7 +50,7 @@ docker build -t oduflow .
 
 ## Run
 
-### Minimal example
+### Minimal example (port routing)
 
 ```bash
 docker run -d \
@@ -62,7 +62,7 @@ docker run -d \
   oduflow
 ```
 
-### Full example with all typical options
+### Full example with all typical options (port routing)
 
 ```bash
 docker run -d \
@@ -101,7 +101,7 @@ docker network connect oduflow-net oduflow
 
 Alternatively, start with `--network oduflow-net` if the network already exists.
 
-Shared infrastructure (Docker network, PostgreSQL, team directories) is initialized automatically on startup — no separate init step needed.
+Shared infrastructure (Docker network, PostgreSQL, team directories) is initialized automatically on startup — no separate init step needed. In Traefik mode Oduflow also connects its own container to the shared network if needed.
 
 Oduflow also reconciles the active PostgreSQL `pg_hba.conf` with the actual
 subnets reported by Docker IPAM for `oduflow-net` and every per-team network.
@@ -154,6 +154,9 @@ See [Installation — Configuration Reference](installation.md#configuration-ref
 
 ## Docker Compose
 
+This example uses the default `[routing] mode = "port"`. The published port
+serves the dashboard and MCP directly.
+
 ```yaml
 services:
   oduflow:
@@ -177,6 +180,78 @@ networks:
 ```
 
 After `docker compose up -d`, Oduflow initializes shared infrastructure automatically.
+
+### Traefik mode
+
+Set `[routing] mode = "traefik"` and configure the team hostname as described
+in [Traefik routing](traefik.md#setup). Use the same Compose file with the
+`ports` section removed from the Oduflow service. Traefik publishes the
+public entrypoints and reaches the Oduflow container by its Docker DNS name
+on `oduflow-net`. Leave the service attached to this network.
+
+A container started with `docker run` without `oduflow-net` is connected to
+the network on startup. Before Oduflow writes the route, a fresh inspect must
+show the container on that network's ID with a complete endpoint. Otherwise
+startup fails and leaves the previous route file unchanged. Oduflow records a
+connection it made itself in `<config-dir>/.oduflow-traefik-endpoint.json`,
+but only when the network has both `oduflow.managed=true` and
+`oduflow.system=true` labels. When `oduflow destroy` runs in that container,
+for example through `docker exec`, it disconnects only that recorded endpoint
+before it removes the network. Compose attachments and connections made by
+hand stay in place.
+
+The record names the network, container and endpoint IDs. Destroy releases
+the endpoint only while all three still match. If the endpoint ID changes,
+destroy leaves the container connected. This happens when the operator
+disconnects and reconnects the container. Docker can also assign a new
+endpoint ID when a bridge-attached container stops and starts. Destroy then
+logs `the endpoint is not the one Oduflow created`, warns that it could not
+remove `oduflow-net`, keeps the record and omits the network from its
+`removed` list. Oduflow cannot tell these cases apart, and it never adopts an
+endpoint it did not create.
+
+To clean up deliberately after such a destroy:
+
+1. Run `docker network inspect oduflow-net` and list every container that is
+   still attached. Make sure no other Oduflow installation, Compose project
+   or service of yours still uses the network.
+2. Compare `docker inspect --format '{{json .NetworkSettings.Networks}}'
+   <container>` with the record. Disconnect a container only after you
+   confirm that it is a leftover Oduflow attachment: `docker network
+   disconnect oduflow-net <container>`. Do not use `--force`.
+3. Remove the network once nothing uses it: `docker network rm oduflow-net`.
+   Then delete `<config-dir>/.oduflow-traefik-endpoint.json`.
+
+Oduflow connects its own container only when it can identify it reliably. The
+container ID that the runtime exposes in `/proc` is enough. A hostname is
+accepted only when every condition holds:
+
+- `$HOSTNAME` matches the process hostname.
+- The container found by that name reports the same hostname.
+- The most specific mount over both the data and the configuration directory
+  is a host bind from the same path.
+- No other running container mounts those directories.
+
+Otherwise Oduflow logs a warning, connects nothing and routes through
+`host.docker.internal`. Traefik then reaches Oduflow through the Docker
+host. Make the backend port reachable at Docker's host-gateway address from
+the `oduflow-net` bridge, and allow that path in the host firewall. A port
+published on all addresses is also reachable from outside; see the note on
+published ports and UFW below.
+
+With host networking or a shared namespace configured through
+`network_mode: service:<name>`, Traefik reaches the backend through
+`host.docker.internal`. Make the backend port reachable through that host
+address. In a shared namespace, port bindings belong to the service that
+owns the namespace.
+
+On an existing Compose installation, apply the edited file with
+`docker compose up -d` to recreate the Oduflow container and remove the old
+binding. For `docker run`, recreate the container with its original mounts
+and restart policy, omitting `-p 8000:8000`. Docker handles published ports
+before UFW's host INPUT rules, so an old publish on all addresses can still
+make the backend reachable directly. See
+[Docker packet filtering and UFW](https://docs.docker.com/engine/network/packet-filtering-firewalls/#docker-and-ufw).
 
 ### Credentials from environment variables
 

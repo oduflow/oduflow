@@ -974,6 +974,21 @@ def _service_kwargs(
     }
 
 
+def check_routing_prerequisites(settings: Settings, manifest: StackManifest) -> None:
+    """Refuse a standalone Stack apply that Traefik cannot route, changing nothing.
+
+    Environments, productions and services get Traefik labels built from the
+    current settings. A standalone run may have kept a Traefik container that
+    belongs to the HTTP server and predates those settings. Call this before
+    :func:`apply_stack`, which builds images before taking any lock.
+    Manifests with only repositories, volumes, databases or files pass.
+    """
+    spec = manifest.spec
+    if spec.environment is None and spec.production is None and not spec.services:
+        return
+    system_ops.check_traefik_for_stack(settings)
+
+
 def apply_stack(
     settings: Settings,
     team: TeamSettings,

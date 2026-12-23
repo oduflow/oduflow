@@ -1256,3 +1256,104 @@ def test_strict_same_branch_rename_does_not_change_identity_or_mounts(
     assert not result.get("renamed_from")
     assert len(state.containers) == 1
     relocate.assert_not_called()
+
+
+@pytest.fixture
+def traefik_mismatch(monkeypatch):
+    """A stdio MCP request whose live Traefik proxy lacks the TLS entrypoint.
+
+    Clearing the returned list repairs the proxy for the next check.
+    """
+    from oduflow.docker_ops import system_ops
+
+    problems = ["it has no websecure entrypoint on :443"]
+    token = system_ops.MCP_ROUTING_GUARD.set(True)
+    monkeypatch.setattr(
+        system_ops, "_traefik_stack_mismatches", lambda client, s: list(problems)
+    )
+    monkeypatch.setattr(system_ops, "get_client", MagicMock)
+    try:
+        yield problems
+    finally:
+        system_ops.MCP_ROUTING_GUARD.reset(token)
+
+
+def _traefik_switch(state, **kwargs):
+    from dataclasses import replace
+
+    settings = replace(state.settings, routing_mode="traefik")
+    return env_ops.switch_environment_branch(
+        settings, state.team, "dev1", "feature/new", **kwargs
+    )
+
+
+@pytest.mark.parametrize("change", ["branch", "extra_addons", "rename"])
+def test_stdio_switch_refuses_a_recreate_before_fetching(
+    rename_switch, monkeypatch, traefik_mismatch, change
+):
+    state = rename_switch
+    kwargs = {}
+    if change == "branch":
+        state.current.labels["oduflow.git_branch"] = "feature/old"
+    elif change == "extra_addons":
+        kwargs["extra_addons"] = {"custom": "next"}
+    else:
+        kwargs["new_name"] = "dev2"
+    fetch = MagicMock()
+    pull = MagicMock()
+    monkeypatch.setattr(git_ops, "fetch_branch", fetch)
+    monkeypatch.setattr(git_ops, "pull_repo", pull)
+
+    with pytest.raises(PrerequisiteNotMetError, match="switch_branch was refused"):
+        _traefik_switch(state, **kwargs)
+
+    fetch.assert_not_called()
+    pull.assert_not_called()
+    assert len(state.containers) == 1
+    state.client.containers.run.assert_not_called()
+    assert not env_ops._apply_marker(state.team, "dev1").exists()
+
+
+def test_stdio_pull_refuses_an_extra_mount_switch_and_retries_the_diff(
+    dependency_switch, monkeypatch, traefik_mismatch
+):
+    state = dependency_switch
+    state.current.labels["oduflow.git_branch"] = "feature/new"
+    state.target_extra = state.new_extra
+    state.files = ["README.md"]
+
+    with pytest.raises(
+        PrerequisiteNotMetError,
+        match="pull_and_apply pulled the code but did not recreate",
+    ):
+        _traefik_switch(state)
+
+    assert len(state.containers) == 1
+    state.client.containers.run.assert_not_called()
+    state.current.stop.assert_not_called()
+    state.current.remove.assert_not_called()
+    # The pulled code's base is kept for the retry.
+    assert env_ops._pending_apply(state.team, "dev1")["head"] == "old"
+
+    # Retry once Traefik matches: the checkout no longer moves, but the
+    # recorded base still yields the same diff.
+    traefik_mismatch.clear()
+    monkeypatch.setattr(git_ops, "pull_repo", lambda *a, **kw: ("target", []))
+    diff = MagicMock(return_value=["README.md"])
+    monkeypatch.setattr(git_ops, "diff_names", diff)
+    result = _traefik_switch(state)
+
+    diff.assert_called_once_with(str(state.repo), "old")
+    assert len(state.containers) == 2
+    assert state.current.packages == ["main-shared", "extra-new"]
+    assert "README.md" in result["changed_files"]
+
+
+def test_stdio_in_place_pull_stays_available(dependency_switch, traefik_mismatch):
+    state = dependency_switch
+    state.current.labels["oduflow.git_branch"] = "feature/new"
+
+    result = _traefik_switch(state)
+
+    assert result["branch_switched"] is False
+    assert len(state.containers) == 1

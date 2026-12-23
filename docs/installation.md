@@ -767,9 +767,12 @@ This will:
 3. Run `systemctl daemon-reload`
 4. Enable the service for auto-start on boot
 
-The unit is ordered after `docker.service` and `containerd.service`, restarts
-always, and has no start-rate limit, so a host that upgrades Docker underneath
-Oduflow cannot leave the service parked in `failed`.
+The unit is ordered after `docker.service`, `containerd.service` and
+`ufw.service` when UFW is enabled. In Traefik mode, Oduflow restores the
+[backend firewall rules](security.md#traefik-backend-and-the-host-firewall)
+when the service starts. The unit restarts always and has no start-rate limit,
+so a host that upgrades Docker underneath Oduflow cannot leave the service
+parked in `failed`.
 
 The needrestart snippet excludes `oduflow.service` from needrestart's automatic
 restarts. Oduflow drives the Docker daemon; when `unattended-upgrades` restarts
@@ -782,9 +785,13 @@ manual restart instead:
 systemctl restart oduflow
 ```
 
-Already installed the service with an older Oduflow? Re-run
-`oduflow systemd-install` to refresh the unit and add the needrestart override,
-then `systemctl daemon-reload && systemctl restart oduflow`.
+**Upgrading an existing service.** Package upgrades leave the installed unit
+in place. To pick up the UFW startup ordering and needrestart override, save
+any local edits to the unit, then run `oduflow systemd-install` as root. This
+rewrites the unit and reloads systemd. Reapply local changes as appropriate
+and run `systemctl restart oduflow`. Check for a
+[legacy bridge rule](security.md#traefik-backend-and-the-host-firewall)
+if you upgraded without rebooting.
 
 ### Manage the service
 

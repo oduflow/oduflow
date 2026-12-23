@@ -64,12 +64,15 @@ from oduflow.docker_ops.system_ops import (
     _own_public_schema,
     _resolve_conf,
     _resolve_instance_conf,
+    check_traefik_for_mcp,
     database_uses_vector,
     drop_signaling_sequences,
     enable_vector_in_empty_database,
     ensure_prod_infra,
     ensure_team_network,
     explain_dump_failure,
+    mcp_routing_problems,
+    mcp_routing_refusal,
     provision_scoped_role,
     reassign_db_ownership,
     require_postgres_for_odoo,
@@ -3212,6 +3215,7 @@ def restart_production(
     if _has_routing_drift(settings, team, name, container):
         # Labels are immutable: a restart would keep the outdated routing.
         # Recreating costs the same downtime the restart would.
+        check_traefik_for_mcp(settings, "restart_production")
         reconfigure_production(settings, team, name)
         logger.info(
             "Production recreated instead of restarted (routing drift)",
@@ -3241,6 +3245,23 @@ def _has_routing_drift(
     return routing_drift(settings, team, name, record, container.labels or {})
 
 
+def _deploy_would_recreate(
+    settings: Settings, team: TeamSettings, name: str, container: Any
+) -> bool:
+    """Whether a successful deploy would recreate *container*, as known now.
+
+    Routing drift is repaired after the deploy, and a checkout that already
+    ships odumcp completes the takeover of a still-mounted managed copy.
+    """
+    from oduflow import production_mcp
+
+    if _has_routing_drift(settings, team, name, container):
+        return True
+    return production_mcp._has_managed_mount(
+        container
+    ) and production_mcp.repository_provides_addon(team, name)
+
+
 def _repair_routing_after_deploy(
     settings: Settings, team: TeamSettings, name: str, container: Any
 ) -> str:
@@ -3251,6 +3272,15 @@ def _repair_routing_after_deploy(
     window. Never fails the (already successful) deploy."""
     if not _has_routing_drift(settings, team, name, container):
         return ""
+    routing_problems = mcp_routing_problems(settings)
+    if routing_problems:
+        return (
+            "The container's Traefik routing is outdated, and it was not "
+            "recreated: "
+            + mcp_routing_refusal(
+                "recreating the container", routing_problems, settings
+            )
+        )
     try:
         result = reconfigure_production(settings, team, name)
     except Exception as exc:
@@ -3279,8 +3309,10 @@ def _complete_odumcp_takeover(
     Keyed on the repository state after the pull, not on the changed-files
     list: a deploy classified "none" still completes the takeover. Returns
     ``(status, note)`` — ``("", "")`` when nothing applied, ``"completed"``,
-    or ``"failed"`` when the recreate did not succeed; the still-mounted
-    checkout is then left intact for sync_production_mcp to finish the job.
+    ``"failed"`` when the recreate did not succeed, or ``"deferred"`` when a
+    stdio MCP request found Traefik unable to route the new container; the
+    still-mounted checkout is then left intact for sync_production_mcp to
+    finish the job.
     A recreated container that did not become healthy still completes the
     takeover (the repository copy was already the one Odoo loaded), but the
     note says so instead of reporting a clean recreate. Never fails the
@@ -3293,6 +3325,18 @@ def _complete_odumcp_takeover(
         return "", ""
     if not production_mcp._has_managed_mount(container):
         return "", ""
+    routing_problems = mcp_routing_problems(settings)
+    if routing_problems:
+        # The managed copy stays mounted and checked out, so
+        # sync_production_mcp or the next deploy completes the takeover.
+        return (
+            "deferred",
+            "The repository now ships odumcp, but the container still mounts "
+            "the managed copy and was not recreated: "
+            + mcp_routing_refusal(
+                "recreating the container", routing_problems, settings
+            ),
+        )
     report_progress(progress_key, "removing the managed odumcp copy")
     try:
         outcome = reconfigure_production(settings, team, name, force_recreate=True)
@@ -3537,6 +3581,13 @@ def _update_production(
             "name": name,
             "message": "Production is stopped. Start it before deploying.",
         }
+    routing_problems = mcp_routing_problems(settings)
+    if routing_problems and _deploy_would_recreate(settings, team, name, container):
+        # Known before the pull: the deploy would end by recreating the
+        # container. Changes discovered only by the pull are checked there.
+        raise PrerequisiteNotMetError(
+            mcp_routing_refusal("update_production", routing_problems, settings)
+        )
 
     ts_start = _now_iso()
     old_head = rev_parse(repo_path)

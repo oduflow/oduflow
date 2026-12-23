@@ -454,6 +454,11 @@ _team_io_slots: dict[str, threading.BoundedSemaphore] = {}
 _team_slots_lock = threading.Lock()
 
 
+# True once this process serves MCP over stdio (see _start_stdio). Its tool
+# calls then check the live Traefik proxy before publishing routing labels.
+_serving_stdio_mcp = False
+
+
 def handle_errors(fn: Callable[P, R]) -> Callable[P, Awaitable[R]]:
     @functools.wraps(fn)
     async def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
@@ -524,11 +529,13 @@ def handle_errors(fn: Callable[P, R]) -> Callable[P, Awaitable[R]]:
                     str(bound.arguments.get("env_name") or "")
                 )
                 io_token = bounded.team_io.set(io_slots)
+                guard_token = system_ops.MCP_ROUTING_GUARD.set(_serving_stdio_mcp)
                 try:
                     return await anyio.to_thread.run_sync(
                         _run, limiter=anyio.CapacityLimiter(1)
                     )
                 finally:
+                    system_ops.MCP_ROUTING_GUARD.reset(guard_token)
                     bounded.team_io.reset(io_token)
                     _output_environment.reset(token)
             finally:
@@ -1322,6 +1329,9 @@ def create_environment(
                 ),
             )
 
+        # Adopting an existing environment publishes no new labels; anything
+        # past this point does.
+        system_ops.check_traefik_for_mcp(settings, "create_environment")
         # Only now, past the adopt-existing fast path: publishing a production
         # template dumps a live production database, far too expensive to do
         # for a call that turns out to be a no-op.
@@ -2378,6 +2388,7 @@ def recreate_environment(env_name: str, ctx: Context | None = None) -> str:
     """
     settings = _get_settings()
     team = _resolve_team(ctx)
+    system_ops.check_traefik_for_mcp(settings, "recreate_environment")
     result = env_ops.recreate_environment(
         settings, team, env_name, check_unsanitized=_check_unsanitized_production_copy
     )
@@ -2637,6 +2648,7 @@ def update_environment(
     """
     settings = _get_settings()
     team = _resolve_team(ctx)
+    system_ops.check_traefik_for_mcp(settings, "update_environment")
     parsed_env = parse_env_vars(env_vars) or None
     rename_to = (new_name or "").strip()
     if rename_to == env_name:
@@ -5387,6 +5399,7 @@ def create_service(
     """
     settings = _get_settings()
     team = _resolve_team(ctx)
+    system_ops.check_traefik_for_mcp(settings, "create_service")
     parsed_env = None
     if env_vars:
         parsed_env = parse_env_vars(env_vars)
@@ -5480,6 +5493,7 @@ def update_service(
     """
     settings = _get_settings()
     team = _resolve_team(ctx)
+    system_ops.check_traefik_for_mcp(settings, "update_service")
 
     # Parse optional overrides
     parsed_env = None
@@ -5762,6 +5776,7 @@ def restore_service(name: str, ctx: Context | None = None) -> str:
     """
     settings = _get_settings()
     team = _resolve_team(ctx)
+    system_ops.check_traefik_for_mcp(settings, "restore_service")
     service_ops.assert_service_not_protected(team, name, "restoring")
     preset = service_presets.get_preset(team, name)
     preset_volumes = preset.get("volumes") or None
@@ -6221,6 +6236,7 @@ def create_production(
     """
     settings = _get_settings()
     team = _resolve_team(ctx)
+    system_ops.check_traefik_for_mcp(settings, "create_production")
     if repo_url:
         git_ops.validate_repo_url(repo_url)
     # The source env's lock is scoped inside create_production to the brief
@@ -6700,6 +6716,7 @@ def reconfigure_production(
     """
     settings = _get_settings()
     team = _resolve_team(ctx)
+    system_ops.check_traefik_for_mcp(settings, "reconfigure_production")
     if repo_url:
         git_ops.validate_repo_url(repo_url)
     result = production_ops.reconfigure_production(
@@ -7275,7 +7292,7 @@ def _apply_branding() -> None:
     logger.info("MCP server presented as %s (white label)", brand.name)
 
 
-def _ensure_initialized(settings: Settings) -> None:
+def _ensure_initialized(settings: Settings, *, serving_http: bool = True) -> None:
     """Ensure shared infrastructure and per-team directories exist (idempotent)."""
     from oduflow import prereqs
 
@@ -7290,7 +7307,7 @@ def _ensure_initialized(settings: Settings) -> None:
     from oduflow import health
 
     health.warn_if_dirs_unreachable(settings)
-    system_ops.init_system(settings)
+    system_ops.init_system(settings, serving_http=serving_http)
 
     # Snapshot-before-deploy hook (no-op while [backup] is unconfigured).
     from oduflow import backup_ops
@@ -9377,7 +9394,7 @@ def _run_cli() -> None:
             postgres_migration.validate_configuration(_settings)
             migrations.run_pending(_settings)
             postgres_migration.upgrade(_settings)
-            _ensure_initialized(_settings)
+            _ensure_initialized(_settings, serving_http=args.transport == "http")
             # XFS project setup refreshes inode ctime, which the staging sweep
             # uses to distinguish abandoned files from active restores.
             system_ops.sweep_pg_exchange(_settings)
@@ -9385,10 +9402,18 @@ def _run_cli() -> None:
             quotas.apply_all(_settings)
             if args.stack_manifest:
                 from oduflow.stack_loader import load_stack, stack_environ
-                from oduflow.stack_ops import apply_stack, format_plan
+                from oduflow.stack_ops import (
+                    apply_stack,
+                    check_routing_prerequisites,
+                    format_plan,
+                )
 
                 stack_team = _settings.get_team(args.stack_team)
                 stack_manifest = load_stack(args.stack_manifest)
+                if args.transport != "http":
+                    # HTTP startup reconciled Traefik with these settings;
+                    # other transports may have kept the HTTP server's proxy.
+                    check_routing_prerequisites(_settings, stack_manifest)
                 applied = apply_stack(
                     _settings,
                     stack_team,
@@ -9537,7 +9562,13 @@ def _run_cli() -> None:
             p_stack.print_help()
             return
         from oduflow.stack_loader import load_stack, stack_environ
-        from oduflow.stack_ops import apply_stack, build_plan, format_plan, stack_status
+        from oduflow.stack_ops import (
+            apply_stack,
+            build_plan,
+            check_routing_prerequisites,
+            format_plan,
+            stack_status,
+        )
 
         manifest = load_stack(args.manifest)
         environ = stack_environ(args.manifest, args.env_file)
@@ -9558,8 +9589,9 @@ def _run_cli() -> None:
                 postgres_migration.validate_configuration(_settings)
                 postgres_migration.refuse_pending(_settings)
                 migrations.run_pending(_settings)
-                _ensure_initialized(_settings)
+                _ensure_initialized(_settings, serving_http=False)
                 quotas.apply_all(_settings)
+                check_routing_prerequisites(_settings, manifest)
                 stack_result = apply_stack(
                     _settings,
                     team,
@@ -9624,12 +9656,17 @@ def _start_stdio() -> None:
 
     tunnel_worker = TunnelWorker(_get_settings, _locks)
     tunnel_worker.start()
+    global _serving_stdio_mcp
+    # Only requests of this server check Traefik before publishing routes:
+    # unlike HTTP startup, stdio startup kept the proxy it found.
+    _serving_stdio_mcp = True
     try:
         asyncio.run(mcp.run_stdio_async())
     except KeyboardInterrupt:
         logger.info("Shutting down.")
     finally:
         tunnel_worker.stop()
+        _serving_stdio_mcp = False
 
 
 def _traefik_forwarded_allow_ips(settings: Settings) -> list[str]:
