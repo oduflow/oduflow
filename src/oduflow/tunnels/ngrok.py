@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import time
 from typing import Any
 from urllib.parse import quote, urlsplit
 
@@ -73,7 +74,15 @@ def publish(
         entrypoint=ENTRYPOINT,
     )
     path = "/api/endpoints/" + quote(record["id"], safe="")
-    status, data = containers.ngrok_request(container, "GET", path)
+    # Docker start returns before the local agent API is necessarily listening.
+    for attempt in range(5):
+        try:
+            status, data = containers.ngrok_request(container, "GET", path)
+            break
+        except FlowError:
+            if attempt == 4:
+                raise
+            time.sleep(0.25)
     if status == 200:
         if data.get("upstream", {}).get("url") != upstream:
             status, data = containers.ngrok_request(container, "DELETE", path)

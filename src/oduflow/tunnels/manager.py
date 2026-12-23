@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import fcntl
 import json
 import logging
@@ -9,14 +10,20 @@ import os
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from dataclasses import asdict
 from typing import Any
 
 from oduflow.docker_ops.client import get_client
 from oduflow.errors import BusyError, ConflictError, FlowError, NotFoundError
 from oduflow.locking import LockManager
-from oduflow.naming import PROD_ENV_PREFIX, get_resource_name, validate_domain
+from oduflow.naming import (
+    PROD_ENV_PREFIX,
+    get_resource_name,
+    get_team_network_name,
+    validate_domain,
+)
 from oduflow.settings import Settings, TeamSettings
 from oduflow.tunnels import cloudflare, containers, ngrok, store
 
@@ -65,7 +72,13 @@ def _payload(settings: Settings, record: dict[str, Any] | None) -> dict[str, Any
     record = record or {}
     current = not record or record.get("config") == _config(settings)
     state = record.get("status", "disabled")
-    if not current and state != "error":
+    if (
+        record.get("connector")
+        and (not current or not record.get("desired"))
+        and state != "error"
+    ):
+        state = "stopping"
+    elif not current and state != "error":
         state = "disabled" if settings.tunnel.provider == "none" else "starting"
     return {
         "provider": settings.tunnel.provider,
@@ -130,8 +143,13 @@ def _odoo(client: Any, settings: Settings, team: TeamSettings, env_name: str) ->
     return container
 
 
+def _run_id(container: Any) -> list[str]:
+    return [container.id, container.attrs["State"]["StartedAt"]]
+
+
 def _prepare(container: Any, record: dict[str, Any]) -> None:
-    if record.get("prepared_container") == container.id:
+    run = _run_id(container)
+    if record.get("prepared_container") == run:
         return
     result = container.exec_run(["python3", "-c", _PREPARE_ODOO], user="0:0")
     if result.exit_code:
@@ -146,7 +164,8 @@ def _prepare(container: Any, record: dict[str, Any]) -> None:
         )
     if result_data.get("changed"):
         container.restart(timeout=10)
-    record["prepared_container"] = container.id
+        container.reload()
+    record["prepared_container"] = _run_id(container)
 
 
 def _stop(
@@ -162,6 +181,33 @@ def _stop(
         ngrok.stop(client, record, registry)
     else:
         cloudflare.stop(client, record, registry, delete=delete)
+
+
+def _check_hostname(
+    settings: Settings, registry: store.Registry, key: str, hostname: str
+) -> None:
+    if (
+        settings.tunnel.provider == "cloudflare"
+        and hostname
+        and not hostname.endswith("." + settings.tunnel.cloudflare_domain)
+    ):
+        raise FlowError("The hostname must be below the configured Cloudflare domain.")
+    requested_domain = hostname or (
+        settings.tunnel.ngrok_domain if settings.tunnel.provider == "ngrok" else ""
+    )
+    if requested_domain:
+        for other_key, other in registry.publications.items():
+            other_domain = other.get("hostname") or other.get("config", {}).get(
+                "ngrok_domain"
+            )
+            if (
+                other_key != key
+                and other.get("desired")
+                and requested_domain == other_domain
+            ):
+                raise ConflictError(
+                    "This hostname is already assigned to another environment. Unpublish it or choose another hostname."
+                )
 
 
 def _reconcile(
@@ -186,13 +232,21 @@ def _reconcile(
         if not record.get("desired"):
             registry.publications.pop(store.key(team.team_id, record["env_name"]), None)
             return
+        if settings.tunnel.provider == "none":
+            record.update(provider="none", config=active, status="disabled", url=None)
+            return
         if record.get("hostname_provider", record["provider"]) != active["provider"]:
             record["hostname"] = ""
-        record.update(
-            provider=active["provider"], config=active, status="disabled", url=None
+        # Reserve the hostname before adopting the new config. Otherwise two
+        # publications switching to the same fixed domain could both claim it.
+        record["status"] = "starting"
+        _check_hostname(
+            settings,
+            registry,
+            store.key(team.team_id, record["env_name"]),
+            record.get("hostname", ""),
         )
-        if settings.tunnel.provider == "none":
-            return
+        record.update(provider=active["provider"], config=active, url=None)
     # Close all old providers before opening any connector for the new one.
     if any(
         other.get("connector") and other["provider"] != active["provider"]
@@ -213,8 +267,23 @@ def _reconcile(
     if container.status != "running":
         _stop(client, record, registry)
         return
-    _prepare(container, record)
-    upstream = f"http://{container.name}:8069"
+    try:
+        _prepare(container, record)
+    except Exception:
+        if record.get("connector"):
+            _stop(client, record, registry)
+        raise
+    host = container.name
+    if len(host) > 63:
+        # Docker registers the short container ID on user-defined networks.
+        network = get_team_network_name(team.team_id, settings.prefix)
+        endpoint = container.attrs["NetworkSettings"]["Networks"][network]
+        host = container.id[:12]
+        if host not in (endpoint.get("DNSNames") or endpoint.get("Aliases") or []):
+            raise FlowError(
+                "Odoo has no short Docker DNS alias. Use a shorter environment name."
+            )
+    upstream = f"http://{host}:8069"
     url: str | None
     if settings.tunnel.provider == "ngrok":
         url = ngrok.publish(client, settings, team, record, registry, upstream)
@@ -276,35 +345,18 @@ def publish(
             raise FlowError("Enter a hostname without a scheme, path or port.") from exc
         if settings.tunnel.provider == "cloudflare_quick":
             raise FlowError("Quick Tunnel assigns its own temporary hostname.")
-        if settings.tunnel.provider == "cloudflare" and not hostname.endswith(
-            "." + settings.tunnel.cloudflare_domain
-        ):
-            raise FlowError(
-                "The hostname must be below the configured Cloudflare domain."
-            )
     client = get_client()
     container = _odoo(client, settings, team, env_name)
     if container.status != "running":
         raise FlowError("Start the Odoo environment before publishing it.")
     with store.Registry(settings) as registry:
         key = store.key(team.team_id, env_name)
-        requested_domain = hostname or (
-            settings.tunnel.ngrok_domain if settings.tunnel.provider == "ngrok" else ""
-        )
-        if requested_domain:
-            for other_key, other in registry.publications.items():
-                other_domain = other.get("hostname") or other.get("config", {}).get(
-                    "ngrok_domain"
-                )
-                if (
-                    other_key != key
-                    and other.get("desired")
-                    and requested_domain == other_domain
-                ):
-                    raise ConflictError(
-                        "This hostname is already assigned to another environment. Unpublish it or choose another hostname."
-                    )
+        _check_hostname(settings, registry, key, hostname)
         record = registry.publications.get(key)
+        if record and not record.get("desired"):
+            # A previous environment under this name may still own remote DNS.
+            _stop(client, record, registry, delete=True)
+            record = None
         if record is None:
             record = {
                 "id": uuid.uuid4().hex,
@@ -352,26 +404,71 @@ def pause_environment(
     a later unrelated environment with the same name must never inherit it.
     A recreate keeps the desired state and the named Cloudflare resources.
     """
-    if not store.exists(settings):
+    # Callers hold this environment's lock. An unpublished environment need
+    # not wait for another team's in-flight provider request.
+    key = store.key(team.team_id, env_name)
+    if not store.exists(settings) or key not in store.read(settings)["publications"]:
         return
     with store.Registry(settings) as registry:
-        record = registry.publications.get(store.key(team.team_id, env_name))
+        record = registry.publications.get(key)
         if record is None:
             return
         if delete:
             record["desired"] = False
             registry.save()
-        _stop(get_client(), record, registry, delete=delete)
-        if delete:
-            registry.publications.pop(store.key(team.team_id, env_name), None)
+        # Local teardown depends on closing the connector, never on a remote
+        # DNS/API request. Retain the revoked record for background cleanup.
+        _stop(get_client(), record, registry)
+        if delete and not record.get("remote"):
+            registry.publications.pop(key, None)
 
 
-def sweep(get_settings: Callable[[], Settings], locks: LockManager) -> None:
+def _needs_work(settings: Settings, team: TeamSettings, item: dict[str, Any]) -> bool:
+    """Avoid taking the operator's environment lock for a healthy publication."""
+    if item["config"] != _config(settings):
+        return True
+    if item.get("retry_at", 0) > time.time():
+        return False
+    if not item.get("desired"):
+        return True
+    if settings.tunnel.provider == "none":
+        return False
+    client = get_client()
+    try:
+        odoo = _odoo(client, settings, team, item["env_name"])
+    except NotFoundError:
+        return True
+    if odoo.status != "running":
+        return item.get("status") != "stopped" or bool(item.get("connector"))
+    if item.get("status") != "published" or item.get("prepared_container") != _run_id(
+        odoo
+    ):
+        return True
+    if not item.get("connector"):
+        return True
+    connector = containers.get(client, item["connector"])
+    if connector is None or connector.status != "running":
+        return True
+    if item["provider"] == "ngrok":
+        status, data = containers.ngrok_request(
+            connector, "GET", "/api/endpoints/" + item["id"]
+        )
+        return status != 200 or data.get("url") != item.get("url")
+    return item.get("connector_run") != ":".join(_run_id(connector))
+
+
+def sweep(
+    get_settings: Callable[[], Settings],
+    locks: LockManager,
+    stop: threading.Event | None = None,
+) -> None:
     settings = get_settings()
     if not store.exists(settings):
         return
     snapshot = store.read(settings)
     for key, item in snapshot["publications"].items():
+        if stop is not None and stop.is_set():
+            return
         settings = get_settings()
         team = settings.teams.get(item["team_id"])
         if team is None:
@@ -387,6 +484,12 @@ def sweep(get_settings: Callable[[], Settings], locks: LockManager) -> None:
                 logger.warning("Could not clean up a removed team's public Odoo link.")
             continue
         try:
+            if not _needs_work(settings, team, item):
+                continue
+        except Exception:
+            # Retry and report the failure through the normal guarded path.
+            pass
+        try:
             locks.acquire_env(item["env_name"], team.team_id, operation="tunnel")
         except BusyError:
             continue
@@ -400,6 +503,8 @@ def sweep(get_settings: Callable[[], Settings], locks: LockManager) -> None:
                 ] == _config(settings):
                     continue
                 _attempt(get_client(), settings, team, record, registry)
+        except Exception:
+            logger.warning("Could not reconcile a public Odoo link.")
         finally:
             locks.release_env(item["env_name"], team.team_id)
 
@@ -416,17 +521,53 @@ class Worker:
     def start(self) -> None:
         self.thread.start()
 
+    def install(self, app: Any) -> None:
+        lifespan = app.router.lifespan_context
+
+        @asynccontextmanager
+        async def with_tunnels(application: Any) -> AsyncIterator[Any]:
+            async with lifespan(application) as state:
+                self.start()
+                try:
+                    yield state
+                finally:
+                    await asyncio.to_thread(self.stop)
+
+        app.router.lifespan_context = with_tunnels
+
     def stop(self) -> None:
         self.stop_event.set()
-        self.thread.join(timeout=25)
+        self.thread.join()
 
     def _run(self) -> None:
         settings = self.get_settings()
         if not settings.base_data_dir:
             return
-        directory = store.root(settings)
-        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        fd = os.open(directory / ".worker.lock", os.O_CREAT | os.O_RDWR, 0o600)
+        # Every server holds a shared lock, including those waiting to lead.
+        # Only the last one to exit should tear down the public links.
+        presence = store.open_lock(settings, ".servers.lock")
+        try:
+            fcntl.flock(presence, fcntl.LOCK_SH)
+            self._lead(settings)
+            try:
+                fcntl.flock(presence, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return
+            if store.exists(settings):
+                with store.Registry(settings) as registry:
+                    for record in registry.publications.values():
+                        if record.get("connector"):
+                            try:
+                                _stop(get_client(), record, registry)
+                            except Exception:
+                                logger.warning(
+                                    "Could not stop a tunnel connector during shutdown."
+                                )
+        finally:
+            os.close(presence)
+
+    def _lead(self, settings: Settings) -> None:
+        fd = store.open_lock(settings, ".worker.lock")
         try:
             while not self.stop_event.is_set():
                 try:
@@ -438,20 +579,10 @@ class Worker:
                 return
             while not self.stop_event.is_set():
                 try:
-                    sweep(self.get_settings, self.locks)
+                    sweep(self.get_settings, self.locks, self.stop_event)
                 except Exception:
                     # Never log an external exception containing credentials.
                     logger.warning("Could not reconcile public Odoo links; will retry.")
                 self.stop_event.wait(5)
-            settings = self.get_settings()
-            if store.exists(settings):
-                with store.Registry(settings) as registry:
-                    for record in registry.publications.values():
-                        try:
-                            _stop(get_client(), record, registry)
-                        except Exception:
-                            logger.warning(
-                                "Could not stop a tunnel connector during shutdown."
-                            )
         finally:
             os.close(fd)

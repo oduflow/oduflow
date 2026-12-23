@@ -49,11 +49,37 @@ def read(settings: Settings) -> dict[str, Any]:
     return data
 
 
+def _inherit_owner(fd: int, parent: Path) -> None:
+    if os.geteuid() == 0:
+        owner = parent.stat()
+        if os.fstat(fd).st_uid != owner.st_uid:
+            os.fchown(fd, owner.st_uid, owner.st_gid)
+
+
+def open_lock(settings: Settings, name: str) -> int:
+    # A CLI running as root must leave the registry usable by the server.
+    directory = root(settings)
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    dfd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        _inherit_owner(dfd, directory.parent)
+        fd = os.open(name, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600, dir_fd=dfd)
+        try:
+            _inherit_owner(fd, directory.parent)
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd
+    finally:
+        os.close(dfd)
+
+
 def atomic_write(path: Path, data: str) -> None:
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".tunnel-")
     try:
         with os.fdopen(fd, "w") as stream:
+            _inherit_owner(stream.fileno(), path.parent.parent)
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
@@ -78,11 +104,10 @@ class Registry:
     def __enter__(self) -> Registry:
         _mutex.acquire()
         try:
-            directory = root(self.settings)
-            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-            self.fd = os.open(directory / ".lock", os.O_CREAT | os.O_RDWR, 0o600)
+            self.fd = open_lock(self.settings, ".lock")
             fcntl.flock(self.fd, fcntl.LOCK_EX)
             self.data = read(self.settings)
+            self._saved = json.dumps(self.data)
             return self
         except BaseException:
             if self.fd is not None:
@@ -95,10 +120,10 @@ class Registry:
         return self.data["publications"]  # type: ignore[no-any-return]
 
     def save(self) -> None:
-        atomic_write(
-            root(self.settings) / "registry.json",
-            json.dumps(self.data, indent=2) + "\n",
-        )
+        data = json.dumps(self.data)
+        if data != self._saved:
+            atomic_write(root(self.settings) / "registry.json", data + "\n")
+            self._saved = data
 
     def __exit__(self, *args: object) -> None:
         try:

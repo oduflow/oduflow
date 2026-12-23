@@ -72,6 +72,6 @@ application machinery ([[0077-server-settings-console]]).
 
 ## History
 
-- 2026-10-19 — Initial implementation following the local client-review and
-  interchangeable Docker tunnel provider design; initial implementation in `41272b4c`,
-  with status indicators in `e516ba4e` and `648dc87d`.
+- 2026-10-19 — Docker connectors and dashboard status in `41272b4c` and `e516ba4e`.
+- 2026-11-21 — Environment info reports publication status in `648dc87d`.
+- 2026-12-23 — Ported to the current dashboard and environment lifecycle in `092aa2ab`.

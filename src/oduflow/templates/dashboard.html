@@ -4101,10 +4101,11 @@ function environmentAccessBadges(env) {
   var publication = env.public_odoo;
   var globe = '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><circle cx="10" cy="10" r="8"/><ellipse cx="10" cy="10" rx="3.5" ry="8"/><path d="M2 10h16"/></svg>';
   var link = '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M8 12l4-4M6.5 8.5l-2 2a3.5 3.5 0 005 5l2-2M8.5 6.5l2-2a3.5 3.5 0 015 5l-2 2"/></svg>';
-  if (publication && (publication.enabled || ['published', 'starting', 'error', 'unknown'].includes(publication.status))) {
+  if (publication && (publication.enabled || ['published', 'starting', 'stopping', 'error', 'unknown'].includes(publication.status))) {
     var states = {
       published: ['Odoo published', 'badge-published', 'Public Odoo link enabled. Open to copy or disable it.'],
       starting: ['Odoo publishing', 'badge-access-pending', 'The Odoo tunnel is connecting. Open for its current status.'],
+      stopping: ['Odoo stopping', 'badge-access-pending', 'The previous public link may still work until its connector stops.'],
       stopped: ['Odoo paused', 'badge-access-pending', 'Publication is saved but its connector is stopped. Open for details.'],
       disabled: ['Odoo paused', 'badge-access-pending', 'Publication is saved but the tunnel provider is disabled.'],
       error: ['Tunnel error', 'badge-access-error', 'The Odoo tunnel needs attention. Open for details or retry.'],
@@ -4763,7 +4764,7 @@ async function publicOdooRequest(method) {
     var result = data.result;
     updateEnvironmentAccess(_publicOdooBranch, 'public_odoo', {enabled: result.enabled, status: result.status});
     var names = {none: 'Disabled', cloudflare_quick: 'Cloudflare Quick Tunnel', cloudflare: 'Cloudflare Tunnel', ngrok: 'ngrok'};
-    var states = {disabled: 'Not published', starting: 'Connecting', published: 'Published', stopped: 'Odoo stopped', error: 'Error — retrying automatically'};
+    var states = {disabled: 'Not published', starting: 'Connecting', stopping: 'Disconnecting — the previous link may still work', published: 'Published', stopped: 'Odoo stopped', error: 'Error — retrying automatically'};
     document.getElementById('public-odoo-status').textContent = (names[result.provider] || result.provider) + ' · ' + (states[result.status] || result.status);
     document.getElementById('public-odoo-config').hidden = result.provider !== 'none';
     document.getElementById('public-odoo-host-group').hidden = result.provider === 'none' || result.provider === 'cloudflare_quick';

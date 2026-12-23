@@ -6186,6 +6186,7 @@ def _build_routes(
                 locks.acquire_env(branch, team.team_id, operation="public_odoo")
                 acquired = True
                 if request.method == "POST":
+                    await _offload(activity.touch, team, branch)
                     result = await _offload(
                         tunnel_manager.publish, settings, team, branch, hostname
                     )

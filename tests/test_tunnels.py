@@ -42,7 +42,10 @@ def runtime(settings, monkeypatch):
         labels={settings.team_label: "1", settings.branch_label: "feature/x"},
     )
     odoo.name = get_resource_name("feature/x", "odoo", settings.prefix, "1")
-    odoo.attrs = {"NetworkSettings": {"Ports": {"8069/tcp": [{"HostPort": "50001"}]}}}
+    odoo.attrs = {
+        "State": {"StartedAt": "first"},
+        "NetworkSettings": {"Ports": {"8069/tcp": [{"HostPort": "50001"}]}},
+    }
     odoo.exec_run.return_value = SimpleNamespace(
         exit_code=0, output=b'{"changed":true}'
     )
@@ -52,6 +55,7 @@ def runtime(settings, monkeypatch):
         status="running",
         labels={settings.team_label: "1", settings.branch_label: "second"},
     )
+    second.attrs = {"State": {"StartedAt": "second"}}
     second.name = get_resource_name("second", "odoo", settings.prefix, "1")
     second.exec_run.return_value = odoo.exec_run.return_value
     client.containers.get.side_effect = lambda name: (
@@ -349,6 +353,7 @@ def test_ngrok_multiple_endpoints_use_one_agent_without_exposing_its_api(
     monkeypatch.setattr(containers, "ensure", ensure)
     api = Mock(
         side_effect=[
+            FlowError("not listening yet"),
             (404, {}),
             (201, {"url": "https://one.ngrok.app"}),
             (404, {}),
@@ -448,7 +453,11 @@ def test_managed_cloudflare_creates_specific_odoo_route_and_owned_dns(
         assert url == "https://feature-under-score-aaaaaaaa.demo.example.com"
         route = requests.call_args_list[2].kwargs["json"]["config"]["ingress"]
         assert route == [
-            {"hostname": url[8:], "service": "http://odoo:8069"},
+            {
+                "hostname": url[8:],
+                "service": "http://odoo:8069",
+                "originRequest": {"httpHostHeader": url[8:]},
+            },
             {"service": "http_status:404"},
         ]
         dns = requests.call_args_list[4].kwargs["json"]
@@ -477,6 +486,8 @@ def test_cloudflare_revoke_recovers_lost_create_response_and_preserves_foreign_d
 
         def request(config, method, path, **kwargs):
             events.append((method, path))
+            if method == "DELETE" and path.endswith("/tunnel-id"):
+                assert kwargs["params"] == {"cascade": "true"}
             if method == "GET" and path.endswith("cfd_tunnel"):
                 return [{"id": "tunnel-id", "name": "owned-name"}]
             if method == "GET":
@@ -527,7 +538,8 @@ def test_quick_url_read_is_limited_to_current_container_start(settings, monkeypa
     connector.logs.return_value = (
         b"https://new-url.trycloudflare.com\nRegistered tunnel connection"
     )
-    monkeypatch.setattr(containers, "ensure", Mock(return_value=connector))
+    ensure = Mock(return_value=connector)
+    monkeypatch.setattr(containers, "ensure", ensure)
     with store.Registry(settings) as registry:
         record = _record(settings, registry)
         assert (
@@ -541,6 +553,7 @@ def test_quick_url_read_is_limited_to_current_container_start(settings, monkeypa
             )
             == "https://new-url.trycloudflare.com"
         )
+        assert "--http-host-header" in ensure.call_args.args[6]
         assert connector.logs.call_args.kwargs["since"] > 0
         connector.logs.return_value = b""
         assert cloudflare._connection(connector, record) == (
@@ -572,3 +585,247 @@ def test_ngrok_entrypoint_materializes_symlinks_without_changing_account_content
     for name in ("passwd", "group"):
         assert not (etc / name).is_symlink()
         assert (etc / name).read_text() == "original-" + name
+
+
+def test_switch_to_fixed_ngrok_domain_keeps_one_owner(settings, runtime):
+    manager.publish(settings, runtime.team, "feature/x")
+    manager.publish(settings, runtime.team, "second")
+    switched = replace(
+        settings,
+        tunnel=TunnelSettings(
+            provider="ngrok", ngrok_authtoken="secret", ngrok_domain="test.ngrok.app"
+        ),
+    )
+    runtime.events.clear()
+    locks = LockManager()
+    for _ in range(3):
+        manager.sweep(lambda: switched, locks)
+    owners = {e[2] for e in runtime.events if e[0] == "publish"}
+    assert len(owners) == 1
+    records = store.read(switched)["publications"].values()
+    owner = next(r for r in records if r["status"] == "published")
+    assert any(r["status"] == "error" for r in records)
+    runtime.client.containers.get(
+        get_resource_name(owner["env_name"], "odoo", settings.prefix, "1")
+    ).status = "exited"
+    runtime.events.clear()
+    with store.Registry(switched) as registry:
+        for record in registry.publications.values():
+            record["retry_at"] = 0
+    manager.sweep(lambda: switched, locks)
+    assert not any(e[0] == "publish" for e in runtime.events)
+
+
+def test_managed_domain_change_rejects_out_of_scope_hostname(settings, runtime):
+    settings = _managed(settings)
+    manager.publish(settings, runtime.team, "feature/x", "app.demo.example.com")
+    narrowed = replace(
+        settings,
+        tunnel=replace(settings.tunnel, cloudflare_domain="test.demo.example.com"),
+    )
+    runtime.events.clear()
+    manager.sweep(lambda: narrowed, LockManager())
+    assert [event[0] for event in runtime.events] == ["stop"]
+    result = manager.status(narrowed, runtime.team, "feature/x")
+    assert result["status"] == "error" and "domain" in result["error"]
+    assert not result["url"]
+
+
+def test_disable_is_pending_while_busy_and_preserves_hostname(settings, runtime):
+    settings = _managed(settings)
+    hostname = "app.demo.example.com"
+    manager.publish(settings, runtime.team, "feature/x", hostname)
+    disabled = replace(settings, tunnel=TunnelSettings())
+    locks = LockManager()
+    with locks.env_lock("feature/x", "1"):
+        manager.sweep(lambda: disabled, locks)
+        assert (
+            manager.status(disabled, runtime.team, "feature/x")["status"] == "stopping"
+        )
+    manager.sweep(lambda: disabled, locks)
+    assert manager.status(disabled, runtime.team, "feature/x")["status"] == "disabled"
+    manager.sweep(lambda: settings, locks)
+    result = manager.status(settings, runtime.team, "feature/x")
+    assert result["status"] == "published" and result["hostname"] == hostname
+
+
+def test_in_place_worker_change_closes_public_route(settings, runtime):
+    runtime.odoo.attrs["State"] = {"StartedAt": "first"}
+    manager.publish(settings, runtime.team, "feature/x")
+    runtime.odoo.attrs["State"]["StartedAt"] = "second"
+    runtime.odoo.exec_run.return_value.output = b'{"workers":true}'
+    runtime.events.clear()
+    manager.sweep(lambda: settings, LockManager())
+    assert [event[0] for event in runtime.events] == ["stop"]
+    result = manager.status(settings, runtime.team, "feature/x")
+    assert result["status"] == "error" and result["url"] is None
+
+
+def test_stop_environment_suspends_publication_before_stopping_odoo(
+    settings, runtime, monkeypatch
+):
+    from oduflow.docker_ops import env_ops
+
+    monkeypatch.setattr(env_ops, "get_client", lambda: runtime.client)
+    monkeypatch.setattr(env_ops, "is_protected", lambda *args: False)
+    manager.publish(settings, runtime.team, "feature/x")
+    runtime.odoo.stop.side_effect = lambda: runtime.events.append(("stop-odoo",))
+    env_ops.stop_environment(settings, runtime.team, "feature/x")
+    assert [event[0] for event in runtime.events] == ["publish", "stop", "stop-odoo"]
+    assert manager.status(settings, runtime.team, "feature/x")["enabled"]
+
+
+def test_shutdown_skips_remaining_work_and_removes_connectors(
+    settings, runtime, monkeypatch
+):
+    from threading import Event
+
+    manager.publish(settings, runtime.team, "feature/x")
+    manager.publish(settings, runtime.team, "second")
+    runtime.events.clear()
+    started = Event()
+    release = Event()
+
+    def blocking_publish(*args):
+        runtime.events.append(("publish",))
+        started.set()
+        assert release.wait(5)
+        return "https://demo.example.com"
+
+    monkeypatch.setattr(cloudflare, "publish", blocking_publish)
+    worker = manager.Worker(lambda: settings, LockManager())
+    worker.start()
+    try:
+        assert started.wait(5)
+    finally:
+        worker.stop_event.set()
+        release.set()
+        worker.stop()
+    assert [event[0] for event in runtime.events] == ["publish", "stop", "stop"]
+
+
+def test_root_writes_use_data_directory_owner(settings, runtime, monkeypatch, tmp_path):
+    import os
+
+    owner = tmp_path.stat()
+    chown = Mock()
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.setattr(
+        os, "fstat", lambda fd: SimpleNamespace(st_uid=owner.st_uid + 1)
+    )
+    monkeypatch.setattr(os, "fchown", chown)
+    manager.publish(settings, runtime.team, "feature/x")
+    assert chown.call_count >= 3
+    assert all(
+        call.args[1:] == (owner.st_uid, owner.st_gid) for call in chown.call_args_list
+    )
+    path = store.root(settings) / "registry.json"
+    before = path.stat().st_ino
+    manager.pause_environment(settings, runtime.team, "unrelated")
+    assert path.stat().st_ino == before
+
+
+def test_delete_closes_local_connector_before_offline_dns_cleanup(
+    settings, runtime, monkeypatch
+):
+    settings = _managed(settings)
+    manager.publish(settings, runtime.team, "feature/x")
+    key = store.key("1", "feature/x")
+    with store.Registry(settings) as registry:
+        registry.publications[key]["remote"] = {"tunnel_id": "managed"}
+
+    def offline(client, record, registry, *, delete):
+        record.pop("connector", None)
+        if delete:
+            raise FlowError("offline")
+
+    monkeypatch.setattr(cloudflare, "stop", offline)
+    manager.pause_environment(settings, runtime.team, "feature/x", delete=True)
+    record = store.read(settings)["publications"][key]
+    assert not record["desired"] and not record.get("connector")
+    manager.sweep(lambda: settings, LockManager())
+    assert manager.status(settings, runtime.team, "feature/x")["error"] == "offline"
+    manager.pause_environment(settings, runtime.team, "feature/x", delete=True)
+    assert not manager.proxy_overrides(settings, runtime.team, "feature/x")
+
+
+def test_long_names_use_the_docker_dns_alias(settings, runtime):
+    env = "a" * 70
+    runtime.odoo.labels[settings.branch_label] = env
+    runtime.odoo.name = get_resource_name(env, "odoo", settings.prefix, "1")
+    runtime.odoo.id = "abcd" * 16
+    network = get_team_network_name("1", settings.prefix)
+    runtime.odoo.attrs["NetworkSettings"]["Networks"] = {
+        network: {"DNSNames": [runtime.odoo.name, runtime.odoo.id[:12]]}
+    }
+    manager.publish(settings, runtime.team, env)
+    assert runtime.events[-1][-1] == "http://abcdabcdabcd:8069"
+
+
+def test_healthy_sweep_leaves_operator_lock_free(settings, runtime):
+    manager.publish(settings, runtime.team, "feature/x")
+    with store.Registry(settings) as registry:
+        record = registry.publications[store.key("1", "feature/x")]
+        record["connector_run"] = "connector:now"
+    connector = Mock(
+        id="connector", status="running", attrs={"State": {"StartedAt": "now"}}
+    )
+    runtime.client.containers.get.side_effect = lambda name: (
+        runtime.odoo if name == runtime.odoo.name else connector
+    )
+    locks = Mock()
+    manager.sweep(lambda: settings, locks)
+    locks.acquire_env.assert_not_called()
+
+
+def test_lifespan_preserves_app_state_and_stops_before_exit(settings, monkeypatch):
+    import asyncio
+    from contextlib import asynccontextmanager
+
+    from starlette.applications import Starlette
+
+    events = []
+
+    @asynccontextmanager
+    async def lifespan(app):
+        yield {"session": "active"}
+        events.append("exit")
+
+    app = Starlette(lifespan=lifespan)
+    worker = manager.Worker(lambda: settings, LockManager())
+    monkeypatch.setattr(worker, "start", lambda: events.append("start"))
+    monkeypatch.setattr(worker, "stop", lambda: events.append("stop"))
+    worker.install(app)
+
+    async def run():
+        async with app.router.lifespan_context(app) as state:
+            assert state == {"session": "active"}
+
+    asyncio.run(run())
+    assert events == ["start", "stop", "exit"]
+
+
+def test_only_last_server_closes_public_links(settings, runtime, monkeypatch):
+    from threading import Event
+
+    manager.publish(settings, runtime.team, "feature/x")
+    first, second = [manager.Worker(lambda: settings, LockManager()) for _ in range(2)]
+    ready = Event()
+
+    def wait(worker, settings):
+        ready.set()
+        worker.stop_event.wait(5)
+
+    monkeypatch.setattr(manager.Worker, "_lead", wait)
+    for worker in (first, second):
+        ready.clear()
+        worker.start()
+        assert ready.wait(2)
+    try:
+        first.stop()
+        assert (
+            manager.status(settings, runtime.team, "feature/x")["status"] == "published"
+        )
+    finally:
+        second.stop()
+    assert manager.status(settings, runtime.team, "feature/x")["status"] == "stopped"

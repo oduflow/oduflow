@@ -9861,12 +9861,10 @@ def _start_http() -> None:
     _uvicorn_server = server
     from oduflow.tunnels.manager import Worker as TunnelWorker
 
-    tunnel_worker = TunnelWorker(_get_settings, _locks)
-    tunnel_worker.start()
-    try:
-        server.run()
-    finally:
-        tunnel_worker.stop()
+    # Uvicorn re-raises SIGTERM before server.run() returns. Stop connectors
+    # inside the existing FastMCP lifespan, while shutdown is still graceful.
+    TunnelWorker(_get_settings, _locks).install(app)
+    server.run()
     if _restart_requested.is_set():
         _reexec()
     if not server.started:

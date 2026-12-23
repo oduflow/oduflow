@@ -38,6 +38,8 @@ def remove(client: Any, name: str, instance: str) -> None:
         raise FlowError(
             "A tunnel container name is already in use by another installation."
         )
+    if container.status == "running":
+        container.stop(timeout=3)
     container.remove(force=True)
 
 

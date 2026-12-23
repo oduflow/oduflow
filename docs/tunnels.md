@@ -31,7 +31,8 @@ The operator's environment card shows two independent, clickable indicators:
 | **UI shared** | A dashboard access link has been created | Copy, regenerate or revoke the dashboard link |
 
 Both indicators can appear together. Publication also shows **Odoo publishing**
-while connecting, **Odoo paused** while stopped or the provider is disabled,
+while connecting, **Odoo stopping** while the old link may still work,
+**Odoo paused** while stopped or the provider is disabled,
 and **Tunnel error** when it needs attention. **Tunnel unknown** means the saved
 publication state cannot be read. Disabling publication removes its indicator;
 revoking a dashboard link removes **UI shared**. Indicators follow dashboard
@@ -190,9 +191,9 @@ for current quotas and behavior.
 | Stop Odoo | Connector/endpoint is removed; publication preference is retained |
 | Start Odoo | Publication is restored automatically |
 | Recreate or update under the same name | Publication is restored; Quick Tunnel gets a new URL |
-| Delete, rename, or failed full recreate | Publication is revoked; a future environment with the old name does not inherit it |
+| Delete, rename, or failed full recreate | Local access through the tunnel closes before removal. The server retries any pending Cloudflare cleanup in the background. A future environment with the old name does not inherit the link. |
 | Select Disabled | Connectors and owned remote resources are removed; publication preferences remain for later re-enabling |
-| Stop Oduflow normally | Connectors are removed; desired publications are restored on next server start |
+| Stop the last Oduflow server normally | Connectors are removed. The next server restores desired publications. |
 
 Reconciliation runs every five seconds while the HTTP or stdio server is
 running, skips environments busy with other operations, and retries provider
@@ -234,7 +235,7 @@ UI shared: no
 ```
 
 `Public URL` appears only when the state is `published` and matches the current
-provider settings. Otherwise the response reports `starting`, `stopped`,
+provider settings. Otherwise the response reports `starting`, `stopping`, `stopped`,
 `disabled`, or `error`; any saved error is shown as `Tunnel error`. If the
 publication registry cannot be read, it reports `unknown` while still returning
 the ordinary environment details. This is saved state, not a live reachability

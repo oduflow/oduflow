@@ -419,7 +419,7 @@ has neither an Odoo container nor a workspace.
 
 With full team access, the response also includes:
 
-- `Public Odoo`: saved publication state (`disabled`, `starting`, `published`,
+- `Public Odoo`: saved publication state (`disabled`, `starting`, `stopping`, `published`,
   `stopped`, or `error`; `unknown` if the publication registry cannot be read).
 - `Publication enabled`: `yes` or `no`, indicating the desired publication.
   This can remain `yes` while the environment is stopped or the provider is

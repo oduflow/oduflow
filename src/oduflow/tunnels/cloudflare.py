@@ -84,7 +84,16 @@ def publish(
             registry.data["instance"],
             name,
             settings.tunnel.cloudflared_image,
-            ["tunnel", "--no-autoupdate", "--url", upstream],
+            # An origin Host override makes cloudflared forward the original
+            # public host in X-Forwarded-Host, required by Odoo's ProxyFix.
+            [
+                "tunnel",
+                "--no-autoupdate",
+                "--http-host-header",
+                "localhost",
+                "--url",
+                upstream,
+            ],
         )
         connected, url = _connection(container, record)
         return url if connected and url else None
@@ -125,7 +134,11 @@ def publish(
     route = {
         "config": {
             "ingress": [
-                {"hostname": hostname, "service": upstream},
+                {
+                    "hostname": hostname,
+                    "service": upstream,
+                    "originRequest": {"httpHostHeader": hostname},
+                },
                 {"service": "http_status:404"},
             ]
         }
@@ -226,6 +239,7 @@ def stop(
             config,
             "DELETE",
             f"{account}/{remote['tunnel_id']}",
+            params={"cascade": "true"},
         )
         remote.pop("tunnel_id")
         remote.pop("tunnel_name", None)

@@ -73,6 +73,9 @@ def test_head_does_not_unpublish(web, monkeypatch):
 def test_publish_uses_authenticated_team_and_environment_lock(web, monkeypatch):
     settings, locks, _, client = web
 
+    touched = Mock()
+    monkeypatch.setattr(web_ui.activity, "touch", touched)
+
     def publish(s, team, name, hostname):
         assert s is settings and team is settings.teams["1"]
         assert name == "feature/x" and hostname == "demo.example.com"
@@ -87,6 +90,7 @@ def test_publish_uses_authenticated_team_and_environment_lock(web, monkeypatch):
         response.status_code == 200
         and response.json()["result"]["status"] == "starting"
     )
+    touched.assert_called_once_with(settings.teams["1"], "feature/x")
     assert response.headers["cache-control"] == "no-store"
     assert not locks.active_operations()
 
