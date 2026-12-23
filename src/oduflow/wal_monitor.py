@@ -148,11 +148,15 @@ def _read_guard(settings: Settings) -> tuple[dict[str, Any], _Basis]:
     if _released(previous, basis):
         _emergency.discard(base)
         _policies.pop(base, None)
-    elif previous is not None and previous.get("latched") and not basis.exists:
+    guard = basis.guard(settings)
+    if previous is not None and previous.get("latched") and not basis.exists:
+        # Kept with what restricts a start: the connection fence (an unknown
+        # one refuses recovery), the incident and the policies to restore.
         _emergency.add(base)
+        guard = {**copy.deepcopy(previous), "latched": True}
+        guard.setdefault("hba_file", None)
     if basis.trusted:
         _on_disk[base] = basis.stored
-    guard = basis.guard(settings)
     if not guard.get("latched"):
         # Another process may have released the latch: a later one must not
         # restore the policies remembered for this one.
@@ -310,14 +314,18 @@ def _restore_policies(
     latch, and no memory latch. Returns what is left to restore: after a
     failure, or once the latch is back.
     """
+
+    def released() -> bool:
+        now = _Basis.read(settings)
+        return (
+            now.trusted
+            and not now.stored.get("latched")
+            and settings.base_data_dir not in _emergency
+        )
+
     left = dict(taken)
     for container_id, policy in taken.items():
-        now = _Basis.read(settings)
-        if (
-            not now.trusted
-            or now.stored.get("latched")
-            or settings.base_data_dir in _emergency
-        ):
+        if not released():
             break
         try:
             container = (containers or {}).get(container_id)
@@ -325,6 +333,9 @@ def _restore_policies(
                 if client is None:
                     continue
                 container = client.containers.get(container_id)
+            # Docker may take a while: a latch may have come meanwhile.
+            if not released():
+                break
             container.update(restart_policy=policy)
         except docker.errors.NotFound:
             pass  # gone: nothing to restore
@@ -405,8 +416,9 @@ def _save(
     the next boot. A memory latch also prevents starts if both writes fail.
     *unchanged* is asked right before the file is replaced or overwritten,
     after the slow fsync: False raises _Conflict and keeps the other write,
-    with the file untouched. _Unsynced after the rename leaves this write in
-    place, perhaps not durably: it is known to be on disk, yet a failure.
+    with the file untouched. _Unsynced after the rename or a full in-place
+    write leaves this write in place, perhaps not durably: visible, yet a
+    failure.
     """
     os.makedirs(settings.base_data_dir, exist_ok=True)
     payload = json.dumps(value, sort_keys=True).encode().ljust(_STATE_SIZE, b" ")
@@ -451,7 +463,11 @@ def _save(
                     raise _Conflict from None
                 f.write(payload)
                 f.flush()
-                os.fsync(f.fileno())
+                try:
+                    os.fsync(f.fileno())
+                except OSError as exc:
+                    # Written in full and visible, perhaps not durably.
+                    raise _Unsynced(*exc.args) from exc
     finally:
         if tmp and os.path.exists(tmp):
             os.unlink(tmp)
@@ -459,8 +475,27 @@ def _save(
 
 def _set_paused(settings: Settings, paused: bool) -> None:
     """Change only the pause: a monitor that reaches the disk reserve saves the
-    latch without waiting for the guard lock, which the caller holds."""
-    _save(settings, {**state(settings), "paused": paused})
+    latch without waiting for the guard lock, which the caller holds.
+
+    So the state is checked right before the write: a latch written meanwhile
+    gets the pause applied, instead of an older state over it.
+    """
+    for _ in range(5):
+        basis = _Basis.read(settings)
+
+        def unchanged(basis: _Basis = basis) -> bool:
+            return _Basis.read(settings) == basis
+
+        try:
+            _save(
+                settings,
+                {**basis.guard(settings), "paused": paused},
+                unchanged=unchanged,
+            )
+            return
+        except _Conflict:
+            continue
+    raise BusyError("WAL guard state keeps changing. Try again later.")
 
 
 def assert_writable(settings: Settings) -> None:
@@ -981,7 +1016,11 @@ def _persist(
             # A rename that happened is on disk all the same: a later release
             # of this latch must be seen as one.
             if isinstance(exc, _Unsynced):
-                _on_disk[settings.base_data_dir] = json.loads(json.dumps(guard))
+                # Only this full write, as read back: not a half one, nor what
+                # another process wrote since.
+                written, now = json.loads(json.dumps(guard)), _Basis.read(settings)
+                if now.trusted and now.stored == written:
+                    _on_disk[settings.base_data_dir] = written
             logger.exception(
                 "Could not persist WAL protection; disabling Docker restarts"
             )
@@ -1034,6 +1073,12 @@ def enforce_stop(
             policies.setdefault(container_id, policy)
     for container in containers:
         if container.id in policies:
+            continue  # recorded, also by another process: its decision stands
+        known = _unsettled.get(settings.base_data_dir, {}).get(container.id)
+        if known is not None:
+            # Disabled by an earlier stop of this process and not given back:
+            # what Docker shows now is that stop's own "no".
+            policies[container.id] = known
             continue
         observed = container.attrs.get("HostConfig", {}).get("RestartPolicy") or {}
         if observed.get("Name") in {"", "no"}:
@@ -1442,6 +1487,10 @@ class Monitor:
                     logger.exception(
                         "Could not reserve WAL guard state; still checking disk safety"
                     )
+                # Its own reservation is no newer decision: decide and compare
+                # from the file as it is now, or as another process created it.
+                guard, basis = _read_guard(settings)
+                emergency = settings.base_data_dir in _emergency
             stuck = may_decide and not local_only and self.guard_busy_since is not None
             failure: Exception | None = None
             try:

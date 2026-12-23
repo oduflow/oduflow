@@ -494,7 +494,11 @@ def wait_fresh_samples(
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
 ) -> list[float]:
-    """Wait for *count* samples newer than the one published now."""
+    """Wait for *count* samples newer than the one published now.
+
+    The first time that can be read is where counting starts: one that is
+    unreadable at first counts nothing as fresh.
+    """
     last = read()
     fresh: list[float] = []
     deadline = clock() + timeout
@@ -507,7 +511,11 @@ def wait_fresh_samples(
             )
         sleep(0.2)
         now = read()
-        if now is not None and (last is None or now > last):
+        if now is None:
+            continue
+        if last is None:
+            last = now
+        elif now > last:
             fresh.append(now)
             last = now
     return fresh

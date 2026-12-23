@@ -137,11 +137,18 @@ class _Clock:
         self.now += seconds
 
 
-def test_fresh_samples_while_the_recover_holds_the_lock():
+@pytest.mark.parametrize(
+    "published",
+    [
+        [100.0, 100.0, 115.0, 115.0, None, 130.0],
+        [None, 100.0, 100.0, 115.0, 130.0],  # counted from the first readable
+    ],
+)
+def test_fresh_samples_while_the_recover_holds_the_lock(published):
     clock = _Clock()
-    published = iter([100.0, 100.0, 115.0, 115.0, None, 130.0])
+    values = iter(published)
     fresh = stand.wait_fresh_samples(
-        lambda: next(published), 2, 40, clock=clock, sleep=clock.sleep
+        lambda: next(values), 2, 40, clock=clock, sleep=clock.sleep
     )
     assert fresh == [115.0, 130.0]
 
@@ -152,8 +159,9 @@ def test_fresh_samples_while_the_recover_holds_the_lock():
         [100.0],  # the server stopped sampling
         [100.0, 115.0],  # one sample, then a failing one that keeps its time
         [None],  # nothing readable at all
+        [None, 100.0, 100.0, 115.0],  # unreadable at first: 100 is no advance
     ],
-    ids=["stopped", "one sample", "unreadable"],
+    ids=["stopped", "one sample", "unreadable", "unreadable at first"],
 )
 def test_no_fresh_samples_is_a_stand_failure(published):
     clock = _Clock()
