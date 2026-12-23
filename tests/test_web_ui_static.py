@@ -447,6 +447,7 @@ def test_share_modal_ignores_stale_loads_and_blocks_unsafe_actions():
     source = _DASHBOARD.read_text(encoding="utf-8")
     names = (
         "_setShareActions",
+        "updateEnvironmentAccess",
         "_renderSharePending",
         "_renderShareError",
         "openShare",
@@ -474,6 +475,8 @@ def test_share_modal_ignores_stale_loads_and_blocks_unsafe_actions():
         var _shareRequestGeneration = 0;
         var _shareBusy = false;
         var _shareResult = null;
+        var cachedEnvs = [{{branch: 'first'}}, {{branch: 'second'}}];
+        function renderEnvironments() {{}}
         var pending = [];
         function fetch(url) {{
           return new Promise(function (resolve) {{ pending.push({{url: url, resolve: resolve}}); }});
@@ -521,6 +524,8 @@ def test_share_modal_ignores_stale_loads_and_blocks_unsafe_actions():
             createDisabledAfterError: element('share-create').disabled,
             rotateDisplay: element('share-rotate').style.display,
             requestCountAfterInvalidRotate: pending.length,
+            cardShared: cachedEnvs[1].ui_shared,
+            staleCardUntouched: cachedEnvs[0].ui_shared === undefined,
             mutation: mutation
           }}));
         }})();
@@ -539,6 +544,8 @@ def test_share_modal_ignores_stale_loads_and_blocks_unsafe_actions():
     assert result["createDisabledAfterError"] is False
     assert result["rotateDisplay"] == "none"
     assert result["requestCountAfterInvalidRotate"] == 3
+    assert result["cardShared"] is False
+    assert result["staleCardUntouched"] is True
     assert result["mutation"] == {
         "disabled": True,
         "requestCount": 1,
@@ -566,8 +573,9 @@ def test_scoped_view_offers_agent_cli():
     of the operator-only items, however the template happens to spell its
     guards."""
     source = _DASHBOARD.read_text(encoding="utf-8")
-    function = _js_function(source, "renderEnvMenu") + _js_function(
-        source, "renderEnvironments"
+    function = "".join(
+        _js_function(source, name)
+        for name in ("renderEnvMenu", "environmentAccessBadges", "renderEnvironments")
     )
     result = _run_node(
         f"""
@@ -602,7 +610,7 @@ def test_scoped_view_offers_agent_cli():
         renderEnvironments([env], true);
         const operator = el.innerHTML;
         const items = [
-          'Agent CLI', 'Agent Chat', 'Info', 'Share UI', 'Delete', 'Recreate'
+          'Agent CLI', 'Agent Chat', 'Info', 'Share UI', 'Publish Odoo', 'Delete', 'Recreate'
         ];
         const has = html => Object.fromEntries(
           items.map(item => [item, html.includes('>' + item + '</button>')])
@@ -618,6 +626,7 @@ def test_scoped_view_offers_agent_cli():
         # and share management / provisioning are denied server-side.
         "Info": False,
         "Share UI": False,
+        "Publish Odoo": False,
         "Delete": False,
         "Recreate": False,
     }

@@ -128,6 +128,7 @@ from oduflow.port_registry import (
 )
 from oduflow.port_registry import rename_env as rename_port_env
 from oduflow.settings import Settings, TeamSettings
+from oduflow.tunnels import manager as tunnel_manager
 
 logger = logging.getLogger("oduflow")
 
@@ -3598,6 +3599,7 @@ def _create_environment_impl(
     rollback.callback(shutil.rmtree, workspace_path, ignore_errors=True)
     if not preserve_access:
         # An interrupted recreate may have left credentials for this free name.
+        tunnel_manager.pause_environment(settings, team, env_name, delete=True)
         _revoke_environment_access(team, env_name)
 
     branch_created = False
@@ -3744,6 +3746,7 @@ def _create_environment_impl(
         odoo_conf_to_copy,
         extra_conf_paths,
         resolve_main_addons_path(repo_path),
+        pinned=tunnel_manager.proxy_overrides(settings, team, env_name),
         odoo_image=odoo_image,
         base_conf_root=base_conf_root,
     )
@@ -5093,6 +5096,10 @@ def delete_environment(
 
     logger.info("Deleting environment", extra={"env_name": env_name})
 
+    tunnel_manager.pause_environment(
+        settings, team, env_name, delete=not preserve_access
+    )
+
     if not preserve_access:
         _forget_agent_environment(client, settings, team, env_name)
         if team.hostname_registry_path or team.data_dir:
@@ -5404,6 +5411,8 @@ def recreate_environment(
         _rollback_env_port(team, env_name, reservation)
         if team.hostname_registry_path or team.data_dir:
             release_hostname(_hostname_registry_path(team), env_name)
+        with contextlib.suppress(Exception):
+            tunnel_manager.pause_environment(settings, team, env_name, delete=True)
         try:
             _revoke_environment_access(team, env_name)
         finally:
@@ -5693,6 +5702,7 @@ def stop_environment(
             f"Environment '{env_name}' does not exist. Use create_environment first."
         )
     _assert_team_owns(odoo_container, settings, team, env_name)
+    tunnel_manager.pause_environment(settings, team, env_name)
     odoo_container.stop()
 
     activity.mark_stopped(team, env_name, by="manual")
@@ -6177,6 +6187,7 @@ def _reapply_odoo_conf(
         generated_conf,
         extra_container_paths,
         main_addons_path,
+        pinned=tunnel_manager.proxy_overrides(settings, team, env_name),
         odoo_image=labels.get(settings.image_label, ""),
         base_conf_root=base_conf_root,
     )
@@ -7853,6 +7864,9 @@ def update_environment(
         # ------------------------------------------------------------------
         # 2. Stop and remove ONLY the container
         # ------------------------------------------------------------------
+        tunnel_manager.pause_environment(
+            settings, team, env_name, delete=bool(rename_to)
+        )
         try:
             container.stop()
         except Exception:

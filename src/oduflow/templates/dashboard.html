@@ -262,9 +262,11 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 10px;
     margin-bottom: 12px;
   }
-  .env-header .left { display: flex; align-items: center; gap: 10px; }
+  .env-header .left { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
   .branch-name { font-weight: 600; font-size: var(--text-lg); }
   .git-branch { font-size: var(--text-xs); color: var(--text-dim); font-weight: 400; font-family: var(--font-mono); }
   /* An environment is reusable: the branch it serves is a property you can
@@ -291,6 +293,22 @@
   .badge-exited  { background: color-mix(in oklab, var(--red) 15%, transparent); color: var(--red); }
   .badge-protected { background: color-mix(in oklab, var(--yellow) 15%, transparent); color: var(--yellow); }
   .badge-cluster-prod { background: color-mix(in oklab, var(--cyan) 15%, transparent); color: var(--cyan); }
+  .badge-access {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    border: 1px solid var(--border);
+    background: transparent;
+    color: var(--text);
+    font-family: inherit;
+    cursor: pointer;
+  }
+  .badge-access svg { width: 14px; height: 14px; flex-shrink: 0; }
+  .badge-access:hover { border-color: currentColor; }
+  .badge-access:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+  .badge-published { background: color-mix(in oklab, var(--cyan) 15%, transparent); color: var(--cyan); }
+  .badge-access-pending { background: color-mix(in oklab, var(--yellow) 15%, transparent); color: var(--yellow); }
+  .badge-access-error { background: color-mix(in oklab, var(--red) 15%, transparent); color: var(--red); }
   .bulk-bar {
     position: sticky;
     top: 8px;
@@ -2798,6 +2816,38 @@
     </div>
   </div>
 </div>
+<div class="modal-overlay" id="public-odoo-modal" onclick="closePublicOdoo(event)">
+  <div class="modal modal-sm">
+    <div class="modal-header">
+      <h2 id="public-odoo-title">Publish Odoo</h2>
+      <button class="modal-close" onclick="closePublicOdoo()" aria-label="Close">&times;</button>
+    </div>
+    <div class="modal-body">
+      <p class="modal-note">Send this HTTPS link to a client to review Odoo. Access follows the normal Odoo login and user permissions. The first publication may briefly restart Odoo to enable HTTPS proxy support.</p>
+      <p class="modal-note" id="public-odoo-status" role="status" aria-live="polite">Loading…</p>
+      <p class="modal-note" id="public-odoo-config" hidden>Select a provider in <a href="/admin" target="_blank" rel="noopener">Server settings → Tunnels</a>.</p>
+      <div class="form-group" id="public-odoo-host-group" hidden>
+        <label for="public-odoo-host">Hostname (optional)</label>
+        <input class="mono-input" id="public-odoo-host" type="text" placeholder="Use the provider default" spellcheck="false" oninput="_publicOdooHostDirty = true">
+      </div>
+      <div class="form-group" id="public-odoo-link-group" hidden>
+        <label for="public-odoo-url">Public Odoo URL</label>
+        <div class="copy-row">
+          <input class="mono-input" id="public-odoo-url" type="text" readonly>
+          <button class="btn" type="button" onclick="copyMcpField('public-odoo-url', 'Odoo URL copied')">Copy</button>
+        </div>
+      </div>
+      <p class="modal-note" id="public-odoo-quick" hidden>The address changes when the tunnel is recreated. Keep this computer and Odoo running while the client reviews it.</p>
+      <div class="form-error" id="public-odoo-error" role="alert" style="display:none;"></div>
+      <div class="form-actions">
+        <button class="btn btn-create" id="public-odoo-publish" type="button" onclick="publicOdooRequest('POST')" disabled>Publish</button>
+        <button class="btn btn-delete" id="public-odoo-disable" type="button" onclick="publicOdooRequest('DELETE')" hidden>Disable public link</button>
+        <button class="btn" type="button" onclick="publicOdooRequest('GET')">Refresh</button>
+        <button class="btn" type="button" onclick="closePublicOdoo()">Close</button>
+      </div>
+    </div>
+  </div>
+</div>
 <div class="modal-overlay" id="share-modal" onclick="closeShare(event)">
   <div class="modal modal-sm">
     <div class="modal-header">
@@ -4003,7 +4053,8 @@ function renderEnvMenu(env, allStopped, dis, showAgent) {
   var access = '<button role="menuitem" title="Scoped MCP endpoint and Secret Key for this environment only" onclick="openMcpAccess(\'' + escAttr(env.branch) + '\')">MCP Access</button>' +
     (SCOPED_ENV
       ? ''
-      : '<button role="menuitem" title="Share a link to this environment only: its dashboard, consoles and coding agent, nothing else" onclick="openShare(\'' + escAttr(env.branch) + '\')">Share UI</button>');
+      : '<button role="menuitem" title="Publish this Odoo over HTTPS for a client to review" onclick="openPublicOdoo(\'' + escAttr(env.branch) + '\')">Publish Odoo</button>' +
+        '<button role="menuitem" title="Share a link to this environment only: its dashboard, consoles and coding agent, nothing else" onclick="openShare(\'' + escAttr(env.branch) + '\')">Share UI</button>');
   var management = SCOPED_ENV ? '' :
     '<button role="menuitem" title="' + (env.note ? 'Edit the note on this environment' : 'Add a note to this environment') + '" onclick="editNote(\'' + escAttr(env.branch) + '\')">' +
       (env.note ? 'Edit note' : 'Add note') + '</button>' +
@@ -4042,6 +4093,37 @@ function renderEnvMenu(env, allStopped, dis, showAgent) {
   return '<div class="menu env-menu" role="menu" aria-label="Environment actions" ' +
     'onclick="envMenuClick(event)" onkeydown="envMenuKeydown(event)">' +
     '<div class="env-menu-page" data-env-menu-page="root">' + root + '</div>' + pages + '</div>';
+}
+
+function environmentAccessBadges(env) {
+  if (SCOPED_ENV) return '';
+  var html = '';
+  var publication = env.public_odoo;
+  var globe = '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><circle cx="10" cy="10" r="8"/><ellipse cx="10" cy="10" rx="3.5" ry="8"/><path d="M2 10h16"/></svg>';
+  var link = '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M8 12l4-4M6.5 8.5l-2 2a3.5 3.5 0 005 5l2-2M8.5 6.5l2-2a3.5 3.5 0 015 5l-2 2"/></svg>';
+  if (publication && (publication.enabled || ['published', 'starting', 'error', 'unknown'].includes(publication.status))) {
+    var states = {
+      published: ['Odoo published', 'badge-published', 'Public Odoo link enabled. Open to copy or disable it.'],
+      starting: ['Odoo publishing', 'badge-access-pending', 'The Odoo tunnel is connecting. Open for its current status.'],
+      stopped: ['Odoo paused', 'badge-access-pending', 'Publication is saved but its connector is stopped. Open for details.'],
+      disabled: ['Odoo paused', 'badge-access-pending', 'Publication is saved but the tunnel provider is disabled.'],
+      error: ['Tunnel error', 'badge-access-error', 'The Odoo tunnel needs attention. Open for details or retry.'],
+      unknown: ['Tunnel unknown', 'badge-access-pending', 'Cannot read the Odoo publication status. Open for details.']
+    };
+    var state = states[publication.status] || states.unknown;
+    html += '<button type="button" class="badge badge-access ' + state[1] + '" title="' + state[2] + '" onclick="openPublicOdoo(\'' + escAttr(env.branch) + '\')">' + globe + state[0] + '</button>';
+  }
+  if (env.ui_shared) {
+    html += '<button type="button" class="badge badge-access" title="A dashboard access link exists. Internet access to Oduflow must be available separately. Open to copy or revoke the link." onclick="openShare(\'' + escAttr(env.branch) + '\')">' + link + 'UI shared</button>';
+  }
+  return html;
+}
+
+function updateEnvironmentAccess(branch, field, value) {
+  var env = cachedEnvs.find(function (item) { return item.branch === branch; });
+  if (!env || JSON.stringify(env[field]) === JSON.stringify(value)) return;
+  env[field] = value;
+  renderEnvironments(cachedEnvs);
 }
 
 function renderEnvironments(envs, force) {
@@ -4150,6 +4232,7 @@ function renderEnvironments(envs, force) {
             (env.status === 'partial' ? ' title="' + env.containers.filter(function(c) { return c.status === 'running'; }).length + ' of ' + env.containers.length + ' containers running"' : '') +
             '>' + esc(env.status) + '</span>' +
           (env.protected ? '<span class="badge badge-protected" title="Stop, Update, Recreate and Delete are disabled">protected</span>' : '') +
+          environmentAccessBadges(env) +
           (busy ? '<span class="badge badge-busy"><span class="spinner" aria-hidden="true"></span>' + esc(busy.op) + '&hellip; <span data-busy-for="' + esc(env.branch) + '">' + _fmtElapsed(Date.now() - busy.started) + '</span></span>' : '') +
         '</div>' +
         '<div class="env-actions">' +
@@ -4621,6 +4704,92 @@ async function openMcpAccess(branch) {
   }
 }
 
+var _publicOdooBranch = '';
+var _publicOdooGeneration = 0;
+var _publicOdooTimer = null;
+var _publicOdooBusy = false;
+var _publicOdooHostDirty = false;
+
+function openPublicOdoo(branch) {
+  _publicOdooGeneration += 1;
+  clearTimeout(_publicOdooTimer);
+  _publicOdooBranch = branch;
+  _publicOdooBusy = false;
+  _publicOdooHostDirty = false;
+  document.getElementById('public-odoo-title').textContent = 'Publish Odoo — ' + branch;
+  document.getElementById('public-odoo-url').value = '';
+  document.getElementById('public-odoo-host').value = '';
+  document.getElementById('public-odoo-link-group').hidden = true;
+  document.getElementById('public-odoo-host-group').hidden = true;
+  document.getElementById('public-odoo-config').hidden = true;
+  document.getElementById('public-odoo-quick').hidden = true;
+  document.getElementById('public-odoo-publish').disabled = true;
+  document.getElementById('public-odoo-disable').hidden = true;
+  document.getElementById('public-odoo-status').textContent = 'Loading…';
+  showModal('public-odoo-modal');
+  publicOdooRequest('GET');
+}
+
+function closePublicOdoo(event) {
+  if (event && event.target !== event.currentTarget) return;
+  _publicOdooGeneration += 1;
+  _publicOdooBranch = '';
+  clearTimeout(_publicOdooTimer);
+  hideModal('public-odoo-modal');
+}
+
+async function publicOdooRequest(method) {
+  if (!_publicOdooBranch || _publicOdooBusy) return;
+  var generation = ++_publicOdooGeneration;
+  clearTimeout(_publicOdooTimer);
+  _publicOdooBusy = true;
+  var publish = document.getElementById('public-odoo-publish');
+  var disable = document.getElementById('public-odoo-disable');
+  var error = document.getElementById('public-odoo-error');
+  publish.disabled = true;
+  disable.disabled = true;
+  error.style.display = 'none';
+  if (method !== 'GET') document.getElementById('public-odoo-status').textContent = method === 'POST' ? 'Publishing…' : 'Disabling…';
+  try {
+    var options = {method: method};
+    if (method === 'POST') {
+      options.headers = {'Content-Type': 'application/json'};
+      options.body = JSON.stringify({hostname: document.getElementById('public-odoo-host').value.trim()});
+    }
+    var response = await fetch(API + '/' + encodeURIComponent(_publicOdooBranch) + '/public-odoo', options);
+    var data = await readResult(response);
+    if (generation !== _publicOdooGeneration) return;
+    if (!data.ok) throw new Error(data.error || 'Cannot manage the public Odoo link');
+    var result = data.result;
+    updateEnvironmentAccess(_publicOdooBranch, 'public_odoo', {enabled: result.enabled, status: result.status});
+    var names = {none: 'Disabled', cloudflare_quick: 'Cloudflare Quick Tunnel', cloudflare: 'Cloudflare Tunnel', ngrok: 'ngrok'};
+    var states = {disabled: 'Not published', starting: 'Connecting', published: 'Published', stopped: 'Odoo stopped', error: 'Error — retrying automatically'};
+    document.getElementById('public-odoo-status').textContent = (names[result.provider] || result.provider) + ' · ' + (states[result.status] || result.status);
+    document.getElementById('public-odoo-config').hidden = result.provider !== 'none';
+    document.getElementById('public-odoo-host-group').hidden = result.provider === 'none' || result.provider === 'cloudflare_quick';
+    document.getElementById('public-odoo-quick').hidden = result.provider !== 'cloudflare_quick';
+    if (method !== 'GET') _publicOdooHostDirty = false;
+    if (!_publicOdooHostDirty) document.getElementById('public-odoo-host').value = result.hostname || '';
+    document.getElementById('public-odoo-url').value = result.url || '';
+    document.getElementById('public-odoo-link-group').hidden = !result.url;
+    publish.textContent = result.enabled ? 'Apply / retry' : 'Publish';
+    publish.disabled = result.provider === 'none';
+    disable.hidden = !result.enabled && result.status !== 'error';
+    if (result.error) { error.textContent = result.error; error.style.display = 'block'; }
+  } catch (exc) {
+    if (generation !== _publicOdooGeneration) return;
+    error.textContent = exc.message;
+    error.style.display = 'block';
+    publish.disabled = false;
+  } finally {
+    if (generation === _publicOdooGeneration) {
+      _publicOdooBusy = false;
+      disable.disabled = false;
+      _publicOdooTimer = setTimeout(function () { publicOdooRequest('GET'); }, 5000);
+    }
+  }
+}
+
 var _shareBranch = '';
 var _shareRequestGeneration = 0;
 var _shareBusy = false;
@@ -4692,6 +4861,7 @@ function renderShare(result) {
   document.getElementById('share-error').style.display = 'none';
   document.getElementById('share-retry').style.display = 'none';
   var shared = !!(result && result.shared);
+  updateEnvironmentAccess(_shareBranch, 'ui_shared', shared);
   document.getElementById('share-url').value = shared ? (result.url || '') : '';
   document.getElementById('share-link-group').style.display = shared ? '' : 'none';
   document.getElementById('share-none').style.display = shared ? 'none' : '';
@@ -10949,6 +11119,7 @@ var MODAL_CLOSERS = {
   'template-settings-modal': closeTemplateSettingsModal,
   'confirm-modal': cancelConfirm,
   'share-modal': closeShare,
+  'public-odoo-modal': closePublicOdoo,
   'note-modal': closeNoteModal,
   'install-modules-modal': closeInstallModules,
   'upgrade-modules-modal': closeUpgradeModules

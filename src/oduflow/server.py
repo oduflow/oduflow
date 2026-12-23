@@ -48,6 +48,7 @@ from oduflow import (
     production_registry,
     quotas,
     reaper,
+    scoped_access,
     secret_store,
 )
 from oduflow import settings as settings_module
@@ -2757,6 +2758,10 @@ def get_environment_info(env_name: str, ctx: Context | None = None) -> str:
 
     Returns database name, URL, repository, image, template, extra addons,
     workspace path, container status, and CPU/RAM stats.
+    With full team access, also returns the saved public Odoo publication
+    status, provider, URL (only when published), errors, and whether Share UI
+    is enabled. Share keys are never returned. Use this tool to check a
+    starting publication; publication status is not a live reachability check.
 
     Fails with a not-found error if the environment does not exist.
 
@@ -2810,6 +2815,34 @@ def get_environment_info(env_name: str, ctx: Context | None = None) -> str:
         lines.append(f"Extra addons: {addons}")
     if info.get("env_vars"):
         lines.append(f"Env vars: {_env_pairs(info['env_vars'])}")
+    # Publication metadata remains operator-only, as in the dashboard API.
+    if (
+        not scoped_access.scoped_env_from_request()
+        and not scoped_access.env_from_access_token()
+    ):
+        from oduflow.tunnels.manager import status as publication_status
+
+        try:
+            publication = publication_status(settings, team, env_name)
+        except FlowError as exc:
+            # Optional publication metadata must not hide the environment's
+            # ordinary diagnostics when its registry cannot be read.
+            lines.extend(["Public Odoo: unknown", f"Tunnel error: {exc}"])
+        else:
+            lines.append(f"Public Odoo: {publication['status']}")
+            lines.append(
+                f"Publication enabled: {'yes' if publication['enabled'] else 'no'}"
+            )
+            if publication["url"]:
+                lines.append(f"Public URL: {publication['url']}")
+            if publication["hostname"]:
+                lines.append(f"Public hostname: {publication['hostname']}")
+            if publication["error"]:
+                lines.append(f"Tunnel error: {publication['error']}")
+        lines.append(f"Tunnel provider: {settings.tunnel.provider}")
+        lines.append(
+            f"UI shared: {'yes' if env_name in env_share.shared_environments(team) else 'no'}"
+        )
     if info.get("workspace"):
         lines.append(f"Workspace: {info['workspace']}")
     for key in ("odoo", "db"):
@@ -2872,6 +2905,41 @@ def start_environment(
                 "Warning: Odoo did not become ready within 120 seconds. Check logs with get_environment_logs."
             )
     return "\n".join(lines)
+
+
+@mcp.tool()
+@handle_errors
+@with_env_lock
+def publish_environment(
+    env_name: str, hostname: str = "", ctx: Context | None = None
+) -> str:
+    """Publish this Odoo environment over HTTPS using the configured tunnel provider.
+
+    This publishes Odoo, with its existing login and permissions. It does not
+    grant dashboard access. hostname is optional; Quick Tunnel assigns its own.
+    The first publication may restart Odoo to enable proxy mode. Use
+    get_environment_info to check a starting publication. Automatic retry
+    and restoration run while the Oduflow server is running.
+    """
+    from oduflow.tunnels.manager import publish
+
+    _reject_prod_env(env_name)
+    return json.dumps(
+        publish(_get_settings(), _resolve_team(ctx), env_name, hostname), indent=2
+    )
+
+
+@mcp.tool()
+@handle_errors
+@with_env_lock
+def unpublish_environment(env_name: str, ctx: Context | None = None) -> str:
+    """Revoke this environment's public Odoo tunnel and remove its owned routes."""
+    from oduflow.tunnels.manager import unpublish
+
+    _reject_prod_env(env_name)
+    return json.dumps(
+        unpublish(_get_settings(), _resolve_team(ctx), env_name), indent=2
+    )
 
 
 @mcp.tool()
@@ -9552,10 +9620,16 @@ def _start_stdio() -> None:
     from oduflow.wal_monitor import start_monitor
 
     start_monitor(_get_settings)
+    from oduflow.tunnels.manager import Worker as TunnelWorker
+
+    tunnel_worker = TunnelWorker(_get_settings, _locks)
+    tunnel_worker.start()
     try:
         asyncio.run(mcp.run_stdio_async())
     except KeyboardInterrupt:
         logger.info("Shutting down.")
+    finally:
+        tunnel_worker.stop()
 
 
 def _traefik_forwarded_allow_ips(settings: Settings) -> list[str]:
@@ -9748,7 +9822,14 @@ def _start_http() -> None:
     server = uvicorn.Server(config)
     global _uvicorn_server
     _uvicorn_server = server
-    server.run()
+    from oduflow.tunnels.manager import Worker as TunnelWorker
+
+    tunnel_worker = TunnelWorker(_get_settings, _locks)
+    tunnel_worker.start()
+    try:
+        server.run()
+    finally:
+        tunnel_worker.stop()
     if _restart_requested.is_set():
         _reexec()
     if not server.started:
