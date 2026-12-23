@@ -4,6 +4,8 @@ import json
 import logging
 import os
 import re
+import subprocess
+import sys
 import tarfile
 from contextlib import ExitStack
 from unittest.mock import MagicMock, patch
@@ -3009,9 +3011,102 @@ class TestAutoInstallReadiness:
         assert container.exec_run.call_count == 3
         expected_probe = env_ops._odoo_registry_probe("oduflow_1_feature")
         assert all(
-            call.args[0] == expected_probe for call in container.exec_run.call_args_list
+            call.args[0][:-1] == expected_probe
+            for call in container.exec_run.call_args_list
         )
         assert mock_sleep.call_count == 2
+
+    def test_slow_login_uses_remaining_budget_after_connection_refused(self):
+        with (
+            patch.object(
+                env_ops, "execute", side_effect=[(1, b"Connection refused"), (0, b"")]
+            ) as execute,
+            patch.object(env_ops.time, "monotonic", side_effect=[0, 1, 3, 81]),
+            patch.object(env_ops.time, "sleep") as sleep,
+        ):
+            result = env_ops._wait_for_container_odoo_ready(MagicMock(), "db")
+        assert result.ready and result.elapsed_seconds == 81
+        sleep.assert_called_once_with(2)
+        assert [float(c.args[1][-1]) for c in execute.call_args_list] == [120, 117]
+        assert [c.kwargs["seconds"] for c in execute.call_args_list] == [122, 119]
+
+    @pytest.mark.parametrize(
+        ("code", "finished", "error"),
+        [(124, 119.9, "timed out"), (124, 120, "timed out"), (137, 122, "killed")],
+    )
+    def test_probe_timeout_never_retries(self, code, finished, error):
+        container = MagicMock()
+        container.exec_run.return_value = (code, b"")
+        with (
+            patch.object(env_ops.time, "monotonic", side_effect=[0, finished]),
+            patch.object(env_ops.time, "sleep") as sleep,
+        ):
+            result = env_ops._wait_for_container_odoo_ready(
+                container, "db", accept_http_errors=True
+            )
+        assert not result.ready and result.attempts == 1
+        assert error in result.last_error
+        sleep.assert_not_called()
+
+    @pytest.mark.parametrize("start_rejected", [False, True])
+    def test_container_restart_under_probe_is_retried(self, start_rejected):
+        # A real Container exercises bounded.execute, which turns a start
+        # rejected by a restarting container into a FlowError.
+        api = MagicMock()
+        container = docker.models.containers.Container(
+            attrs={"Id": "odoo"}, client=MagicMock(api=api)
+        )
+        first_start = (
+            docker.errors.APIError("container is restarting")
+            if start_rejected
+            else iter([])
+        )
+        api.exec_create.return_value = {"Id": "exec"}
+        api.exec_start.side_effect = [first_start, iter([])]
+        api.exec_inspect.side_effect = [
+            {"Running": False, "ExitCode": None if start_rejected else 137},
+            {"Running": False, "ExitCode": 0},
+        ]
+        with patch.object(env_ops.time, "sleep") as sleep:
+            result = env_ops._wait_for_container_odoo_ready(container, "db")
+        assert result.ready and result.attempts == 2
+        sleep.assert_called_once_with(2)
+
+    def test_progress_log_does_not_burst_after_slow_probe(self, caplog):
+        container = MagicMock()
+        container.exec_run.side_effect = [(1, b"HTTP 500"), (1, b"HTTP 500"), (0, b"")]
+        with (
+            patch.object(
+                env_ops.time, "monotonic", side_effect=[0, 90, 92, 93, 95, 96]
+            ),
+            patch.object(env_ops.time, "sleep"),
+            caplog.at_level(logging.INFO, logger="oduflow"),
+        ):
+            result = env_ops._wait_for_container_odoo_ready(container, "db")
+        assert result.ready
+        assert caplog.text.count("Still waiting") == 1
+
+    def test_probe_timer_interrupts_blocked_opener(self):
+        # Run the actual signal handler in a child so pytest keeps its own timers.
+        script = env_ops._odoo_registry_probe("db", accept_http_errors=True)[2]
+        stub = (
+            "import time, urllib.request\n"
+            "urllib.request.OpenerDirector.open = lambda *a, **kw: time.sleep(3)\n"
+        )
+        result = subprocess.run([sys.executable, "-c", stub + script, "0.1"], timeout=5)
+        assert result.returncode == 124
+
+    def test_no_retry_after_deadline_during_sleep(self):
+        container = MagicMock()
+        container.exec_run.return_value = (1, b"HTTP 500")
+        with (
+            patch.object(env_ops.time, "monotonic", side_effect=[0, 119.5, 120]),
+            patch.object(env_ops.time, "sleep") as sleep,
+        ):
+            result = env_ops._wait_for_container_odoo_ready(container, "db")
+        assert not result.ready and result.attempts == 1
+        assert result.last_error == "HTTP 500"
+        sleep.assert_called_once_with(0.5)
 
     def test_wait_times_out_after_last_failed_probe(self):
         container = MagicMock()
@@ -3033,7 +3128,7 @@ class TestAutoInstallReadiness:
         assert result.timeout_seconds == 1
         assert result.last_error == "not ready"
         container.exec_run.assert_called_once_with(
-            env_ops._odoo_registry_probe("oduflow_1_feature")
+            [*env_ops._odoo_registry_probe("oduflow_1_feature"), "1.0"]
         )
         mock_sleep.assert_not_called()
 
@@ -3153,7 +3248,12 @@ class TestTemplateModuleUpgrade:
         )
 
         container.exec_run.assert_called_once_with(
-            env_ops._odoo_registry_probe("oduflow_1_feature", accept_http_errors=True)
+            [
+                *env_ops._odoo_registry_probe(
+                    "oduflow_1_feature", accept_http_errors=True
+                ),
+                "120.0",
+            ]
         )
 
     @patch(

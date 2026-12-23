@@ -5,6 +5,7 @@ import datetime
 import errno
 import json
 import logging
+import math
 import os
 import pathlib
 import re
@@ -1903,6 +1904,7 @@ def _odoo_registry_probe(env_db: str, *, accept_http_errors: bool = False) -> li
     script = "\n".join(
         [
             "import http.cookiejar",
+            "import signal",
             "import sys",
             "import urllib.error",
             "import urllib.parse",
@@ -1914,7 +1916,11 @@ def _odoo_registry_probe(env_db: str, *, accept_http_errors: bool = False) -> li
             ")",
             "url = 'http://127.0.0.1:8069/web/login?' + urllib.parse.urlencode({'db': db})",
             "try:",
-            "    response = opener.open(url, timeout=5)",
+            # urllib resets socket timeouts on redirects. One real-time timer
+            # bounds the whole login, including database selection.
+            "    signal.signal(signal.SIGALRM, lambda *_: sys.exit(124))",
+            "    signal.setitimer(signal.ITIMER_REAL, float(sys.argv[1]))",
+            "    response = opener.open(url, timeout=None)",
             "    if response.status != 200:",
             "        raise RuntimeError(f'HTTP {response.status}')",
             *answered,
@@ -1964,10 +1970,18 @@ def _wait_for_container_odoo_ready(
     attempts = 0
     last_error = "readiness probe has not run"
     next_progress_log = 30.0
-    while True:
+    now = started
+    while now < deadline:
+        remaining = deadline - now
         attempts += 1
         try:
-            exit_code, output = execute(container, probe, seconds=15, limit=64 * 1024)
+            # Give Docker a little extra time to start Python and drain output.
+            exit_code, output = execute(
+                container,
+                [*probe, str(remaining)],
+                seconds=math.ceil(remaining) + 2,
+                limit=64 * 1024,
+            )
             output_str = (
                 output.decode("utf-8", errors="replace")
                 if isinstance(output, bytes)
@@ -1980,21 +1994,28 @@ def _wait_for_container_odoo_ready(
                     attempts=attempts,
                     timeout_seconds=timeout,
                 )
-            last_error = output_str or f"probe exited with code {exit_code}"
-        except docker.errors.APIError as exc:
-            # The container may briefly reject execs while restarting after a
-            # dependency install. Treat that exactly like a failed probe.
+            # Odoo keeps serving an abandoned request. Retrying after a
+            # timeout can exhaust its connection pool during a cold start.
+            if exit_code == 124:
+                last_error = output_str or "registry probe timed out (exit 124)"
+                now = time.monotonic()
+                break
+            # Before the deadline, 137 is not our timeout: the container died
+            # or restarted under the probe. The deadline check below still
+            # ends the wait when the outer timeout killed it.
+            last_error = output_str or (
+                "registry probe was killed (exit 137)"
+                if exit_code == 137
+                else f"probe exited with code {exit_code}"
+            )
+        except (docker.errors.APIError, FlowError) as exc:
+            # Restarting containers and exhausted I/O slots can reject execs.
+            # execute() reports its own timeout only after our deadline.
             last_error = f"Docker exec failed: {exc}"
         now = time.monotonic()
         elapsed = now - started
         if now >= deadline:
-            return _OdooReadinessResult(
-                ready=False,
-                elapsed_seconds=round(elapsed, 1),
-                attempts=attempts,
-                timeout_seconds=timeout,
-                last_error=last_error[-2000:],
-            )
+            break
         if elapsed >= next_progress_log:
             logger.info(
                 "Still waiting for serving Odoo registry for '%s' after %.0f seconds: %s",
@@ -2002,8 +2023,18 @@ def _wait_for_container_odoo_ready(
                 elapsed,
                 last_error[-500:],
             )
-            next_progress_log += 30.0
-        time.sleep(2)
+            # One probe can outlast several intervals.
+            next_progress_log = elapsed + 30.0
+        time.sleep(min(2, deadline - now))
+        now = time.monotonic()
+
+    return _OdooReadinessResult(
+        ready=False,
+        elapsed_seconds=round(now - started, 1),
+        attempts=attempts,
+        timeout_seconds=timeout,
+        last_error=last_error[-2000:],
+    )
 
 
 def _recent_container_logs(container: Any, tail: int = 200) -> str:
