@@ -1315,7 +1315,7 @@ class TestAgentInstructionsTool:
 
 class TestInfoTool:
     @pytest.fixture(autouse=True)
-    def access_settings(self, tmp_path, monkeypatch):
+    def access_settings(self, tmp_path):
         from oduflow import server
 
         team = replace(TEST_TEAM, data_dir=str(tmp_path / "team"))
@@ -1325,9 +1325,11 @@ class TestInfoTool:
             teams={team.team_id: team},
             tunnel=TunnelSettings(provider="cloudflare_quick"),
         )
-        monkeypatch.setattr(server, "_settings", settings)
-        monkeypatch.setattr(server, "_resolve_team", lambda ctx: team)
-        return settings, team
+        with (
+            patch.object(server, "_settings", settings),
+            patch.object(server, "_resolve_team", return_value=team),
+        ):
+            yield settings, team
 
     @pytest.fixture
     def basic_info(self):

@@ -254,8 +254,12 @@ def _parse_tunnel_section(raw: object) -> TunnelSettings:
         if not isinstance(value, str):
             raise ValueError(f"[tunnel].{name} must be a string")
         values[name] = value.strip()
-    for name in ("provider", "ngrok_domain", "cloudflare_domain"):
-        values[name] = values[name].lower()
+    values["provider"] = values["provider"].lower()
+    for name in ("ngrok_domain", "cloudflare_domain"):
+        if values[name]:
+            from oduflow.naming import validate_domain
+
+            values[name] = validate_domain(values[name])
     result = TunnelSettings(**values)
     result.validate()
     return result

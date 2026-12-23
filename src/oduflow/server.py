@@ -9641,6 +9641,7 @@ def _warn_local_path_security(settings: Settings) -> None:
 def _start_stdio() -> None:
     """Start the MCP server (stdio transport)."""
     import asyncio
+    import signal
 
     from oduflow.backup_scheduler import start_backup_scheduler
 
@@ -9660,13 +9661,15 @@ def _start_stdio() -> None:
     # Only requests of this server check Traefik before publishing routes:
     # unlike HTTP startup, stdio startup kept the proxy it found.
     _serving_stdio_mcp = True
+    previous = signal.signal(signal.SIGTERM, signal.default_int_handler)
     try:
         asyncio.run(mcp.run_stdio_async())
     except KeyboardInterrupt:
         logger.info("Shutting down.")
     finally:
-        tunnel_worker.stop()
         _serving_stdio_mcp = False
+        tunnel_worker.stop()
+        signal.signal(signal.SIGTERM, previous)
 
 
 def _traefik_forwarded_allow_ips(settings: Settings) -> list[str]:
@@ -9841,7 +9844,7 @@ def _start_http() -> None:
     # StreamableHTTP streams (SSE GET/keep-alive) that never close on their own,
     # so without a cap uvicorn waits indefinitely on SIGTERM and systemd escalates
     # to SIGKILL after TimeoutStopSec (~90s). Force-close lingering connections
-    # after 10s so a stop/restart completes cleanly instead of being killed.
+    # after 5s to leave time for lifespan teardown within Docker's 10s grace.
     # Server/Config instead of uvicorn.run() so the console's restart can stop
     # the server gracefully without a signal (uvicorn re-raises captured
     # signals after shutdown, which would kill the process before re-exec).
@@ -9850,7 +9853,7 @@ def _start_http() -> None:
         host=host,
         port=port,
         ws="websockets-sansio",
-        timeout_graceful_shutdown=10,
+        timeout_graceful_shutdown=5,
         proxy_headers=True,
         forwarded_allow_ips=forwarded_allow_ips,
         # Follow --log-level, so its access log is quieted along with ours.

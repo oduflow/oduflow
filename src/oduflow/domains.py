@@ -185,12 +185,20 @@ def build_name_index(
                     tuple(d.lower().rstrip(".") for d in domains if d),
                 )
             )
-    return NameIndex(
-        productions=tuple(productions),
-        live=_live_host_rules(
-            settings, own_team=own_team, exclude_env=exclude_env, client=client
-        ),
+    live = _live_host_rules(
+        settings, own_team=own_team, exclude_env=exclude_env, client=client
     )
+    from oduflow.tunnels import store
+
+    if store.exists(settings):
+        registry = store.read(settings)
+        for pending in registry.get("cleanup", {}).values():
+            if host := pending["remote"].get("hostname"):
+                live.setdefault(host, ("", "pending Cloudflare cleanup", host))
+        for item in registry["publications"].values():
+            if host := item.get("reserved_host"):
+                live.setdefault(host, (item["team_id"], "tunnel", item["env_name"]))
+    return NameIndex(productions=tuple(productions), live=live)
 
 
 def find_owner(
@@ -239,7 +247,7 @@ def find_owner(
     owner = index.live.get(fqdn)
     if owner:
         team_id, kind, resource = owner
-        excluded = exclude_env if kind == "environment" else exclude_service
+        excluded = {"environment": exclude_env, "service": exclude_service}.get(kind)
         if not (team_id == own_team and resource == excluded):
             return f"{kind} '{resource}' (team '{team_id}')"
     return ""

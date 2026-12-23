@@ -22,6 +22,8 @@ from oduflow.naming import get_resource_name, get_team_network_name
 from oduflow.settings import Settings, TeamSettings, TunnelSettings
 from oduflow.tunnels import cloudflare, containers, manager, ngrok, store
 
+_cloudflare_stop = cloudflare.stop
+
 
 @pytest.fixture
 def settings(tmp_path):
@@ -63,10 +65,17 @@ def runtime(settings, monkeypatch):
     )
     monkeypatch.setattr(manager, "get_client", lambda: client)
     events = []
+    monkeypatch.setattr(
+        containers, "remove", lambda *args, **kwargs: events.append(("stop",))
+    )
 
     def publish(client, settings, team, record, registry, upstream):
         events.append(("publish", record["provider"], upstream))
         record["connector"] = "connector-" + record["id"]
+        if record["provider"] == "ngrok":
+            return "https://" + (
+                record.get("reserved_host") or record["id"] + ".ngrok.app"
+            )
         return "https://demo.example.com"
 
     def stop(client, record, registry, **kwargs):
@@ -507,6 +516,8 @@ def test_cloudflare_revoke_recovers_lost_create_response_and_preserves_foreign_d
 
         monkeypatch.setattr(cloudflare, "request", request)
         cloudflare.stop(Mock(), record, registry, delete=True)
+        assert events == ["connector-removed"]
+        cloudflare.cleanup(registry.data["cleanup"][record["id"]], registry)
         assert events[0] == "connector-removed"
         deletes = [e[1] for e in events[1:] if e[0] == "DELETE"]
         assert len(deletes) == 2
@@ -698,10 +709,14 @@ def test_shutdown_skips_remaining_work_and_removes_connectors(
     try:
         assert started.wait(5)
     finally:
-        worker.stop_event.set()
-        release.set()
-        worker.stop()
-    assert [event[0] for event in runtime.events] == ["publish", "stop", "stop"]
+        try:
+            worker.stop()
+            assert not release.is_set()
+            assert [event[0] for event in runtime.events] == ["publish", "stop", "stop"]
+        finally:
+            release.set()
+            worker.thread.join(2)
+    assert manager.status(settings, runtime.team, "feature/x")["status"] == "stopped"
 
 
 def test_root_writes_use_data_directory_owner(settings, runtime, monkeypatch, tmp_path):
@@ -734,17 +749,16 @@ def test_delete_closes_local_connector_before_offline_dns_cleanup(
     with store.Registry(settings) as registry:
         registry.publications[key]["remote"] = {"tunnel_id": "managed"}
 
-    def offline(client, record, registry, *, delete):
-        record.pop("connector", None)
-        if delete:
-            raise FlowError("offline")
-
-    monkeypatch.setattr(cloudflare, "stop", offline)
+    monkeypatch.setattr(cloudflare, "stop", _cloudflare_stop)
+    monkeypatch.setattr(containers, "remove", Mock())
+    offline = Mock(side_effect=FlowError("offline"))
+    monkeypatch.setattr(cloudflare, "request", offline)
     manager.pause_environment(settings, runtime.team, "feature/x", delete=True)
-    record = store.read(settings)["publications"][key]
-    assert not record["desired"] and not record.get("connector")
+    assert not store.read(settings)["publications"]
+    assert store.read(settings)["cleanup"]
     manager.sweep(lambda: settings, LockManager())
-    assert manager.status(settings, runtime.team, "feature/x")["error"] == "offline"
+    manager.sweep(lambda: settings, LockManager())
+    offline.assert_called_once()
     manager.pause_environment(settings, runtime.team, "feature/x", delete=True)
     assert not manager.proxy_overrides(settings, runtime.team, "feature/x")
 
@@ -828,4 +842,206 @@ def test_only_last_server_closes_public_links(settings, runtime, monkeypatch):
         )
     finally:
         second.stop()
+    assert manager.status(settings, runtime.team, "feature/x")["status"] == "stopped"
+
+
+def test_sibling_worker_uses_live_team_and_provider(settings, runtime, tmp_path):
+    path = tmp_path / "oduflow.toml"
+    path.write_text('[team.1]\n[tunnel]\nprovider = "cloudflare_quick"\n')
+    manager.publish(settings, runtime.team, "feature/x")
+    stale = replace(settings, toml_path=str(path), teams={})
+    manager.sweep(lambda: stale, LockManager())
+    assert manager.status(settings, runtime.team, "feature/x")["status"] == "published"
+    path.write_text('[team.1]\n[tunnel]\nprovider = "none"\n')
+    manager.sweep(lambda: stale, LockManager())
+    runtime.events.clear()
+    manager.sweep(lambda: stale, LockManager())
+    assert runtime.events == []
+    with pytest.raises(FlowError, match="Select a tunnel provider"):
+        manager.publish(stale, runtime.team, "feature/x")
+    assert not store.read(stale)["publications"][store.key("1", "feature/x")].get(
+        "connector"
+    )
+
+
+def test_tunnel_domains_are_canonical():
+    settings = Settings.from_raw(
+        {
+            "team": {"1": {}},
+            "tunnel": {
+                "cloudflare_domain": "Example.COM.",
+                "ngrok_domain": "Foo.NGROK.app.",
+            },
+        },
+        "",
+    )
+    assert settings.tunnel.cloudflare_domain == "example.com"
+    assert settings.tunnel.ngrok_domain == "foo.ngrok.app"
+
+
+def test_tunnel_and_route_hostname_ownership_is_reciprocal(settings, runtime):
+    from oduflow.domains import assert_public_hostname_free
+
+    settings = _managed(settings)
+    settings.teams["2"] = TeamSettings(
+        team_id="2",
+        hostname="dash.demo.example.com",
+        base_domain="other.demo.example.com",
+    )
+    for host in ("dash.demo.example.com", "x.other.demo.example.com"):
+        result = manager.publish(settings, runtime.team, "feature/x", host)
+        assert result["status"] == "error" and "team '2'" in result["error"]
+    assert not any(e[0] == "publish" for e in runtime.events)
+    hostname = "approved.demo.example.com"
+    assert (
+        manager.publish(settings, runtime.team, "feature/x", hostname)["status"]
+        == "published"
+    )
+    with pytest.raises(ConflictError, match="tunnel"):
+        assert_public_hostname_free(
+            settings, hostname, own_team="1", exclude_env="feature/x"
+        )
+
+
+def test_paused_ngrok_retains_assigned_domain(settings, runtime, monkeypatch):
+    settings = replace(
+        settings, tunnel=TunnelSettings(provider="ngrok", ngrok_authtoken="token")
+    )
+    result = manager.publish(settings, runtime.team, "feature/x")
+    host = result["url"].removeprefix("https://")
+    manager.pause_environment(settings, runtime.team, "feature/x")
+    with pytest.raises(ConflictError, match="already assigned"):
+        manager.publish(settings, runtime.team, "second", host)
+
+    def assigned(client, settings, team, record, registry, upstream):
+        record["connector"] = "unexpected"
+        return result["url"]
+
+    monkeypatch.setattr(ngrok, "publish", assigned)
+    assert manager.publish(settings, runtime.team, "second")["status"] == "error"
+    assert runtime.events[-1][:2] == ("stop", "ngrok")
+
+
+def test_cleanup_failure_does_not_block_quick_tunnel(settings, runtime, monkeypatch):
+    managed = _managed(settings)
+    manager.publish(managed, runtime.team, "feature/x")
+    key = store.key("1", "feature/x")
+    with store.Registry(settings) as registry:
+        record = registry.publications[key]
+        old_id = record["id"]
+        record["remote"] = {"tunnel_id": "managed", "hostname": record["reserved_host"]}
+    monkeypatch.setattr(cloudflare, "stop", _cloudflare_stop)
+    offline = Mock(side_effect=FlowError("unauthorized"))
+    monkeypatch.setattr(cloudflare, "request", offline)
+    for _ in range(2):
+        manager.sweep(lambda: settings, LockManager())
+    offline.assert_called_once()
+    data = store.read(settings)
+    assert data["publications"][key]["id"] != old_id
+    assert old_id in data["cleanup"]
+    assert manager.status(settings, runtime.team, "feature/x")["status"] == "published"
+    manager.pause_environment(settings, runtime.team, "feature/x", delete=True)
+    assert manager.publish(settings, runtime.team, "feature/x")["status"] == "published"
+
+
+def test_slow_provider_does_not_block_other_link(settings, runtime, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    manager.publish(settings, runtime.team, "second")
+    started, release = Event(), Event()
+    publish = cloudflare.publish
+
+    def slow(*args):
+        started.set()
+        assert release.wait(5)
+        return publish(*args)
+
+    monkeypatch.setattr(cloudflare, "publish", slow)
+    with ThreadPoolExecutor(2) as pool:
+        future = pool.submit(manager.publish, settings, runtime.team, "feature/x")
+        try:
+            assert started.wait(3)
+            revoked = pool.submit(manager.unpublish, settings, runtime.team, "second")
+            assert revoked.result(timeout=2)["status"] == "disabled"
+        finally:
+            release.set()
+        assert future.result()["status"] == "published"
+    assert set(store.read(settings)["publications"]) == {store.key("1", "feature/x")}
+
+
+def test_recreate_interrupted_config_upload(settings):
+    client = Mock()
+    interrupted = client.containers.get.return_value
+    interrupted.status = "created"
+    interrupted.labels = {
+        containers.INSTANCE: "instance",
+        containers.FINGERPRINT: containers.fingerprint(
+            ["image", ["run"], "token", None]
+        ),
+    }
+    result = containers.ensure(
+        client,
+        settings,
+        settings.teams["1"],
+        "instance",
+        "connector",
+        "image",
+        ["run"],
+        "token",
+    )
+    interrupted.remove.assert_called_once_with(force=True)
+    interrupted.start.assert_not_called()
+    result.put_archive.assert_called_once()
+    result.start.assert_called_once()
+
+
+def test_ngrok_retries_session_startup(settings, monkeypatch):
+    settings = replace(
+        settings, tunnel=TunnelSettings(provider="ngrok", ngrok_authtoken="token")
+    )
+    monkeypatch.setattr(containers, "ensure", Mock())
+    api = Mock(
+        side_effect=[(404, {}), (503, {}), (201, {"url": "https://demo.ngrok.app"})]
+    )
+    monkeypatch.setattr(containers, "ngrok_request", api)
+    with store.Registry(settings) as registry:
+        record = _record(settings, registry)
+        assert (
+            ngrok.publish(
+                Mock(),
+                settings,
+                settings.teams["1"],
+                record,
+                registry,
+                "http://odoo:8069",
+            )
+            == "https://demo.ngrok.app"
+        )
+    assert [c.args[1] for c in api.call_args_list] == ["GET", "POST", "POST"]
+
+
+def test_stdio_sigterm_runs_teardown(settings, runtime, monkeypatch):
+    import signal
+
+    from oduflow import backup_scheduler, server, wal_monitor
+
+    manager.publish(settings, runtime.team, "feature/x")
+    previous = signal.getsignal(signal.SIGTERM)
+    monkeypatch.setattr(server, "_get_settings", lambda: settings)
+    monkeypatch.setattr(server, "_warn_local_path_security", Mock())
+    monkeypatch.setattr(server.reaper, "start_reaper", Mock())
+    monkeypatch.setattr(server.branding, "start_grace_renewal", Mock())
+    monkeypatch.setattr(backup_scheduler, "start_backup_scheduler", Mock())
+    monkeypatch.setattr(wal_monitor, "start_monitor", Mock())
+    monkeypatch.setattr(manager, "sweep", Mock())
+
+    async def terminate():
+        handler = signal.getsignal(signal.SIGTERM)
+        assert callable(handler)
+        handler(signal.SIGTERM, None)
+
+    monkeypatch.setattr(server.mcp, "run_stdio_async", terminate)
+    server._start_stdio()
+    assert signal.getsignal(signal.SIGTERM) == previous
     assert manager.status(settings, runtime.team, "feature/x")["status"] == "stopped"

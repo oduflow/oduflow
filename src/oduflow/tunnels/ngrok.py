@@ -72,6 +72,7 @@ def publish(
         ["start", "--none", "--config", "/run/oduflow/config"],
         config,
         entrypoint=ENTRYPOINT,
+        stop=registry.stop,
     )
     path = "/api/endpoints/" + quote(record["id"], safe="")
     # Docker start returns before the local agent API is necessarily listening.
@@ -95,12 +96,21 @@ def publish(
             "upstream": {"url": upstream},
             "inspect": False,
         }
-        domain = record.get("hostname") or settings.tunnel.ngrok_domain
+        domain = (
+            record.get("hostname")
+            or settings.tunnel.ngrok_domain
+            or record.get("reserved_host")
+        )
         if domain:
             body["url"] = f"https://{domain}"
-        status, data = containers.ngrok_request(
-            container, "POST", "/api/endpoints", body
-        )
+        # The local API may be up before the outbound session is ready.
+        for attempt in range(5):
+            status, data = containers.ngrok_request(
+                container, "POST", "/api/endpoints", body
+            )
+            if status != 503 or attempt == 4:
+                break
+            time.sleep(0.25)
     if status not in (200, 201):
         raise _error(data)
     url = str(data.get("url", ""))

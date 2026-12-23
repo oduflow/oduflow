@@ -65,6 +65,16 @@ def request(config: dict[str, Any], method: str, path: str, **kwargs: Any) -> An
         ) from exc
 
 
+def managed_hostname(record: dict[str, Any]) -> str:
+    slug = (
+        slugify_branch(record["env_name"]).replace("_", "-")[:30].strip("-") or "odoo"
+    )
+    return validate_domain(
+        record.get("hostname")
+        or f"{slug}-{record['id'][:8]}.{record['config']['cloudflare_domain']}"
+    )
+
+
 def publish(
     client: Any,
     settings: Settings,
@@ -94,6 +104,7 @@ def publish(
                 "--url",
                 upstream,
             ],
+            stop=registry.stop,
         )
         connected, url = _connection(container, record)
         return url if connected and url else None
@@ -102,13 +113,7 @@ def publish(
     remote = record.setdefault("remote", {})
     account = f"/accounts/{config['cloudflare_account_id']}/cfd_tunnel"
     zone = f"/zones/{config['cloudflare_zone_id']}/dns_records"
-    slug = (
-        slugify_branch(record["env_name"]).replace("_", "-")[:30].strip("-") or "odoo"
-    )
-    hostname = validate_domain(
-        record.get("hostname")
-        or f"{slug}-{record['id'][:8]}.{config['cloudflare_domain']}"
-    )
+    hostname = managed_hostname(record)
     # Persist a deterministic remote name before allocation, so a retry can
     # recover a create whose response was lost without making a second tunnel.
     tunnel_name = f"oduflow-{registry.data['instance'][:8]}-{record['id']}"
@@ -190,6 +195,7 @@ def publish(
         settings.tunnel.cloudflared_image,
         ["tunnel", "--no-autoupdate", "run", "--token-file", "/run/oduflow/config"],
         remote["token"],
+        stop=registry.stop,
     )
     connected, _ = _connection(container, record)
     return f"https://{hostname}" if connected else None
@@ -202,8 +208,15 @@ def stop(
     if name:
         containers.remove(client, name, registry.data["instance"])
         record.pop("connector", None)
-    if not delete or record["provider"] != "cloudflare":
-        return
+    if delete and record.get("remote"):
+        registry.data.setdefault("cleanup", {})[record["id"]] = {
+            "id": record["id"],
+            "config": record["config"],
+            "remote": record.pop("remote"),
+        }
+
+
+def cleanup(record: dict[str, Any], registry: Registry) -> None:
     config = record["config"]
     remote = record.get("remote", {})
     account = f"/accounts/{config['cloudflare_account_id']}/cfd_tunnel"

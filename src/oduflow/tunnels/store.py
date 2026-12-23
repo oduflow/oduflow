@@ -2,19 +2,18 @@
 
 from __future__ import annotations
 
-import fcntl
 import json
 import os
 import tempfile
 import threading
 import uuid
+from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
 from oduflow.errors import FlowError
+from oduflow.locking import keyed_mutex
 from oduflow.settings import Settings
-
-_mutex = threading.RLock()
 
 
 def root(settings: Settings) -> Path:
@@ -90,46 +89,55 @@ def atomic_write(path: Path, data: str) -> None:
 
 
 class Registry:
-    """Serialize provider side effects with their durable checkpoints.
+    """Checkpoint only changed records under the file lock.
 
-    File locks also cover sibling CLI processes. Saving after each remote
-    allocation lets a failed operation be resumed or revoked on the next sweep.
+    Callers own the environment lock (and the shared agent lock for ngrok).
+    Other publications can change while Docker or a provider API is busy.
     """
 
-    def __init__(self, settings: Settings):
+    def __init__(self, settings: Settings, stop: threading.Event | None = None):
         self.settings = settings
+        self.stop = stop
         self.data: dict[str, Any] = {}
-        self.fd: int | None = None
 
     def __enter__(self) -> Registry:
-        _mutex.acquire()
-        try:
-            self.fd = open_lock(self.settings, ".lock")
-            fcntl.flock(self.fd, fcntl.LOCK_EX)
+        with keyed_mutex("tunnel-registry", self.settings.base_data_dir):
             self.data = read(self.settings)
-            self._saved = json.dumps(self.data)
-            return self
-        except BaseException:
-            if self.fd is not None:
-                os.close(self.fd)
-            _mutex.release()
-            raise
+            if not exists(self.settings):
+                atomic_write(
+                    root(self.settings) / "registry.json", json.dumps(self.data) + "\n"
+                )
+        self._saved = deepcopy(self.data)
+        return self
 
     @property
     def publications(self) -> dict[str, Any]:
         return self.data["publications"]  # type: ignore[no-any-return]
 
     def save(self) -> None:
-        data = json.dumps(self.data)
-        if data != self._saved:
-            atomic_write(root(self.settings) / "registry.json", data + "\n")
-            self._saved = data
+        if self.data == self._saved:
+            return
+        with keyed_mutex("tunnel-registry", self.settings.base_data_dir):
+            latest = read(self.settings)
+            if latest["instance"] != self.data["instance"]:
+                raise FlowError("The tunnel registry was replaced.")
+            for section in ("publications", "cleanup"):
+                previous = self._saved.get(section, {})
+                updates = self.data.get(section, {})
+                for key in previous.keys() | updates.keys():
+                    if previous.get(key) == updates.get(key):
+                        continue
+                    target = latest.setdefault(section, {})
+                    if target.get(key) != previous.get(key):
+                        raise FlowError("Publication changed during reconciliation.")
+                    if key in updates:
+                        target[key] = updates[key]
+                    else:
+                        del target[key]
+            atomic_write(
+                root(self.settings) / "registry.json", json.dumps(latest) + "\n"
+            )
+            self._saved = deepcopy(self.data)
 
     def __exit__(self, *args: object) -> None:
-        try:
-            self.save()
-        finally:
-            if self.fd is not None:
-                fcntl.flock(self.fd, fcntl.LOCK_UN)
-                os.close(self.fd)
-            _mutex.release()
+        self.save()

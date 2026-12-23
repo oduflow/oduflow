@@ -156,9 +156,11 @@ domain, such as `example.com`, for ordinary one-level wildcard certificate
 coverage. Deeper names require corresponding certificate coverage in Cloudflare.
 
 Oduflow retains named tunnels and DNS across environment stops and recreates.
-Disabling a link removes its connector and its owned remote resources. Cleanup
-failures are shown in the publication dialog and retried. Keep the old account's
-API token valid until cleanup finishes when switching accounts or providers.
+Disabling a link removes its connector and queues its owned DNS record and
+named tunnel for deletion. The server logs cleanup failures and retries every
+minute. Keep the original API token valid until cleanup finishes or provide
+a replacement for the same account and zone. Pending cleanup reserves the
+old hostname. You can still publish the environment at another address.
 
 ### ngrok
 
@@ -198,7 +200,10 @@ for current quotas and behavior.
 Reconciliation runs every five seconds while the HTTP or stdio server is
 running, skips environments busy with other operations, and retries provider
 errors with backoff. After a crash, Docker may keep connectors running;
-the next Oduflow start reconciles them with the saved state.
+the next Oduflow start reconciles them with the saved state. Connectors have
+no Docker restart policy. When running Oduflow in Docker, allow extra time
+for shutdown on slow hosts or with many links, for example
+`docker stop --timeout 30` or `stop_grace_period: 30s` in Compose.
 
 Publication state and provider credentials needed for cleanup are stored in
 `<data_dir>/.tunnels/registry.json`, with owner-only permissions. Connector

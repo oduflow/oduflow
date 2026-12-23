@@ -7,6 +7,7 @@ import http.client
 import io
 import json
 import tarfile
+import threading
 from typing import Any
 
 import docker
@@ -30,7 +31,7 @@ def get(client: Any, name: str) -> Any:
         return None
 
 
-def remove(client: Any, name: str, instance: str) -> None:
+def remove(client: Any, name: str, instance: str, *, immediate: bool = False) -> None:
     container = get(client, name)
     if container is None:
         return
@@ -38,7 +39,7 @@ def remove(client: Any, name: str, instance: str) -> None:
         raise FlowError(
             "A tunnel container name is already in use by another installation."
         )
-    if container.status == "running":
+    if not immediate and container.status == "running":
         container.stop(timeout=3)
     container.remove(force=True)
 
@@ -54,7 +55,13 @@ def ensure(
     config: str = "",
     *,
     entrypoint: list[str] | None = None,
+    stop: threading.Event | None = None,
 ) -> Any:
+    def start(container: Any) -> None:
+        if stop is not None and stop.is_set():
+            raise FlowError("Tunnel worker is shutting down.")
+        container.start()
+
     signature = fingerprint([image, command, config, entrypoint])
     container = get(client, name)
     if container is not None:
@@ -62,11 +69,15 @@ def ensure(
             raise FlowError(
                 "A tunnel container name is already in use by another installation."
             )
-        if container.labels.get(FINGERPRINT) != signature:
+        # A previous process may have crashed after create and before
+        # uploading the private configuration into the new container.
+        if container.labels.get(FINGERPRINT) != signature or (
+            config and container.status == "created"
+        ):
             container.remove(force=True)
             container = None
         elif container.status != "running":
-            container.start()
+            start(container)
     if container is not None:
         return container
     # Copy through the Docker API: host bind paths are not portable when
@@ -94,7 +105,7 @@ def ensure(
         tmpfs={"/tmp": "rw,noexec,nosuid,size=16m"},
         cap_drop=["ALL"],
         security_opt=["no-new-privileges:true"],
-        restart_policy={"Name": "unless-stopped"},
+        restart_policy={"Name": "no"},
         log_config={"type": "json-file", "config": {"max-size": "2m", "max-file": "2"}},
     )
     try:
@@ -112,7 +123,7 @@ def ensure(
                 tar.addfile(entry, io.BytesIO(payload))
             if not container.put_archive("/", archive.getvalue()):
                 raise FlowError("Cannot install the private tunnel configuration.")
-        container.start()
+        start(container)
         return container
     except Exception:
         container.remove(force=True)
