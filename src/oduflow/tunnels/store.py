@@ -13,6 +13,7 @@ from typing import Any
 
 from oduflow.errors import FlowError
 from oduflow.locking import keyed_mutex
+from oduflow.naming import env_key
 from oduflow.settings import Settings
 
 
@@ -27,7 +28,7 @@ def exists(settings: Settings) -> bool:
 
 
 def key(team_id: str, env_name: str) -> str:
-    return json.dumps([team_id, env_name], separators=(",", ":"))
+    return json.dumps([team_id, env_key(env_name)], separators=(",", ":"))
 
 
 def read(settings: Settings) -> dict[str, Any]:
@@ -45,7 +46,32 @@ def read(settings: Settings) -> dict[str, Any]:
         or not isinstance(data.get("instance"), str)
     ):
         raise FlowError("Invalid public Odoo link registry; restore it from backup.")
+    # Older snapshots used the exact branch spelling as the lookup key.
+    # Retain that spelling in the record for validating Docker labels.
+    records = data["publications"]
+    for old in list(records):
+        if "/" in old:
+            canonical = env_key(old)
+            if canonical in records:
+                raise FlowError(
+                    "Conflicting public Odoo link records for one environment."
+                )
+            records[canonical] = records.pop(old)
     return data
+
+
+def reserved_hosts(settings: Settings) -> dict[str, tuple[str, str, str]]:
+    """Include paused links and DNS records still awaiting cleanup."""
+    live: dict[str, tuple[str, str, str]] = {}
+    if exists(settings):
+        registry = read(settings)
+        for pending in registry.get("cleanup", {}).values():
+            if host := pending["remote"].get("hostname"):
+                live.setdefault(host, ("", "pending Cloudflare cleanup", host))
+        for item in registry["publications"].values():
+            if host := item.get("reserved_host"):
+                live.setdefault(host, (item["team_id"], "tunnel", item["env_name"]))
+    return live
 
 
 def _inherit_owner(fd: int, parent: Path) -> None:

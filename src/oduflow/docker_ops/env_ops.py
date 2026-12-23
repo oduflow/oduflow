@@ -639,6 +639,10 @@ def _environment_hostname_usage(
                 include(domain)
     for route in settings.extra_routes:
         include(route.host)
+    from oduflow.tunnels.store import reserved_hosts
+
+    for hostname in reserved_hosts(settings):
+        include(hostname)
     # Hostnames are global, but only this team's environments consume slots.
     filters = {"label": [f"{settings.managed_label}=true"]}
     for container in client.containers.list(all=True, filters=filters):

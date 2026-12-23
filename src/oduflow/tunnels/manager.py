@@ -11,7 +11,7 @@ import threading
 import time
 import uuid
 from collections.abc import AsyncIterator, Callable, Iterator
-from contextlib import asynccontextmanager, contextmanager, nullcontext
+from contextlib import asynccontextmanager, contextmanager, nullcontext, suppress
 from dataclasses import asdict, replace
 from typing import Any
 from urllib.parse import urlsplit
@@ -59,23 +59,29 @@ else:
 """
 
 
+def _disk_settings(path: str) -> Settings:
+    # Parse only the sections that determine publication and hostname
+    # ownership. Polling should not repeat unrelated startup warnings.
+    try:
+        raw = load_toml_dict(path)
+        keys = ("tunnel", "team", "route", "storage")
+        return Settings.from_raw({k: raw[k] for k in keys if k in raw}, path)
+    except (OSError, ValueError, TypeError, AttributeError) as exc:
+        raise FlowError("Cannot load current tunnel settings.") from exc
+
+
 def _live_settings(settings: Settings) -> Settings:
     """A sibling HTTP process may have changed providers or team membership."""
     if not settings.toml_path:
         return settings
-    try:
-        raw = load_toml_dict(settings.toml_path)
-        current = Settings.from_raw(raw, settings.toml_path)
-        return replace(
-            settings,
-            tunnel=current.tunnel,
-            # Membership and routes change on restart. Keep running owners
-            # while also protecting any teams introduced by a newer sibling.
-            teams=current.teams | settings.teams,
-            extra_routes=settings.extra_routes + current.extra_routes,
-        )
-    except (OSError, ValueError) as exc:
-        raise FlowError("Cannot load current tunnel settings.") from exc
+    current = _disk_settings(settings.toml_path)
+    return replace(
+        settings,
+        tunnel=current.tunnel,
+        # Keep running teams until restart and protect any new sibling's teams.
+        teams=current.teams | settings.teams,
+        extra_routes=settings.extra_routes + current.extra_routes,
+    )
 
 
 @contextmanager
@@ -135,9 +141,9 @@ def _payload(settings: Settings, record: dict[str, Any] | None) -> dict[str, Any
 
 
 def status(settings: Settings, team: TeamSettings, env_name: str) -> dict[str, Any]:
-    settings = _live_settings(settings)
     if not store.exists(settings):
         return _payload(settings, None)
+    settings = _live_settings(settings)
     record = store.read(settings)["publications"].get(store.key(team.team_id, env_name))
     return _payload(settings, record)
 
@@ -147,8 +153,9 @@ def summaries(
 ) -> dict[str, dict[str, Any]]:
     """Card indicators from one registry read, with no URLs or credentials."""
     try:
-        settings = _live_settings(settings)
         records = store.read(settings)["publications"] if store.exists(settings) else {}
+        if records:
+            settings = _live_settings(settings)
     except FlowError:
         # An unreadable publication registry must not hide the environment list
         # or turn an unknown publication into an apparently disabled one.
@@ -272,6 +279,13 @@ def _reserve_host(
         if index.live.get(host) == (team.team_id, "tunnel", record["env_name"]):
             del index.live[host]
         assert_public_hostname_free(settings, host, own_team=team.team_id, index=index)
+        # Another process may already be serving new zones for the same
+        # team IDs, while this one's restart is still pending.
+        if settings.toml_path:
+            current = _disk_settings(settings.toml_path)
+            assert_public_hostname_free(
+                current, host, own_team=team.team_id, index=index
+            )
         record.update(reserved_host=host, reserved_provider=settings.tunnel.provider)
         registry.save()
 
@@ -303,12 +317,17 @@ def _reconcile(
             return
         if record.get("hostname_provider", record["provider"]) != active["provider"]:
             record["hostname"] = ""
-        if record.get("reserved_provider") != active["provider"] or (
-            active["provider"] == "ngrok"
-            and record.get("assigned_account")
-            != containers.fingerprint(active["ngrok_authtoken"])
-        ):
+        if record.get("reserved_provider") != active["provider"]:
             record.pop("reserved_host", None)
+        elif active["provider"] == "ngrok":
+            fixed = record.get("hostname") or settings.tunnel.ngrok_domain
+            if fixed:
+                if fixed != record.get("reserved_host"):
+                    record.pop("reserved_host", None)
+            elif record.get("assigned_account") != containers.fingerprint(
+                active["ngrok_authtoken"]
+            ):
+                record.pop("reserved_host", None)
         # Reserve the hostname before adopting the new config. Otherwise two
         # publications switching to the same fixed domain could both claim it.
         record["status"] = "starting"
@@ -391,6 +410,11 @@ def _reconcile(
                     cloudflare.managed_hostname(record),
                 )
             url = cloudflare.publish(client, settings, team, record, registry, upstream)
+    except ngrok.AgentStarting:
+        # Keep a slow session alive for the next sweep. No endpoint was
+        # accepted and all ownership failures still take the teardown path.
+        record.update(url=None, status="starting", retry_at=0)
+        return
     except Exception:
         if record.get("connector"):
             _stop(client, record, registry)
@@ -493,11 +517,17 @@ def publish(
 
 
 def unpublish(settings: Settings, team: TeamSettings, env_name: str) -> dict[str, Any]:
+    # Revocation must still work when the current config file is unreadable.
+    with suppress(FlowError):
+        settings = _live_settings(settings)
     if not store.exists(settings):
+        _odoo(get_client(), settings, team, env_name)
         return _payload(settings, None)
     with _registry(settings, team.team_id, env_name) as registry:
         record = registry.publications.get(store.key(team.team_id, env_name))
-        if record is not None:
+        if record is None:
+            _odoo(get_client(), settings, team, env_name)
+        else:
             record["desired"] = False
             registry.save()
             _attempt(get_client(), settings, team, record, registry)

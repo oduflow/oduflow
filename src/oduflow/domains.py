@@ -188,16 +188,10 @@ def build_name_index(
     live = _live_host_rules(
         settings, own_team=own_team, exclude_env=exclude_env, client=client
     )
-    from oduflow.tunnels import store
+    from oduflow.tunnels.store import reserved_hosts
 
-    if store.exists(settings):
-        registry = store.read(settings)
-        for pending in registry.get("cleanup", {}).values():
-            if host := pending["remote"].get("hostname"):
-                live.setdefault(host, ("", "pending Cloudflare cleanup", host))
-        for item in registry["publications"].values():
-            if host := item.get("reserved_host"):
-                live.setdefault(host, (item["team_id"], "tunnel", item["env_name"]))
+    for host, owner in reserved_hosts(settings).items():
+        live.setdefault(host, owner)
     return NameIndex(productions=tuple(productions), live=live)
 
 

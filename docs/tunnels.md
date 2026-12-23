@@ -190,6 +190,7 @@ for current quotas and behavior.
 
 | Action | Public link behavior |
 |---|---|
+| Idle auto-stop | Client visits through the tunnel do not reset the idle timer (48 hours by default). Use **Protect** or adjust `auto_stop_hours` for longer reviews. |
 | Stop Odoo | Connector/endpoint is removed; publication preference is retained |
 | Start Odoo | Publication is restored automatically |
 | Recreate or update under the same name | Publication is restored; Quick Tunnel gets a new URL |

@@ -27,6 +27,10 @@ ENTRYPOINT = [
 ]
 
 
+class AgentStarting(FlowError):
+    """The local agent or its outbound session is not ready yet."""
+
+
 def _error(data: dict[str, Any]) -> FlowError:
     # Never echo the agent's full response (it can contain account details).
     code = re.search(r"ERR_NGROK_\d+", str(data))
@@ -82,7 +86,7 @@ def publish(
             break
         except FlowError:
             if attempt == 4:
-                raise
+                raise AgentStarting from None
             time.sleep(0.25)
     if status == 200:
         if data.get("upstream", {}).get("url") != upstream:
@@ -108,8 +112,10 @@ def publish(
             status, data = containers.ngrok_request(
                 container, "POST", "/api/endpoints", body
             )
-            if status != 503 or attempt == 4:
+            if status != 503:
                 break
+            if attempt == 4:
+                raise AgentStarting
             time.sleep(0.25)
     if status not in (200, 201):
         raise _error(data)

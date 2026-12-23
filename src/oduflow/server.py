@@ -9665,6 +9665,7 @@ def _start_stdio() -> None:
     def terminate(signum: int, frame: object) -> None:
         # FastMCP can be blocked on stdin in an executor thread. Waiting for
         # asyncio.run to join it would require the parent to close its pipe.
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
         try:
             tunnel_worker.stop()
         finally:
@@ -9676,6 +9677,9 @@ def _start_stdio() -> None:
     except KeyboardInterrupt:
         logger.info("Shutting down.")
     finally:
+        # A client may escalate from EOF to SIGTERM during teardown. Let
+        # the first pass finish instead of re-entering stop and exiting early.
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
         _serving_stdio_mcp = False
         tunnel_worker.stop()
         signal.signal(signal.SIGTERM, previous)

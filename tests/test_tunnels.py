@@ -1028,7 +1028,8 @@ def test_ngrok_retries_session_startup(settings, monkeypatch):
     assert [c.args[1] for c in api.call_args_list] == ["GET", "POST", "POST"]
 
 
-def test_stdio_sigterm_runs_teardown(settings, runtime):
+@pytest.mark.parametrize("during_eof", [False, True])
+def test_stdio_sigterm_runs_teardown(settings, runtime, during_eof):
     import os
     import select
     import subprocess
@@ -1036,6 +1037,7 @@ def test_stdio_sigterm_runs_teardown(settings, runtime):
     from pathlib import Path
 
     manager.publish(settings, runtime.team, "feature/x")
+    manager.publish(settings, runtime.team, "second")
     # Keep real FastMCP and its stdin reader. Only fake unrelated background
     # services and Docker, using the test registry as proof of teardown.
     script = """
@@ -1050,7 +1052,11 @@ server._get_settings = lambda: Settings(base_data_dir=sys.argv[1])
 server._warn_local_path_security = Mock()
 server.reaper.start_reaper = server.branding.start_grace_renewal = Mock()
 backup_scheduler.start_backup_scheduler = wal_monitor.start_monitor = Mock()
-manager.sweep = manager.get_client = manager.containers.remove = Mock()
+manager.sweep = manager.get_client = Mock()
+manager.containers.remove = Mock()
+if sys.argv[2] == "eof":
+    import signal
+    manager.containers.remove.side_effect = lambda *a, **kw: signal.raise_signal(signal.SIGTERM)
 server._start_stdio()
 """
     init = {
@@ -1064,7 +1070,14 @@ server._start_stdio()
         },
     }
     with subprocess.Popen(
-        [sys.executable, "-c", script, settings.base_data_dir, "--no-telemetry"],
+        [
+            sys.executable,
+            "-c",
+            script,
+            settings.base_data_dir,
+            "eof" if during_eof else "open",
+            "--no-telemetry",
+        ],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         env={
@@ -1077,11 +1090,16 @@ server._start_stdio()
             child.stdin.flush()
             assert select.select([child.stdout], [], [], 30)[0]
             assert "result" in json.loads(child.stdout.readline())
-            child.terminate()
-            assert child.wait(timeout=4) == 143
+            if during_eof:
+                child.stdin.close()
+                assert child.wait(timeout=5) == 0
+            else:
+                child.terminate()
+                assert child.wait(timeout=4) == 143
         finally:
             if child.poll() is None:
                 child.kill()
+    assert manager.status(settings, runtime.team, "second")["status"] == "stopped"
     assert manager.status(settings, runtime.team, "feature/x")["status"] == "stopped"
 
 
@@ -1251,3 +1269,146 @@ def test_shutdown_uses_fresh_record_after_docker_removal(
     worker.start()
     worker.stop()
     assert manager.status(settings, runtime.team, "feature/x")["status"] == "stopped"
+
+
+@pytest.mark.parametrize("delete", [False, True])
+def test_alias_revokes_even_legacy_publications(settings, runtime, delete):
+    result = manager.publish(settings, runtime.team, "feature/x")
+    path = store.root(settings) / "registry.json"
+    old = json.loads(path.read_text())
+    old["publications"]['["1","feature/x"]'] = old["publications"].pop(
+        store.key("1", "feature/x")
+    )
+    path.write_text(json.dumps(old))
+    assert manager.status(settings, runtime.team, "feature-x")["url"] == result["url"]
+    runtime.events.clear()
+    if delete:
+        manager.pause_environment(settings, runtime.team, "feature-x", delete=True)
+    else:
+        manager.unpublish(settings, runtime.team, "feature-x")
+    assert [event[0] for event in runtime.events] == ["stop"]
+    assert store.read(settings)["publications"] == {}
+
+
+@pytest.mark.parametrize("explicit", [True, False])
+def test_ngrok_image_rotation_preserves_paused_hostname(settings, runtime, explicit):
+    host = "client.ngrok.app"
+    settings = replace(
+        settings,
+        tunnel=TunnelSettings(
+            provider="ngrok",
+            ngrok_authtoken="token",
+            ngrok_domain="" if explicit else host,
+        ),
+    )
+    manager.publish(settings, runtime.team, "feature/x", host if explicit else "")
+    manager.pause_environment(settings, runtime.team, "feature/x")
+    runtime.odoo.status = "exited"
+    rotated = replace(
+        settings, tunnel=replace(settings.tunnel, ngrok_image="ngrok:new")
+    )
+    manager.sweep(lambda: rotated, LockManager())
+    with pytest.raises(ConflictError, match="already assigned"):
+        manager.publish(rotated, runtime.team, "second", host)
+
+
+def test_same_team_id_protects_both_zone_snapshots(settings, runtime, tmp_path):
+    settings = _managed(settings)
+    path = tmp_path / "oduflow.toml"
+    path.write_text("""[team.1]
+[team.2]
+base_domain = "new.demo.example.com"
+[tunnel]
+provider = "cloudflare"
+cloudflare_domain = "demo.example.com"
+cloudflare_account_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+cloudflare_zone_id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+cloudflare_api_token = "token"
+""")
+    settings.teams["2"] = TeamSettings(team_id="2", base_domain="old.demo.example.com")
+    settings = replace(settings, toml_path=str(path))
+    for zone in ("old", "new"):
+        result = manager.publish(
+            settings, runtime.team, "feature/x", f"x.{zone}.demo.example.com"
+        )
+        assert "zone" in result["error"]
+    assert not any(e[0] == "publish" for e in runtime.events)
+
+
+def test_unpublish_reports_live_settings_and_works_offline(settings, runtime, tmp_path):
+    path = tmp_path / "oduflow.toml"
+    path.write_text('[team.1]\n[tunnel]\nprovider = "cloudflare_quick"\n')
+    stale = replace(settings, toml_path=str(path), tunnel=TunnelSettings())
+    manager.publish(settings, runtime.team, "feature/x")
+    assert (
+        manager.unpublish(stale, runtime.team, "feature/x")["provider"]
+        == "cloudflare_quick"
+    )
+    manager.publish(settings, runtime.team, "feature/x")
+    path.unlink()
+    assert not manager.unpublish(stale, runtime.team, "feature/x")["enabled"]
+    assert not store.read(settings)["publications"]
+
+
+@pytest.mark.parametrize("slow", ["GET", "POST"])
+def test_ngrok_slow_session_survives_until_next_sweep(
+    settings, runtime, monkeypatch, slow
+):
+    settings = replace(
+        settings,
+        tunnel=TunnelSettings(
+            provider="ngrok", ngrok_authtoken="token", ngrok_domain="x.ngrok.app"
+        ),
+    )
+    monkeypatch.setattr(ngrok, "publish", _ngrok_publish)
+    monkeypatch.setattr(containers, "ensure", Mock())
+    monkeypatch.setattr(ngrok.time, "sleep", Mock())
+    startup = (
+        [FlowError("not listening")] * 5
+        if slow == "GET"
+        else [(404, {})] + [(503, {})] * 5
+    )
+    api = Mock(side_effect=startup + [(404, {}), (201, {"url": "https://x.ngrok.app"})])
+    monkeypatch.setattr(containers, "ngrok_request", api)
+    assert manager.publish(settings, runtime.team, "feature/x")["status"] == "starting"
+    assert not runtime.events
+    manager.sweep(lambda: settings, LockManager())
+    assert (
+        manager.status(settings, runtime.team, "feature/x")["url"]
+        == "https://x.ngrok.app"
+    )
+    assert not runtime.events
+
+
+def test_unpublish_unknown_name_is_not_success(settings, runtime):
+    with pytest.raises(NotFoundError):
+        manager.unpublish(settings, runtime.team, "typo")
+    manager.publish(settings, runtime.team, "feature/x")
+    with pytest.raises(NotFoundError):
+        manager.unpublish(settings, runtime.team, "typo")
+    runtime.client.containers.get.side_effect = docker.errors.NotFound("gone")
+    manager.unpublish(settings, runtime.team, "feature/x")
+    assert not store.read(settings)["publications"]
+
+
+def test_slot_allocator_skips_tunnel_and_cleanup_names(settings, runtime):
+    from oduflow.docker_ops import env_ops
+
+    team = replace(runtime.team, hostname="demo.example.com")
+    runtime.client.containers.list.return_value = []
+    with store.Registry(settings) as registry:
+        _record(settings, registry, reserved_host="demo1.example.com")
+        registry.data["cleanup"] = {
+            "old": {"remote": {"hostname": "demo2.example.com"}}
+        }
+    _, used = env_ops._environment_hostname_usage(runtime.client, settings, team)
+    assert {"demo1", "demo2"} <= used
+
+
+def test_unused_tunnels_do_not_read_config(settings, runtime, tmp_path):
+    settings = replace(settings, toml_path=str(tmp_path / "missing.toml"))
+    assert manager.status(settings, runtime.team, "feature/x")["status"] == "disabled"
+    assert (
+        manager.summaries(settings, runtime.team, ["feature/x"])["feature/x"]["status"]
+        == "disabled"
+    )
