@@ -48,10 +48,11 @@ GATED = "wal-stand: waiting to start"
 # The real CLI, slower in one of two places. `ready`: PostgreSQL takes longer to
 # become ready; the guard lock is free meanwhile. `lock`: `recover` keeps the
 # lock longer, with PostgreSQL stopped and the recovery not recorded yet.
-# `gated`: it starts on a line from stdin, before taking any lock.
+# Gated, it also starts on a line from stdin, before taking any lock, and tells
+# when it takes the guard lock. Only `hang` needs that, and only versions with
+# the guard lock have it: the control of `race` runs v1.95.0.
 SLOW_CLI = f"""
 import sys, time
-from contextlib import contextmanager
 from oduflow import wal_monitor
 from oduflow.docker_ops import system_ops
 place, delay = sys.argv.pop(1), float(sys.argv.pop(1))
@@ -66,13 +67,15 @@ def slow(*args, **kwargs):
     time.sleep(delay)
     return original(*args, **kwargs)
 setattr(module, name, slow)
-guard_lock = wal_monitor._guard_lock
-@contextmanager
-def announced(*args, **kwargs):
-    with guard_lock(*args, **kwargs):
-        print({TOOK!r}, file=sys.stderr, flush=True)
-        yield
-wal_monitor._guard_lock = announced
+if gated:
+    from contextlib import contextmanager
+    guard_lock = wal_monitor._guard_lock
+    @contextmanager
+    def announced(*args, **kwargs):
+        with guard_lock(*args, **kwargs):
+            print({TOOK!r}, file=sys.stderr, flush=True)
+            yield
+    wal_monitor._guard_lock = announced
 from oduflow.server import main
 if gated:
     print({GATED!r}, file=sys.stderr, flush=True)
@@ -81,6 +84,7 @@ main()
 """
 client: docker.DockerClient
 server: subprocess.Popen | None = None
+evidence: dict | None = None  # why the last run failed, where a scenario tells
 
 
 def require_disposable_engine() -> docker.DockerClient:
@@ -291,8 +295,50 @@ def release() -> None:
 
 
 def race(slow: float) -> None:
+    global evidence
     latch()
-    recover_and_release(slow)
+    since = time.time()
+    try:
+        recover_and_release(slow)
+    except BaseException:
+        evidence = race_evidence(since)
+        print(f"race evidence: {json.dumps(evidence)}", flush=True)
+        raise
+
+
+def race_evidence(since: float) -> dict:
+    """Whether the server stopped the PostgreSQL that `recover` had started,
+    before the recovery was recorded: the race the control must reproduce.
+
+    The CLI stops PostgreSQL itself only before starting it.
+    """
+    name = settings().prod_db_container
+    stream = client.events(
+        since=int(since),
+        until=int(time.time()) + 1,
+        decode=True,
+        filters={"type": "container", "container": name},
+    )
+    seen = [
+        (event["timeNano"] / 1e9, event.get("Action") or event.get("status"))
+        for event in stream
+    ]
+    seen = [(at, what) for at, what in seen if at >= since and what in {"start", "die"}]
+    recorded = wal.state(settings()).get("recovery_started_at")
+    if not isinstance(recorded, (int, float)) or recorded < since:
+        recorded = None  # left by an earlier run
+    started = [at for at, what in seen if what == "start"]
+    stopped = [
+        at
+        for at, what in seen
+        if what == "die" and started and at > started[0]
+        if recorded is None or at < recorded
+    ]
+    return {
+        "pg_events": [f"{what} +{at - since:.1f}s" for at, what in seen],
+        "recovering_at": None if recorded is None else f"+{recorded - since:.1f}s",
+        "stopped_under_recover": bool(stopped),
+    }
 
 
 def disk(_: float) -> None:
@@ -599,7 +645,7 @@ def cleanup() -> None:
 
 
 def main() -> None:
-    global client
+    global client, evidence
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     scenarios = {f.__name__: f for f in (race, disk, kill, hang, restart, s3)}
     parser.add_argument("command", choices=["prepare", "cleanup", *scenarios])
@@ -615,7 +661,7 @@ def main() -> None:
             return
         reset()
         for run in range(1, args.runs + 1):
-            error = ""
+            error, evidence = "", None
             try:
                 scenarios[args.command](args.slow)
             except Exception as exc:
@@ -631,6 +677,8 @@ def main() -> None:
                 "error": error,
                 "state": snapshot(),
             }
+            if evidence is not None:
+                record["evidence"] = evidence
             with (ROOT / "results.jsonl").open("a") as results:
                 results.write(json.dumps(record) + "\n")
             print(f"{args.command} {run}/{args.runs}: {error or 'ok'}", flush=True)

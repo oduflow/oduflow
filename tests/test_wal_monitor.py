@@ -1424,6 +1424,157 @@ def test_reached_reserve_is_enforced_while_the_holder_changes(settings):
     assert wal.state(settings)["latched"] is True
 
 
+def _during(client, app, during, change):
+    """Run *change* while protection lists containers or stops the apps."""
+    if during == "listing":
+        listed = client.containers.list.return_value
+        client.containers.list.side_effect = lambda **kw: [change(), listed][1]
+    else:
+        stop = app.stop.side_effect
+        app.stop.side_effect = lambda timeout: [stop(timeout=timeout), change()]
+
+
+@pytest.mark.parametrize("during", ["listing", "stopping apps"])
+def test_reached_reserve_is_enforced_when_a_hung_holder_is_replaced(settings, during):
+    client, pg, app, events = containers(settings)
+    wal._save(settings, {"version": 1, "latched": True})
+    monitor = wal.Monitor()
+    with ExitStack() as hung, ExitStack() as successor:
+        hung.enter_context(wal._guard_lock(settings, 0))
+        with patch.object(wal, "sample_local", return_value=sample(free=50 * wal.GIB)):
+            _hang(settings, client, monitor)
+        events.clear()
+
+        def replace_holder():
+            hung.close()
+            successor.enter_context(_next_holder(settings))
+
+        _during(client, app, during, replace_holder)
+        with (
+            patch.object(wal, "sample_local", return_value=sample(free=wal.GIB)),
+            patch("oduflow.walg.storage_status", return_value={"status": "ok"}),
+        ):
+            monitor.tick(settings, client)
+    assert events == [app.name, pg.name]
+    assert wal._stored(settings)["latched"] is True
+
+
+@pytest.mark.parametrize(
+    "during, stale",
+    [("listing", False), ("stopping apps", False), ("stopping apps", True)],
+)
+def test_pause_elsewhere_does_not_cancel_a_stop_at_the_reserve(settings, during, stale):
+    client, pg, app, events = containers(settings)
+    monitor = wal.Monitor()
+    before = wal._stored(settings)
+
+    def pause():
+        # `wal pause` in another process; a stale one read before our write.
+        wal._save(
+            settings, {**(before if stale else wal._stored(settings)), "paused": True}
+        )
+
+    _during(client, app, during, pause)
+    with (
+        wal._guard_lock(settings, 0),
+        patch.object(wal, "sample_local", return_value=sample(free=wal.GIB)),
+        patch("oduflow.walg.storage_status", return_value={"status": "ok"}),
+    ):
+        monitor.tick(settings, client)
+    assert events == [app.name, pg.name]
+    stored = wal._stored(settings)
+    assert stored["latched"] is True and stored["paused"] is True
+    assert stored["restart_policies"]
+
+
+@pytest.mark.parametrize("during", ["listing", "stopping apps"])
+@pytest.mark.parametrize("newer", ["recover", "release"])
+def test_newer_recovery_or_release_is_kept_at_the_reserve(settings, during, newer):
+    client, pg, app, events = containers(settings)
+    wal._save(settings, {"version": 1, "latched": True, "recovering": True})
+    monitor = wal.Monitor()
+    decided = {
+        "recover": {"version": 1, "latched": True, "recovering": True, "at": 1},
+        "release": {"version": 1, "latched": False, "recovering": False},
+    }[newer]
+    with ExitStack() as hung:
+        hung.enter_context(wal._guard_lock(settings, 0))
+        with patch.object(wal, "sample_local", return_value=sample(free=50 * wal.GIB)):
+            monitor.tick(settings, client)
+            monitor.guard_busy_since -= wal._GUARD_STUCK
+        _during(client, app, during, lambda: wal._save(settings, decided))
+        with (
+            patch.object(wal, "sample_local", return_value=sample(free=wal.GIB)),
+            patch("oduflow.walg.storage_status", return_value={"status": "ok"}),
+        ):
+            monitor.tick(settings, client)
+    assert pg.name not in events
+    assert wal._stored(settings) == decided
+
+
+def _half_written(settings, then=None):
+    """A save that reaches the file and still fails, like fsync on a full disk."""
+    save = wal._save
+
+    def failing(path_settings, value):
+        save(path_settings, value)
+        if then is not None:
+            save(path_settings, then)  # another process, right after
+        raise OSError(errno.ENOSPC, "full")
+
+    return patch.object(wal, "_save", side_effect=failing)
+
+
+@pytest.mark.parametrize("hold", ["hung holder", "reserve"])
+@pytest.mark.parametrize("recovered", [False, True])
+def test_own_failed_write_does_not_cancel_the_stop(settings, hold, recovered):
+    client, pg, app, events = containers(settings)
+    monitor = wal.Monitor()
+    recovering = {"version": 1, "latched": True, "recovering": True}
+    with ExitStack() as held:
+        if hold == "hung holder":
+            wal._save(settings, {"version": 1, "latched": True})
+            held.enter_context(wal._guard_lock(settings, 0))
+            with patch.object(
+                wal, "sample_local", return_value=sample(free=50 * wal.GIB)
+            ):
+                _hang(settings, client, monitor)
+            events.clear()
+            free = 50 * wal.GIB
+        else:
+            held.enter_context(wal._guard_lock(settings, 0))
+            free = wal.GIB
+        with (
+            _half_written(settings, recovering if recovered else None),
+            patch.object(wal, "sample_local", return_value=sample(free=free)),
+            patch("oduflow.walg.storage_status", return_value={"status": "ok"}),
+        ):
+            monitor.tick(settings, client)
+    assert (pg.name in events) is not recovered
+    assert app.name in events
+    assert settings.base_data_dir in wal._emergency
+    if recovered:
+        assert wal._stored(settings) == recovering
+
+
+def test_unusable_lock_after_a_busy_one_forgets_the_old_holder(settings):
+    client, pg, app, events = containers(settings)
+    wal._save(settings, {"version": 1, "latched": True})
+    monitor = wal.Monitor()
+    with patch.object(wal, "sample_local", return_value=sample(free=50 * wal.GIB)):
+        with wal._guard_lock(settings, 0):
+            monitor.tick(settings, client)
+        assert not events
+        with (
+            patch.object(
+                wal, "_guard_lock", side_effect=PrerequisiteNotMetError("unusable")
+            ),
+            patch.object(wal.LockManager, "holder_mark", return_value=1),
+        ):
+            monitor.tick(settings, client)
+    assert events == [app.name, pg.name]
+
+
 def test_release_while_sampling_forgets_the_old_restart_policies(settings):
     client, pg, app, events = containers(settings)
     wal._save(settings, {"version": 1, "latched": True})

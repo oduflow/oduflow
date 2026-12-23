@@ -75,7 +75,7 @@ runuser -l tester -c 'python3 -m venv ~/venv && ~/venv/bin/pip install -e "$HOME
 | 1 | `runuser -l tester -c 'cd ~/oduflow && . ~/venv/bin/activate && pytest -q' > ~/wal-stand/unit.log 2>&1` | Unit-тесты на Linux | 0 падений |
 | 2 | `pytest --run-live-docker -m integration tests/test_live_production.py tests/test_live_system.py -v > ~/wal-stand/live.log 2>&1` | Продакшн, бэкапы, PITR и защита диска на Docker | 0 падений |
 | 3 | `python scripts/wal_stand.py prepare` | Подготовка сервера и кластера | Выводит `ready` |
-| 4 | `PYTHONPATH=~/oduflow-base/src python scripts/wal_stand.py race --runs 3 --slow 20` | Контроль: старая версия **должна** провалиться | `0/3 passed` |
+| 4 | `PYTHONPATH=~/oduflow-base/src python scripts/wal_stand.py race --runs 3 --slow 20` | Контроль: старая версия **должна** провалиться из-за гонки | `0/3 passed`, у каждого сбоя `stopped_under_recover: true` |
 | 5 | `python scripts/wal_stand.py race --runs 20` | `recover` и `release` при работающем сервере | `20/20 passed` |
 | 6 | `python scripts/wal_stand.py race --runs 5 --slow 20` | То же, PostgreSQL готов только через 20 с | `5/5 passed` |
 | 7 | `python scripts/wal_stand.py disk` | Диск действительно заполнен: защита включается, затем снимается из CLI | `1/1 passed` |
@@ -97,7 +97,11 @@ ss -ltn '( sport = :80 or sport = :443 or sport = :8000 )'   # пусто
 
 Если упал тест, не связанный с WAL, бэкапами или продакшном, повторить его в `~/oduflow-base` с `PYTHONPATH=~/oduflow-base/src`. Если падает и там, записать в отчёт как старую проблему.
 
-**Этап 4.** Если старая версия прошла, стенд не воспроизводит гонку и этапы 5–6 ничего не доказывают. Остановиться и сообщить.
+**Этап 4.** Контроль засчитывается, только если каждый из трёх прогонов упал из-за гонки: сервер остановил PostgreSQL, который запустил `recover`, до записи `recovering=True`. Для каждого сбоя скрипт печатает строку `race evidence: {…}` и записывает то же поле `evidence` в `~/wal-stand/results.jsonl`. Там события PostgreSQL от начала `recover` (`start`, `die`), время записи `recovering_at` (или `null`, если её не было) и итог `stopped_under_recover`.
+
+- Сбой подтверждает гонку, только если `stopped_under_recover: true`, то есть после запуска есть `die` раньше `recovering_at`. Все три строки `evidence` внести в отчёт.
+- Сбой без такого доказательства контроль не подтверждает. Это, например, `AttributeError`, `ImportError`, `ModuleNotFoundError`, ошибка запуска CLI или `recover failed` без `die` после `start`. Одного счёта `0/3 passed` недостаточно. Остановиться и сообщить с текстом ошибки.
+- Если старая версия прошла, стенд не воспроизводит гонку, и этапы 5–6 ничего не доказывают. Остановиться и сообщить.
 
 **Этап 8, `hang`.** CLI зависает внутри `recover`, удерживая блокировку защиты. PostgreSQL должен работать минимум 2 минуты после этого и остановиться не позже 5 минут; скрипт выводит фактическое время. Затем зависший CLI убивают, и блокировку сразу получает новый `recover`. Пока он работает, сервер не должен вмешиваться: `protection acted under a recover` означает, что ошибка первой проверки вернулась.
 
