@@ -3131,7 +3131,7 @@ function showToast(message, error) { notices.push([message, !!error]); }
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is not installed")
-def test_public_odoo_poll_keeps_action_error_until_retry():
+def test_public_odoo_poll_keeps_action_error_until_new_result():
     dashboard = _DASHBOARD.read_text(encoding="utf-8")
     source = dashboard[
         dashboard.index("var _publicOdooBranch =") : dashboard.index(
@@ -3147,6 +3147,8 @@ const setTimeout = () => null, updateEnvironmentAccess = () => {};
 const replies = [
   {ok: false, error: 'Invalid hostname'},
   {ok: true, result: {status: 'disabled', provider: 'ngrok'}},
+  {ok: true, result: {status: 'error', provider: 'ngrok', error: 'Agent stopped'}},
+  {ok: false, error: 'Failed to fetch'},
   {ok: true, result: {status: 'published', provider: 'ngrok'}}
 ];
 const fetch = async () => replies.shift(), readResult = async r => r;
@@ -3156,9 +3158,16 @@ const fetch = async () => replies.shift(), readResult = async r => r;
   await publicOdooRequest('GET');
   const error = elements['public-odoo-error'];
   const message = error.style.display === 'block' && error.textContent;
+  await publicOdooRequest('GET');
+  const updated = error.textContent;
   await publicOdooRequest('POST');
-  console.log(JSON.stringify({message, cleared: error.style.display === 'none'}));
+  await publicOdooRequest('GET');
+  console.log(JSON.stringify({message, updated, cleared: error.style.display === 'none'}));
 })();
 """
     )
-    assert result == {"message": "Invalid hostname", "cleared": True}
+    assert result == {
+        "message": "Invalid hostname",
+        "updated": "Agent stopped",
+        "cleared": True,
+    }

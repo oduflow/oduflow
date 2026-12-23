@@ -301,7 +301,10 @@ def test_failed_removal_prevents_rename(lifecycle, monkeypatch):
     assert port_registry.get_port(team.port_registry_path, "main") is None
 
 
-def test_rename_retires_stale_tunnel_at_destination(lifecycle, tmp_path, monkeypatch):
+@pytest.mark.parametrize("removal_fails", [False, True])
+def test_rename_retires_stale_tunnel_at_destination(
+    lifecycle, tmp_path, monkeypatch, removal_fails
+):
     from dataclasses import replace
 
     from oduflow.tunnels import manager, store
@@ -322,6 +325,14 @@ def test_rename_retires_stale_tunnel_at_destination(lifecycle, tmp_path, monkeyp
                 "provider": "cloudflare_quick",
                 "status": "stopped",
             }
+    if removal_fails:
+        old.remove.side_effect = docker.errors.APIError("busy")
+        with pytest.raises(FlowError, match="Could not remove"):
+            run_lifecycle((settings, team, old, client), "update", rename_to="next")
+        assert store.read(settings)["publications"][store.key(team.team_id, "main")][
+            "desired"
+        ]
+        return
     run_lifecycle(
         (settings, team, old, client),
         "update",

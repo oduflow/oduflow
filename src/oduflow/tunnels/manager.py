@@ -17,7 +17,12 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from oduflow.docker_ops.client import get_client
-from oduflow.domains import assert_public_hostname_free, build_name_index
+from oduflow.domains import (
+    NameIndex,
+    assert_public_hostname_free,
+    build_name_index,
+    find_owner,
+)
 from oduflow.errors import BusyError, ConflictError, FlowError, NotFoundError
 from oduflow.locking import LockManager, keyed_mutex
 from oduflow.naming import (
@@ -70,11 +75,11 @@ def _disk_settings(path: str) -> Settings:
         raise FlowError("Cannot load current tunnel settings.") from exc
 
 
-def _live_settings(settings: Settings) -> Settings:
+def _live_settings(settings: Settings, current: Settings | None = None) -> Settings:
     """A sibling HTTP process may have changed providers or team membership."""
     if not settings.toml_path:
         return settings
-    current = _disk_settings(settings.toml_path)
+    current = current or _disk_settings(settings.toml_path)
     return replace(
         settings,
         tunnel=current.tunnel,
@@ -320,7 +325,12 @@ def _reconcile(
             return
         if record.get("hostname_provider", record["provider"]) != active["provider"]:
             record["hostname"] = ""
-        if record.get("reserved_provider") != active["provider"]:
+        fixed_host = record.get("hostname") or settings.tunnel.ngrok_domain
+        if record.get("reserved_provider") != active["provider"] or (
+            active["provider"] == "ngrok"
+            and fixed_host
+            and fixed_host != record.get("reserved_host")
+        ):
             record.pop("reserved_host", None)
         # Reserve the hostname before adopting the new config. Otherwise two
         # publications switching to the same fixed domain could both claim it.
@@ -575,7 +585,9 @@ def _backing_off(settings: Settings, item: dict[str, Any]) -> bool:
     )
 
 
-def _needs_work(settings: Settings, team: TeamSettings, item: dict[str, Any]) -> bool:
+def _needs_work(
+    settings: Settings, team: TeamSettings, item: dict[str, Any], current: Settings
+) -> bool:
     """Avoid taking the operator's environment lock for a healthy publication."""
     if _backing_off(settings, item):
         return False
@@ -598,6 +610,14 @@ def _needs_work(settings: Settings, team: TeamSettings, item: dict[str, Any]) ->
         return True
     if not item.get("connector"):
         return True
+    # A sibling may have restarted with new team zones or static routes.
+    # Check configuration only here. The guarded claim checks live routes.
+    if host := item.get("reserved_host"):
+        if any(
+            find_owner(cfg, host, own_team=team.team_id, index=NameIndex())
+            for cfg in (settings, current)
+        ):
+            return True
     connector = containers.get(client, item["connector"])
     if connector is None or connector.status != "running":
         return True
@@ -646,7 +666,8 @@ def sweep(
     settings = get_settings()
     if not store.exists(settings):
         return
-    settings = _live_settings(settings)
+    current = _disk_settings(settings.toml_path) if settings.toml_path else settings
+    settings = _live_settings(settings, current)
     snapshot = store.read(settings)
     for key, item in snapshot["publications"].items():
         if stop is not None and stop.is_set():
@@ -654,7 +675,7 @@ def sweep(
         team_id = item["team_id"]
         team = settings.teams.get(team_id)
         try:
-            if team and not _needs_work(settings, team, item):
+            if team and not _needs_work(settings, team, item, current):
                 continue
         except Exception:
             pass  # Report the failure through the guarded path.

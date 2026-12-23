@@ -7895,9 +7895,7 @@ def update_environment(
             # A failed recreate may have left publication intent behind even
             # when the target has no workspace, database or container.
             tunnel_manager.pause_environment(settings, team, rename_to, delete=True)
-        tunnel_manager.pause_environment(
-            settings, team, env_name, delete=bool(rename_to)
-        )
+        tunnel_manager.pause_environment(settings, team, env_name)
         try:
             container.stop()
         except Exception:
@@ -7941,6 +7939,8 @@ def update_environment(
         # ------------------------------------------------------------------
         renamed_from = ""
         if rename_to:
+            # Until removal succeeds the old environment may resume.
+            tunnel_manager.pause_environment(settings, team, env_name, delete=True)
             old_workspace = get_workspace_path(env_name, team.workspaces_dir)
             old_db_name = get_db_name(env_name, team.team_id)
             try:

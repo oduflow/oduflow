@@ -4782,6 +4782,7 @@ async function publicOdooRequest(method) {
     publish.textContent = result.enabled ? 'Apply / retry' : 'Publish';
     publish.disabled = result.provider === 'none';
     disable.hidden = !result.enabled && result.status !== 'error';
+    if (result.error || result.status === 'published') _publicOdooActionError = '';
     error.textContent = _publicOdooActionError || result.error || '';
     error.style.display = error.textContent ? 'block' : 'none';
   } catch (exc) {

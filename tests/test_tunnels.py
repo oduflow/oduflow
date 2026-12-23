@@ -1312,12 +1312,12 @@ def test_ngrok_image_rotation_preserves_paused_hostname(settings, runtime, expli
         manager.publish(rotated, runtime.team, "second", host)
 
 
-def test_same_team_id_protects_both_zone_snapshots(settings, runtime, tmp_path):
+def _two_team_settings(settings, tmp_path):
     settings = _managed(settings)
     path = tmp_path / "oduflow.toml"
     path.write_text("""[team.1]
 [team.2]
-base_domain = "new.demo.example.com"
+base_domain = "old.demo.example.com"
 [tunnel]
 provider = "cloudflare"
 cloudflare_domain = "demo.example.com"
@@ -1326,7 +1326,12 @@ cloudflare_zone_id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 cloudflare_api_token = "token"
 """)
     settings.teams["2"] = TeamSettings(team_id="2", base_domain="old.demo.example.com")
-    settings = replace(settings, toml_path=str(path))
+    return replace(settings, toml_path=str(path)), path
+
+
+def test_same_team_id_protects_both_zone_snapshots(settings, runtime, tmp_path):
+    settings, path = _two_team_settings(settings, tmp_path)
+    path.write_text(path.read_text().replace("old.demo", "new.demo"))
     for zone in ("old", "new"):
         result = manager.publish(
             settings, runtime.team, "feature/x", f"x.{zone}.demo.example.com"
@@ -1475,3 +1480,54 @@ def test_stuck_ngrok_agent_is_stopped_and_retried_with_backoff(
     assert [event[0] for event in runtime.events] == ["stop"]
     manager.sweep(lambda: settings, LockManager())
     assert manager.status(settings, runtime.team, "feature/x") == result
+
+
+def test_healthy_publication_closes_after_sibling_changes_zone(
+    settings, runtime, tmp_path
+):
+    settings, path = _two_team_settings(settings, tmp_path)
+    manager.publish(settings, runtime.team, "feature/x", "x.new.demo.example.com")
+    with store.Registry(settings) as registry:
+        record = registry.publications[store.key("1", "feature/x")]
+        record["connector_run"] = "connector:now"
+    connector = Mock(
+        id="connector", status="running", attrs={"State": {"StartedAt": "now"}}
+    )
+    runtime.client.containers.get.side_effect = lambda name: (
+        runtime.odoo if name == runtime.odoo.name else connector
+    )
+    runtime.events.clear()
+    manager.sweep(lambda: settings, LockManager())
+    assert not runtime.events
+    path.write_text(path.read_text().replace("old.demo", "new.demo"))
+    manager.sweep(lambda: settings, LockManager())
+    assert [event[0] for event in runtime.events] == ["stop"]
+    result = manager.status(settings, runtime.team, "feature/x")
+    assert result["status"] == "error" and "zone" in result["error"]
+    assert not result["url"]
+
+
+def test_ngrok_new_default_releases_previous_fixed_address_while_stopped(
+    settings, runtime
+):
+    first = replace(
+        settings,
+        tunnel=TunnelSettings(
+            provider="ngrok", ngrok_authtoken="token", ngrok_domain="previous.ngrok.app"
+        ),
+    )
+    manager.publish(first, runtime.team, "feature/x")
+    runtime.odoo.status = "exited"
+    current = replace(first, tunnel=replace(first.tunnel, ngrok_domain="new.ngrok.app"))
+    manager.sweep(lambda: current, LockManager())
+    assert (
+        manager.publish(current, runtime.team, "second", "previous.ngrok.app")["status"]
+        == "published"
+    )
+
+
+def test_exited_ngrok_agent_reports_connection_hint():
+    agent = Mock()
+    agent.exec_run.side_effect = docker.errors.APIError("stopped")
+    with pytest.raises(FlowError, match="authtoken and connection"):
+        containers.ngrok_request(agent, "GET", "/api/endpoints/test")

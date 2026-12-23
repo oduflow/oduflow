@@ -157,15 +157,20 @@ def ngrok_request(
         "Connection: close\r\nContent-Type: application/json\r\n"
         f"Content-Length: {len(payload)}\r\n\r\n"
     ).encode() + payload
-    result = container.exec_run(
-        [
-            "sh",
-            "-c",
-            'printf "%s" "$1" | nc -w 10 127.0.0.1 4040',
-            "oduflow-agent-api",
-            request.decode(),
-        ]
-    )
+    try:
+        result = container.exec_run(
+            [
+                "sh",
+                "-c",
+                'printf "%s" "$1" | nc -w 10 127.0.0.1 4040',
+                "oduflow-agent-api",
+                request.decode(),
+            ]
+        )
+    except docker.errors.APIError as exc:
+        raise FlowError(
+            "Cannot reach the ngrok agent. Check the authtoken and connection."
+        ) from exc
     if result.exit_code:
         raise FlowError(
             "ngrok agent is not ready. Check the authtoken and connection, then retry."
