@@ -19,6 +19,7 @@ import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, suppress
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
@@ -41,6 +42,10 @@ _STALLED = "WAL archiving has stopped making progress"
 _QUEUE_CRITICAL = "WAL archive queue reached its critical alert threshold"
 _UPLOAD_FAILED = "Last WAL upload failed; PostgreSQL will retry"
 _PAUSED = "Archiving paused; WAL continues to accumulate"
+_CHANGED_HANDS = (
+    "WAL protection changed hands while stopping production; "
+    "the next sample decides again"
+)
 _emergency: set[str] = set()
 _monitors: dict[str, Monitor] = {}
 _policies: dict[str, dict[str, Any]] = {}
@@ -66,8 +71,60 @@ def state(settings: Settings) -> dict[str, Any]:
     return value
 
 
+def _written(settings: Settings) -> tuple[int, int] | None:
+    """Tells one write of the guard state from the next; None without a file."""
+    try:
+        written = os.stat(_path(settings))
+    except OSError:
+        return None
+    return written.st_ino, written.st_mtime_ns
+
+
+def _read_guard(settings: Settings) -> tuple[dict[str, Any], tuple[int, int] | None]:
+    """The latch and which write of it was read.
+
+    The write is noted first: a change in between counts as a newer one.
+    """
+    written = _written(settings)
+    guard = state(settings)
+    if not guard.get("latched"):
+        # Another process may have released the latch: a later one must not
+        # restore the policies remembered for this one.
+        _policies.pop(settings.base_data_dir, None)
+    return guard, written
+
+
 def _guard_locks(settings: Settings) -> LockManager:
     return LockManager(os.path.join(settings.base_data_dir, ".locks"))
+
+
+@dataclass
+class _Unlocked:
+    """A protective stop decided without the guard lock, and what it rests on.
+
+    Stopping takes a while, one container after another. The hung holder may
+    die meanwhile, and an operator start a recovery that gets its own time.
+    """
+
+    settings: Settings
+    holder: int | None  # the mark of the hung holder; None when unknown
+    written: tuple[int, int] | None
+    emergency: bool  # the memory latch before this decision
+    bypass: bool = False  # a reached reserve, which no holder delays
+
+    def holds(self) -> bool:
+        if _written(self.settings) != self.written:
+            return False  # another process has decided since
+        if self.bypass:
+            return True
+        mark = _guard_locks(self.settings).holder_mark(_GUARD_KEY)
+        return None in (mark, self.holder) or mark == self.holder
+
+    def abandon(self) -> None:
+        """Before anything is written or stopped: leave the decision to others."""
+        if not self.emergency:
+            _emergency.discard(self.settings.base_data_dir)
+        logger.warning(_CHANGED_HANDS)
 
 
 @contextmanager
@@ -656,7 +713,13 @@ def recovery_fence(client: Any, settings: Settings, *, enabled: bool) -> None:
         )
 
 
-def enforce_stop(client: Any, settings: Settings, guard: dict[str, Any]) -> None:
+def enforce_stop(
+    client: Any,
+    settings: Settings,
+    guard: dict[str, Any],
+    unlocked: _Unlocked | None = None,
+) -> None:
+    """Stop production; *unlocked* when decided without the guard lock."""
     containers = client.containers.list(
         all=True,
         filters={"label": [f"{settings.managed_label}=true", "oduflow.prod=true"]},
@@ -669,6 +732,9 @@ def enforce_stop(client: Any, settings: Settings, guard: dict[str, Any]) -> None
             containers.append(pg)
     except docker.errors.NotFound:
         pass
+    if unlocked is not None and not unlocked.holds():
+        unlocked.abandon()
+        return
     policies = guard.setdefault("restart_policies", {})
     # A _save that failed on a full disk leaves the guard file without the
     # policies we already disabled, so recover them from this process first.
@@ -693,6 +759,8 @@ def enforce_stop(client: Any, settings: Settings, guard: dict[str, Any]) -> None
         _emergency.add(settings.base_data_dir)
         logger.exception("Could not persist WAL protection; disabling Docker restarts")
     else:
+        if unlocked is not None:
+            unlocked.written = _written(settings)
         # The file is authoritative now. Keeping the memory latch would override
         # a release made by another process, such as `oduflow wal release`.
         if guard.get("latched"):
@@ -705,7 +773,11 @@ def enforce_stop(client: Any, settings: Settings, guard: dict[str, Any]) -> None
     apps = [c for c in containers if c.name != settings.prod_db_container]
     with ThreadPoolExecutor(max_workers=8) as pool:
         errors = [error for error in pool.map(_stop_container, apps) if error]
-    if not guard.get("recovering"):
+    if unlocked is not None and not unlocked.holds():
+        # Applications stop for minutes. A recovery started meanwhile may
+        # already have started PostgreSQL.
+        logger.warning(_CHANGED_HANDS)
+    elif not guard.get("recovering"):
         for pg in containers:
             if pg.name == settings.prod_db_container:
                 error = _stop_container(pg)
@@ -923,11 +995,14 @@ class Monitor:
         except BusyError as exc:
             now = time.monotonic()
             holder = _guard_locks(settings).holder_mark(_GUARD_KEY)
-            if self.guard_busy_since is None or holder not in (
-                None,
-                self.guard_holder,
+            changed = None not in (holder, self.guard_holder)
+            if self.guard_busy_since is None or (
+                changed and holder != self.guard_holder
             ):
                 self.guard_busy_since = now
+                self.guard_holder = holder
+            elif self.guard_holder is None:
+                # The first known mark: the time of this holder already runs.
                 self.guard_holder = holder
             if now - self.guard_busy_since < _GUARD_STUCK:
                 return False
@@ -937,6 +1012,25 @@ class Monitor:
         if self._may_report("guard lock"):
             logger.warning("Checking WAL protection without its lock: %s", problem)
         return True
+
+    def _unlocked(
+        self,
+        settings: Settings,
+        local_only: bool,
+        written: tuple[int, int] | None,
+        emergency: bool,
+        *,
+        bypass: bool,
+    ) -> _Unlocked | None:
+        """What a stop rests on without the guard lock; None while holding it.
+
+        *bypass*: only a reached reserve has allowed this stop, as in _latch_disk.
+        """
+        if bypass:
+            return _Unlocked(settings, None, written, emergency, bypass=True)
+        if local_only or self.guard_busy_since is None:
+            return None  # held, or unusable: then nobody can recover
+        return _Unlocked(settings, self.guard_holder, written, emergency)
 
     def _publish(self, settings: Settings) -> None:
         """Share diagnostics only; the safety latch is persisted separately."""
@@ -1012,11 +1106,8 @@ class Monitor:
                 finished.callback(
                     lambda: self._record_incident(settings, client, sampled_at)
                 )
-            guard = state(settings)
-            if not guard.get("latched"):
-                # Another process may have released the latch: a later one must
-                # not restore the policies remembered for this one.
-                _policies.pop(settings.base_data_dir, None)
+            guard, written = _read_guard(settings)
+            emergency = settings.base_data_dir in _emergency
             if may_decide and not os.path.exists(_path(settings)):
                 try:
                     _save(settings, guard)
@@ -1037,7 +1128,8 @@ class Monitor:
                         # takes seconds: it may have died since, and an operator
                         # may have started a recovery that must not be undone.
                         may_decide = self._enter_guard(settings, guarded)
-                        guard = state(settings)
+                        guard, written = _read_guard(settings)
+                        emergency = settings.base_data_dir in _emergency
             except docker.errors.NotFound:
                 self.latest = {
                     "status": "off",
@@ -1057,7 +1149,10 @@ class Monitor:
                 # for one would never see the upload that closes it. The same
                 # holds before the first successful sample. But it may have been
                 # created since.
+                decided = may_decide
                 if isinstance(exc, _InvalidSample) and exc.reached_reserve(settings):
+                    if not decided:  # a bypass decides on the latch read again
+                        written = _written(settings)
                     guard, may_decide = _latch_disk(
                         settings,
                         guard,
@@ -1086,7 +1181,18 @@ class Monitor:
                 stale.pop("pg_status", None)
                 self.latest = stale
                 if may_decide and guard.get("latched"):
-                    enforce_stop(client, settings, guard)
+                    enforce_stop(
+                        client,
+                        settings,
+                        guard,
+                        self._unlocked(
+                            settings,
+                            local_only,
+                            written,
+                            emergency,
+                            bypass=not decided,
+                        ),
+                    )
                 raise
             sampled_at = sample["sampled_at"]
             result = assess(
@@ -1103,7 +1209,10 @@ class Monitor:
                 or "storage" not in self.latest
             ):
                 self.latest = result
+            decided = may_decide
             if result["critical_disk"]:
+                if not decided:  # a bypass decides on the latch read again
+                    written = _written(settings)
                 guard, may_decide = _latch_disk(
                     settings,
                     guard,
@@ -1114,7 +1223,18 @@ class Monitor:
                 )
             if may_decide and guard.get("latched"):
                 try:
-                    enforce_stop(client, settings, guard)
+                    enforce_stop(
+                        client,
+                        settings,
+                        guard,
+                        self._unlocked(
+                            settings,
+                            local_only,
+                            written,
+                            emergency,
+                            bypass=not decided,
+                        ),
+                    )
                 finally:
                     self.refresh_pg_status(settings, client)
                 result = {

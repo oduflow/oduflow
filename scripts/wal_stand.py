@@ -43,14 +43,19 @@ GIB = 1024**3
 SETTLE = 35  # two monitor samples
 CLI = [str(Path(sys.executable).with_name("oduflow")), "--no-telemetry"]
 HOLDING = "wal-stand: holding the lock"
+TOOK = "wal-stand: took the lock"
+GATED = "wal-stand: waiting to start"
 # The real CLI, slower in one of two places. `ready`: PostgreSQL takes longer to
 # become ready; the guard lock is free meanwhile. `lock`: `recover` keeps the
 # lock longer, with PostgreSQL stopped and the recovery not recorded yet.
+# `gated`: it starts on a line from stdin, before taking any lock.
 SLOW_CLI = f"""
 import sys, time
+from contextlib import contextmanager
 from oduflow import wal_monitor
 from oduflow.docker_ops import system_ops
 place, delay = sys.argv.pop(1), float(sys.argv.pop(1))
+gated = sys.argv.pop(1) == "gated"
 module, name = dict(
     ready=(system_ops, "_wait_pg_ready"), lock=(wal_monitor, "recovery_fence")
 )[place]
@@ -61,7 +66,17 @@ def slow(*args, **kwargs):
     time.sleep(delay)
     return original(*args, **kwargs)
 setattr(module, name, slow)
+guard_lock = wal_monitor._guard_lock
+@contextmanager
+def announced(*args, **kwargs):
+    with guard_lock(*args, **kwargs):
+        print({TOOK!r}, file=sys.stderr, flush=True)
+        yield
+wal_monitor._guard_lock = announced
 from oduflow.server import main
+if gated:
+    print({GATED!r}, file=sys.stderr, flush=True)
+    sys.stdin.readline()
 main()
 """
 client: docker.DockerClient
@@ -153,10 +168,13 @@ def control(action: str, slow: float = 0) -> subprocess.CompletedProcess:
     )
 
 
-def control_command(action: str, slow: float = 0, place: str = "ready") -> list[str]:
+def control_command(
+    action: str, slow: float = 0, place: str = "ready", gated: bool = False
+) -> list[str]:
     tail = ["wal", action, "--confirm", "ALL-PRODUCTIONS"]
     if slow:
-        slow_cli = [sys.executable, "-c", SLOW_CLI, place, str(slow)]
+        gate = "gated" if gated else "now"
+        slow_cli = [sys.executable, "-c", SLOW_CLI, place, str(slow), gate]
         return [*slow_cli, "--no-telemetry", *tail]
     return [*CLI, *tail]
 
@@ -298,19 +316,42 @@ def disk(_: float) -> None:
     recover_and_release()
 
 
-def start_recover(delay: float, place: str) -> subprocess.Popen:
+def start_recover(delay: float, place: str, gated: bool = False) -> subprocess.Popen:
     with LOG.open("a") as log:
         return subprocess.Popen(
-            control_command("recover", delay, place), stdout=log, stderr=log
+            control_command("recover", delay, place, gated),
+            stdin=subprocess.PIPE if gated else subprocess.DEVNULL,
+            stdout=log,
+            stderr=log,
+            text=True,
         )
 
 
-def wait_holding(cli: subprocess.Popen, offset: int) -> None:
-    deadline = time.monotonic() + 120
-    while HOLDING not in log_since(offset):
+def wait_logged(
+    cli: subprocess.Popen, offset: int, line: str, timeout: float = 120
+) -> float:
+    """Wait for *cli* to log *line*; the time it was seen."""
+    deadline = time.monotonic() + timeout
+    while line not in log_since(offset):
         assert cli.poll() is None, f"recover exited with {cli.returncode}; see {LOG}"
-        assert time.monotonic() < deadline, f"recover never took the lock; see {LOG}"
-        time.sleep(0.2)
+        assert time.monotonic() < deadline, f"no {line!r} in {timeout}s; see {LOG}"
+        time.sleep(0.05)
+    return time.monotonic()
+
+
+def wait_holding(cli: subprocess.Popen, offset: int) -> None:
+    wait_logged(cli, offset, HOLDING)
+
+
+def wait_sample() -> float:
+    """Wait for the server to publish a sample; it sleeps a full interval then."""
+    published = Path(settings().base_data_dir) / "wal_status.json"
+    before = published.stat().st_mtime_ns
+    deadline = time.monotonic() + 3 * wal.INTERVAL
+    while published.stat().st_mtime_ns == before:
+        assert time.monotonic() < deadline, "the server publishes no samples"
+        time.sleep(0.05)
+    return time.monotonic()
 
 
 def started_holder() -> subprocess.Popen:
@@ -332,13 +373,24 @@ def started_holder() -> subprocess.Popen:
 def recover_after(holder: subprocess.Popen) -> None:
     """A new `recover` is not taken for the dead one: nobody acts under it."""
     offset = LOG.stat().st_size
-    cli = start_recover(SETTLE + 15, "lock")  # across two samples
+    cli = start_recover(SETTLE + 15, "lock", gated=True)  # across two samples
     try:
-        # Let it queue for the lock first, so that it gets the lock before the
-        # server's next sample does. It waits for a minute at most.
-        time.sleep(15)
+        # The dead one keeps the system lock of the CLI too, and the CLI does
+        # not wait for that. So the new one starts only once the holder is
+        # dead, right after a sample: the server takes no lock until its next
+        # one, and the guard lock goes to the new `recover` directly.
+        wait_logged(cli, offset, GATED)
+        sampled = wait_sample()
         holder.kill()
         holder.wait()
+        assert cli.stdin is not None
+        cli.stdin.write("\n")
+        cli.stdin.close()
+        took = wait_logged(cli, offset, TOOK, wal.INTERVAL)
+        assert took - sampled < wal.INTERVAL / 2, (
+            f"the guard lock took {took - sampled:.1f}s to change hands: "
+            "the server may have taken it in between; run again"
+        )
         wait_holding(cli, offset)
         # Every protective stop rewrites this file, even with nothing to stop.
         guard = Path(wal._path(settings()))
