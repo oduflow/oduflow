@@ -328,8 +328,8 @@ def _reconcile(
         fixed_host = record.get("hostname") or settings.tunnel.ngrok_domain
         if record.get("reserved_provider") != active["provider"] or (
             active["provider"] == "ngrok"
-            and fixed_host
             and fixed_host != record.get("reserved_host")
+            and (fixed_host or not record.get("discovery_token_hash"))
         ):
             record.pop("reserved_host", None)
         # Reserve the hostname before adopting the new config. Otherwise two

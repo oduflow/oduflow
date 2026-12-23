@@ -4766,7 +4766,11 @@ async function publicOdooRequest(method) {
     var response = await fetch(API + '/' + encodeURIComponent(_publicOdooBranch) + '/public-odoo', options);
     var data = await readResult(response);
     if (generation !== _publicOdooGeneration) return;
-    if (!data.ok) throw new Error(data.error || 'Cannot manage the public Odoo link');
+    if (!data.ok) {
+      var message = data.error || 'Cannot manage the public Odoo link';
+      if (method !== 'GET') _publicOdooActionError = message;
+      throw new Error(message);
+    }
     var result = data.result;
     updateEnvironmentAccess(_publicOdooBranch, 'public_odoo', {enabled: result.enabled, status: result.status});
     var names = {none: 'Disabled', cloudflare_quick: 'Cloudflare Quick Tunnel', cloudflare: 'Cloudflare Tunnel', ngrok: 'ngrok'};
@@ -4782,12 +4786,10 @@ async function publicOdooRequest(method) {
     publish.textContent = result.enabled ? 'Apply / retry' : 'Publish';
     publish.disabled = result.provider === 'none';
     disable.hidden = !result.enabled && result.status !== 'error';
-    if (result.error || result.status === 'published') _publicOdooActionError = '';
     error.textContent = _publicOdooActionError || result.error || '';
     error.style.display = error.textContent ? 'block' : 'none';
   } catch (exc) {
     if (generation !== _publicOdooGeneration) return;
-    if (method !== 'GET') _publicOdooActionError = exc.message;
     error.textContent = _publicOdooActionError || exc.message;
     error.style.display = 'block';
     publish.disabled = false;

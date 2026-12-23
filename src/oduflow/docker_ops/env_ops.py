@@ -98,6 +98,7 @@ from oduflow.hostname_registry import (
 from oduflow.hostname_registry import rename_env as rename_hostname_env
 from oduflow.locking import LockManager, env_wake_key, keyed_mutex
 from oduflow.naming import (
+    env_key,
     get_agent_checkout_dir,
     get_agent_container_name,
     get_agent_env_home_dir,
@@ -7891,7 +7892,7 @@ def update_environment(
         # ------------------------------------------------------------------
         # 2. Stop and remove ONLY the container
         # ------------------------------------------------------------------
-        if rename_to:
+        if rename_to and env_key(rename_to) != env_key(env_name):
             # A failed recreate may have left publication intent behind even
             # when the target has no workspace, database or container.
             tunnel_manager.pause_environment(settings, team, rename_to, delete=True)

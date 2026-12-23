@@ -1507,8 +1507,9 @@ def test_healthy_publication_closes_after_sibling_changes_zone(
     assert not result["url"]
 
 
+@pytest.mark.parametrize("new_default", ["new.ngrok.app", ""])
 def test_ngrok_new_default_releases_previous_fixed_address_while_stopped(
-    settings, runtime
+    settings, runtime, new_default
 ):
     first = replace(
         settings,
@@ -1518,7 +1519,7 @@ def test_ngrok_new_default_releases_previous_fixed_address_while_stopped(
     )
     manager.publish(first, runtime.team, "feature/x")
     runtime.odoo.status = "exited"
-    current = replace(first, tunnel=replace(first.tunnel, ngrok_domain="new.ngrok.app"))
+    current = replace(first, tunnel=replace(first.tunnel, ngrok_domain=new_default))
     manager.sweep(lambda: current, LockManager())
     assert (
         manager.publish(current, runtime.team, "second", "previous.ngrok.app")["status"]

@@ -301,9 +301,16 @@ def test_failed_removal_prevents_rename(lifecycle, monkeypatch):
     assert port_registry.get_port(team.port_registry_path, "main") is None
 
 
-@pytest.mark.parametrize("removal_fails", [False, True])
+@pytest.mark.parametrize(
+    ("source", "target", "removal_fails"),
+    [
+        ("main", "next", False),
+        ("main", "next", True),
+        ("feature/x", "feature-x", True),
+    ],
+)
 def test_rename_retires_stale_tunnel_at_destination(
-    lifecycle, tmp_path, monkeypatch, removal_fails
+    lifecycle, tmp_path, monkeypatch, source, target, removal_fails
 ):
     from dataclasses import replace
 
@@ -311,12 +318,13 @@ def test_rename_retires_stale_tunnel_at_destination(
 
     settings, team, old, client = lifecycle
     settings = replace(settings, base_data_dir=str(tmp_path))
+    old.labels[settings.branch_label] = source
     monkeypatch.setattr(manager, "get_client", lambda: client)
     monkeypatch.setattr(env_ops, "check_rename_target", Mock())
     monkeypatch.setattr(env_ops, "_db_exists", Mock(return_value=True))
     monkeypatch.setattr(env_ops, "_exec_sql", Mock())
     with store.Registry(settings) as registry:
-        for name in ("main", "next"):
+        for name in (target, source):
             registry.publications[store.key(team.team_id, name)] = {
                 "id": name,
                 "team_id": team.team_id,
@@ -328,15 +336,21 @@ def test_rename_retires_stale_tunnel_at_destination(
     if removal_fails:
         old.remove.side_effect = docker.errors.APIError("busy")
         with pytest.raises(FlowError, match="Could not remove"):
-            run_lifecycle((settings, team, old, client), "update", rename_to="next")
-        assert store.read(settings)["publications"][store.key(team.team_id, "main")][
-            "desired"
-        ]
+            env_ops.update_environment(
+                settings,
+                team,
+                source,
+                pull_image=False,
+                install_dependencies=False,
+                rename_to=target,
+            )
+        record = store.read(settings)["publications"][store.key(team.team_id, source)]
+        assert record["desired"] and record["env_name"] == source
         return
     run_lifecycle(
         (settings, team, old, client),
         "update",
-        rename_to="next",
+        rename_to=target,
         sync_agent_checkout=False,
     )
     assert not store.read(settings)["publications"]
