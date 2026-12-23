@@ -38,6 +38,7 @@ def reset_monitors():
         wal._emergency,
         wal._policies,
         wal._unsettled,
+        wal._on_disk,
         walg._readiness,
     ):
         registry.clear()
@@ -47,6 +48,7 @@ def reset_monitors():
         wal._emergency,
         wal._policies,
         wal._unsettled,
+        wal._on_disk,
         walg._readiness,
     ):
         registry.clear()
@@ -1974,7 +1976,7 @@ def test_release_after_a_failed_write_lifts_the_memory_latch_in_time(settings):
 def test_unchanged_released_file_keeps_the_memory_latch(settings):
     client, pg, app, events = containers(settings)
     monitor = wal.Monitor()
-    monitor.disk = wal._Basis.read(settings)  # never latched on disk
+    wal._on_disk[settings.base_data_dir] = wal._stored(settings)  # never latched
     wal._emergency.add(settings.base_data_dir)  # the latch could not be written
     with patch.object(wal, "sample_local", return_value=sample(free=50 * wal.GIB)):
         monitor.tick(settings, client)
@@ -2080,12 +2082,16 @@ def test_late_policy_change_is_settled_after_the_release(settings, latched_again
     with (
         patch.object(wal, "sample_local", return_value=healthy),
         patch("oduflow.walg.storage_status", return_value={"status": "ok"}),
-        patch.object(wal, "enforce_stop") as enforce,
     ):
         monitor.tick(settings, client)
-    assert enforce.called is latched_again
-    expected = "no" if latched_again else "unless-stopped"
-    assert policies == {pg.name: expected, app.name: "unless-stopped"}
+    if latched_again:  # the new latch takes the policy over for its release
+        assert events == [app.name, pg.name]
+        assert policies == {pg.name: "no", app.name: "no"}
+        stored = wal._stored(settings)
+        assert stored["restart_policies"][pg.id] == {"Name": "unless-stopped"}
+    else:
+        assert not events
+        assert policies == {pg.name: "unless-stopped", app.name: "unless-stopped"}
     assert not wal._unsettled
 
 
@@ -2144,6 +2150,337 @@ def test_reserving_the_guard_file_keeps_a_latch_created_meanwhile(settings):
     assert not armed[0]
     stored = wal._stored(settings)
     assert stored["latched"] is True and stored["reason"] == "another server"
+
+
+def _directory_syncs(fail=(), then=None):
+    """Directory fsyncs, counted from 1: fail the ones in *fail*, run *then*
+    (count) after each, with real fsyncs for anything it writes."""
+    fsync = os.fsync
+    seen = [0]
+    inside = [False]
+
+    def hooked(fd):
+        if inside[0] or not stat.S_ISDIR(os.fstat(fd).st_mode):
+            return fsync(fd)
+        fsync(fd)
+        seen[0] += 1
+        if then is not None:
+            inside[0] = True
+            try:
+                then(seen[0])
+            finally:
+                inside[0] = False
+        if seen[0] in fail:
+            raise OSError(errno.EIO, "directory sync failed")
+
+    return patch.object(wal.os, "fsync", side_effect=hooked), seen
+
+
+def _released(settings):
+    """`wal release` of the latch on disk: it keeps the incident's time."""
+    return {
+        **wal._stored(settings),
+        "latched": False,
+        "recovering": False,
+        "reason": "",
+        "restart_policies": {},
+    }
+
+
+def test_failed_read_between_two_unlatched_files_proves_no_release(settings):
+    client, pg, app, events = containers(settings)
+    wal._save(settings, {"version": 1, "latched": False, "paused": False})
+    monitor = wal.Monitor()
+    healthy = sample(free=50 * wal.GIB)
+    path = Path(wal._path(settings))
+    with (
+        wal._guard_lock(settings, 0),  # a fresh holder: nothing is decided
+        patch.object(wal, "sample_local", return_value=healthy),
+        patch("oduflow.walg.storage_status", return_value={"status": "ok"}),
+    ):
+        monitor.tick(settings, client)
+        # The latch lives in memory only: its write failed on a full disk.
+        wal._emergency.add(settings.base_data_dir)
+        content = path.read_bytes()
+        path.write_bytes(b"{torn")
+        monitor.tick(settings, client)
+        path.write_bytes(content)
+        monitor.tick(settings, client)
+    assert settings.base_data_dir in wal._emergency
+    assert wal.state(settings)["latched"] is True
+    assert not events
+
+
+def test_vanished_guard_keeps_an_active_latch(settings):
+    client, pg, app, events = containers(settings)
+    monitor = wal.Monitor()
+    with (
+        patch.object(wal, "sample_local", return_value=sample(free=wal.GIB)),
+        patch("oduflow.walg.storage_status", return_value={"status": "ok"}),
+    ):
+        monitor.tick(settings, client)
+    assert events == [app.name, pg.name] and wal._stored(settings)["latched"]
+    events.clear()
+    Path(wal._path(settings)).unlink()  # a cleanup, a restored data directory
+    with (
+        patch.object(wal, "sample_local", return_value=sample(free=50 * wal.GIB)),
+        patch("oduflow.walg.storage_status", return_value={"status": "ok"}),
+    ):
+        monitor.tick(settings, client)
+    assert events == [app.name, pg.name]
+    stored = wal._stored(settings)
+    assert stored["latched"] is True
+    assert stored["restart_policies"][app.id] == {"Name": "unless-stopped"}
+
+
+def test_first_start_without_a_guard_is_not_latched(settings):
+    client, pg, app, events = containers(settings)
+    with (
+        patch.object(wal, "sample_local", return_value=sample(free=50 * wal.GIB)),
+        patch("oduflow.walg.storage_status", return_value={"status": "ok"}),
+    ):
+        wal.Monitor().tick(settings, client)
+    assert not events
+    assert wal._stored(settings)["latched"] is False
+
+
+@pytest.mark.parametrize(
+    "then", ["stays", "resumed", "conflict", "write fails", "released"]
+)
+def test_pause_that_puts_the_old_state_back_is_written_over(settings, then):
+    client, pg, app, events = containers(settings)
+    original = {"version": 1, "latched": False, "paused": True}
+    wal._save(settings, original)
+    monitor = wal.Monitor()
+    save = wal._save
+    writes = []
+
+    def monitor_save(path_settings, value, **kwargs):
+        writes.append(value)
+        if then == "write fails" and len(writes) == 2:
+            raise OSError(errno.ENOSPC, "full")
+        if then == "conflict" and len(writes) == 2:
+            # `wal resume` lands while the latch is written again.
+            save(settings, {**original, "paused": False})
+        return save(path_settings, value, **kwargs)
+
+    def elsewhere(count):
+        if count == 1:
+            # A second `wal pause`, which read the state before this latch,
+            # puts it back while the latch syncs: the file equals the state
+            # this stop rests on again.
+            save(settings, original)
+
+    hook, _ = _directory_syncs(then=elsewhere)
+
+    def during_stop():
+        if then == "released":
+            save(settings, _released(settings))
+        elif then == "resumed":
+            save(settings, {**original, "paused": False})
+
+    _during(client, app, "stopping apps", during_stop)
+    with (
+        wal._guard_lock(settings, 0),  # `wal pause` holds it
+        patch.object(wal, "sample_local", return_value=sample(free=wal.GIB)),
+        patch("oduflow.walg.storage_status", return_value={"status": "ok"}),
+        patch.object(wal, "_save", side_effect=monitor_save),
+        hook,
+    ):
+        monitor.tick(settings, client)
+    stored = wal._stored(settings)
+    if then == "released":  # a real release of this very latch
+        assert events == [app.name]
+        assert stored["latched"] is False
+        assert settings.base_data_dir not in wal._emergency
+        return
+    assert events == [app.name, pg.name]
+    # The latch, written again; once more after a conflict.
+    assert len(writes) == (3 if then == "conflict" else 2)
+    if then == "write fails":  # the latch stays in memory
+        assert settings.base_data_dir in wal._emergency
+        assert wal.state(settings)["latched"] is True
+        return
+    assert stored["latched"] is True and stored["restart_policies"]
+    assert stored["paused"] is (then == "stays")
+
+
+@pytest.mark.parametrize("hung", [False, True])
+def test_release_after_an_unsynced_latch_is_seen(settings, hung):
+    client, pg, app, events = containers(settings)
+    wal._save(settings, {"version": 1, "latched": False, "paused": False})
+    monitor = wal.Monitor()
+    with ExitStack() as held:
+        if hung:
+            held.enter_context(wal._guard_lock(settings, 0))
+            _stuck(settings, client, monitor)
+        hook, _ = _directory_syncs(fail={1})
+        with (
+            patch.object(wal, "sample_local", return_value=sample(free=wal.GIB)),
+            patch("oduflow.walg.storage_status", return_value={"status": "ok"}),
+            hook,
+        ):
+            monitor.tick(settings, client)
+    assert events == [app.name, pg.name]
+    assert wal._stored(settings)["latched"] is True  # replaced, not synced
+    assert settings.base_data_dir in wal._emergency
+    events.clear()
+    # `wal recover` and `wal release` between two samples.
+    wal._save(settings, {**wal._stored(settings), "recovering": True})
+    wal._save(settings, _released(settings))
+    with (
+        patch.object(wal, "sample_local", return_value=sample(free=50 * wal.GIB)),
+        patch("oduflow.walg.storage_status", return_value={"status": "ok"}),
+    ):
+        monitor.tick(settings, client)
+    assert not events
+    assert settings.base_data_dir not in wal._emergency
+    assert wal._stored(settings)["latched"] is False
+
+
+def test_recover_fails_when_its_record_may_not_last(settings):
+    client, pg, app, events = containers(settings)
+    pg.status = "exited"
+    wal._save(settings, {"version": 1, "latched": True})
+    hook, syncs = _directory_syncs(fail={2})  # the record of the recovery
+    with (
+        patch.object(wal, "sample_local", return_value=sample(free=50 * wal.GIB)),
+        patch("oduflow.walg.write_walg_config"),
+        patch("oduflow.walg.apply_walg_config_ownership"),
+        patch.object(system_ops, "_wait_pg_ready"),
+        patch.object(wal, "recovery_fence"),
+        patch("oduflow.walg.ensure_managed_archive"),
+        hook,
+        pytest.raises(OSError, match="directory sync failed"),
+    ):
+        wal.control(settings, client, "recover", "ALL-PRODUCTIONS")
+    assert syncs[0] == 2
+    pg.start.assert_not_called()
+
+
+def test_release_keeps_protection_when_its_record_may_not_last(settings):
+    client, pg, app, events = containers(settings)
+    wal._save(settings, {"version": 1, "latched": True, "recovering": True})
+    hook, syncs = _directory_syncs(fail={1})  # the record of the release
+    with (
+        patch.object(wal, "sample_local", return_value=sample(free=50 * wal.GIB)),
+        patch("oduflow.walg.ensure_managed_archive"),
+        patch.object(wal, "recovery_fence"),
+        hook,
+        pytest.raises(OSError, match="directory sync failed"),
+    ):
+        wal.control(settings, client, "release", "ALL-PRODUCTIONS")
+    assert events == [app.name, pg.name]
+    assert wal._stored(settings)["latched"] is True
+
+
+def _unsettled(settings, pg, policy="always"):
+    wal._unsettled[settings.base_data_dir] = {pg.id: {"Name": policy}}
+
+
+@pytest.mark.parametrize("failure", ["get", "update"])
+def test_docker_failure_while_restoring_is_tried_again(settings, failure):
+    client, pg, app, events = containers(settings)
+    wal._save(settings, _RELEASED)
+    _unsettled(settings, pg)
+    get = client.containers.get.side_effect
+    failed = []
+
+    def flaky(name):
+        if failure == "get" and name == pg.id and not failed:
+            failed.append(name)
+            raise docker.errors.APIError("daemon busy")
+        return get(name)
+
+    def update(restart_policy):
+        if failure == "update" and not failed:
+            failed.append(restart_policy)
+            raise docker.errors.APIError("daemon busy")
+
+    client.containers.get.side_effect = flaky
+    pg.update.side_effect = update
+    monitor = wal.Monitor()
+    with (
+        patch.object(
+            wal, "sample_local", return_value=sample(free=50 * wal.GIB)
+        ) as sampled,
+        patch("oduflow.walg.storage_status", return_value={"status": "ok"}),
+    ):
+        monitor.tick(settings, client)
+        assert failed and sampled.called  # the sample was not skipped
+        assert wal._unsettled[settings.base_data_dir] == {pg.id: {"Name": "always"}}
+        monitor.tick(settings, client)
+    assert pg.update.call_args.kwargs == {"restart_policy": {"Name": "always"}}
+    assert not wal._unsettled
+    assert not events
+
+
+@pytest.mark.parametrize("why", ["unreadable", "memory latch"])
+def test_uncertain_latch_takes_over_the_policies_instead(settings, why):
+    client, pg, app, events = containers(settings)
+    wal._save(settings, _RELEASED)
+    _unsettled(settings, pg)
+    if why == "unreadable":
+        Path(wal._path(settings)).write_bytes(b"{torn")
+    else:
+        wal._emergency.add(settings.base_data_dir)
+    with (
+        patch.object(wal, "sample_local", return_value=sample(free=50 * wal.GIB)),
+        patch("oduflow.walg.storage_status", return_value={"status": "ok"}),
+    ):
+        wal.Monitor().tick(settings, client)
+    assert {"restart_policy": {"Name": "always"}} not in [
+        call.kwargs for call in pg.update.call_args_list
+    ]
+    # The latch keeps restarts off, and its release restores the policy.
+    assert wal._stored(settings)["restart_policies"][pg.id] == {"Name": "always"}
+    assert not wal._unsettled
+
+
+def test_restore_failing_after_a_release_is_tried_again_with_the_lock(settings):
+    client, pg, app, events = containers(settings)
+    wal._save(settings, {"version": 1, "latched": True})
+    monitor = wal.Monitor()
+    healthy = sample(free=50 * wal.GIB)
+    policies = {}
+    with ExitStack() as hung:
+        hung.enter_context(wal._guard_lock(settings, 0))
+        with patch.object(wal, "sample_local", return_value=healthy):
+            _hang(settings, client, monitor)
+        events.clear()
+        restores = []
+
+        def tracked(container):
+            def update(restart_policy):
+                name = restart_policy["Name"]
+                if container is pg and name == "no" and not policies:
+                    hung.close()
+                    with _next_holder(settings):
+                        for each in (pg, app):
+                            each.update(restart_policy={"Name": "unless-stopped"})
+                        wal._save(settings, _released(settings))
+                elif container is pg and name == "unless-stopped" and policies:
+                    restores.append(name)
+                    if len(restores) == 1:  # this monitor's first restore
+                        raise docker.errors.APIError("daemon busy")
+                policies[container.name] = name
+
+            return update
+
+        for container in (pg, app):
+            container.update.side_effect = tracked(container)
+        with patch.object(wal, "sample_local", return_value=healthy):
+            monitor.tick(settings, client)
+    assert policies[pg.name] == "no"  # the restore failed: still to do
+    assert pg.id in wal._unsettled[settings.base_data_dir]
+    with (
+        patch.object(wal, "sample_local", return_value=healthy),
+        patch("oduflow.walg.storage_status", return_value={"status": "ok"}),
+    ):
+        monitor.tick(settings, client)
+    assert policies == {pg.name: "unless-stopped", app.name: "unless-stopped"}
+    assert not wal._unsettled
+    assert not events
 
 
 def test_release_while_sampling_forgets_the_old_restart_policies(settings):

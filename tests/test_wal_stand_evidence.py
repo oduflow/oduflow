@@ -124,3 +124,45 @@ def test_server_tells_only_a_docker_stop_it_calls(status, told):
     stops = stand.server_stops(done.stderr)
     assert [container for container, _ in stops] == ([PG] if told else [])
     assert ("stopped 30" in done.stdout) is told
+
+
+class _Clock:
+    def __init__(self):
+        self.now = 0.0
+
+    def __call__(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+def test_fresh_samples_while_the_recover_holds_the_lock():
+    clock = _Clock()
+    published = iter([100.0, 100.0, 115.0, 115.0, None, 130.0])
+    fresh = stand.wait_fresh_samples(
+        lambda: next(published), 2, 40, clock=clock, sleep=clock.sleep
+    )
+    assert fresh == [115.0, 130.0]
+
+
+@pytest.mark.parametrize(
+    "published",
+    [
+        [100.0],  # the server stopped sampling
+        [100.0, 115.0],  # one sample, then a failing one that keeps its time
+        [None],  # nothing readable at all
+    ],
+    ids=["stopped", "one sample", "unreadable"],
+)
+def test_no_fresh_samples_is_a_stand_failure(published):
+    clock = _Clock()
+    values = iter(published)
+    last = [published[0]]
+
+    def read():
+        last[0] = next(values, last[0])
+        return last[0]
+
+    with pytest.raises(stand.StandFailure, match="fresh samples"):
+        stand.wait_fresh_samples(read, 2, 40, clock=clock, sleep=clock.sleep)

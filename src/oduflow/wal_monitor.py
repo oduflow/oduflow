@@ -50,8 +50,10 @@ _CHANGED_HANDS = (
 _emergency: set[str] = set()
 _monitors: dict[str, Monitor] = {}
 _policies: dict[str, dict[str, Any]] = {}
-# Restart policies an unlocked stop disabled before a new holder took over.
+# Restart policies a stop disabled that a release has not given back yet.
 _unsettled: dict[str, dict[str, Any]] = {}
+# The last guard state the monitor knows to be on disk: read or written by it.
+_on_disk: dict[str, dict[str, Any]] = {}
 _registry_lock = threading.Lock()
 
 
@@ -59,54 +61,43 @@ def _path(settings: Settings) -> str:
     return os.path.join(settings.base_data_dir, "wal_guard.json")
 
 
-def _read_stored(settings: Settings) -> tuple[dict[str, Any], bool]:
-    """The latch on disk and whether it was read; a failed read fails closed.
-
-    Without the memory latch of this process. A latch read once as unreadable
-    keeps that reason, so only the read itself tells a failure.
-    """
-    try:
-        with open(_path(settings)) as f:
-            value = json.load(f)
-        if not isinstance(value, dict) or value.get("version") != 1:
-            raise ValueError("invalid guard state")
-    except FileNotFoundError:
-        return {"version": 1, "latched": False, "paused": False}, True
-    except (OSError, ValueError):
-        return {"version": 1, "latched": True, "reason": _UNREADABLE}, False
-    return value, True
-
-
-def _stored(settings: Settings) -> dict[str, Any]:
-    return _read_stored(settings)[0]
-
-
-def state(settings: Settings) -> dict[str, Any]:
-    value = _stored(settings)
-    if settings.base_data_dir in _emergency:
-        value["latched"] = True
-    return value
-
-
 @dataclass
 class _Basis:
-    """A guard state on disk, and whether it could be read.
+    """A guard state on disk, whether it could be read and whether it exists.
 
     Compared by content: an in-place write may keep the inode and, on a coarse
-    clock, the mtime too.
+    clock, the mtime too. A failed read fails closed, and a latch read once as
+    unreadable keeps that reason: only the read itself tells a failure.
     """
 
     stored: dict[str, Any]
     readable: bool = True
+    exists: bool = True
 
     @classmethod
     def read(cls, settings: Settings) -> _Basis:
-        return cls(*_read_stored(settings))
+        """Without the memory latch of this process."""
+        try:
+            with open(_path(settings)) as f:
+                value = json.load(f)
+            if not isinstance(value, dict) or value.get("version") != 1:
+                raise ValueError("invalid guard state")
+        except FileNotFoundError:
+            return cls({"version": 1, "latched": False, "paused": False}, exists=False)
+        except (OSError, ValueError):
+            return cls({"version": 1, "latched": True, "reason": _UNREADABLE}, False)
+        return cls(value)
+
+    @property
+    def trusted(self) -> bool:
+        """Read from an existing file: neither a failure nor a default."""
+        return self.readable and self.exists
 
     def same_decision(self, other: _Basis) -> bool:
-        return self.readable == other.readable and _same_decision(
-            self.stored, other.stored
-        )
+        return (self.readable, self.exists) == (
+            other.readable,
+            other.exists,
+        ) and _same_decision(self.stored, other.stored)
 
     def guard(self, settings: Settings) -> dict[str, Any]:
         """The latch as state() reads it, with the memory latch."""
@@ -116,29 +107,56 @@ class _Basis:
         return guard
 
 
-def _read_guard(
-    settings: Settings, previous: _Basis | None = None
-) -> tuple[dict[str, Any], _Basis]:
+def _stored(settings: Settings) -> dict[str, Any]:
+    return _Basis.read(settings).stored
+
+
+def state(settings: Settings) -> dict[str, Any]:
+    value = _stored(settings)
+    if settings.base_data_dir in _emergency:
+        value["latched"] = True
+    return value
+
+
+def _released(previous: dict[str, Any] | None, now: _Basis) -> bool:
+    """Whether *now* is a release of the latch *previous*, the last state known
+    to be on disk: an existing, readable file with that latch lifted.
+
+    A release keeps the incident's `protected_at`; a pause that read the state
+    before that latch brings back an older one. A failed read, a missing file
+    or a first look proves nothing.
+    """
+    return (
+        previous is not None
+        and bool(previous.get("latched"))
+        and now.trusted
+        and not now.stored.get("latched")
+        and now.stored.get("protected_at") == previous.get("protected_at")
+    )
+
+
+def _read_guard(settings: Settings) -> tuple[dict[str, Any], _Basis]:
     """The latch, and the state on disk it comes from.
 
-    A latch on disk that another process released since *previous* also lifts
-    the memory latch and the policies left by a failed write of this one: the
-    file is authoritative. A file that never held the latch proves no release.
+    A release by another process of the last latch known to be on disk also
+    lifts the memory latch and the policies left by a failed write of this one:
+    the file is authoritative. A latch whose file vanishes stays, in memory.
     """
+    base = settings.base_data_dir
     basis = _Basis.read(settings)
-    if (
-        previous is not None
-        and previous.stored.get("latched")
-        and basis.readable
-        and not basis.stored.get("latched")
-    ):
-        _emergency.discard(settings.base_data_dir)
-        _policies.pop(settings.base_data_dir, None)
+    previous = _on_disk.get(base)
+    if _released(previous, basis):
+        _emergency.discard(base)
+        _policies.pop(base, None)
+    elif previous is not None and previous.get("latched") and not basis.exists:
+        _emergency.add(base)
+    if basis.trusted:
+        _on_disk[base] = basis.stored
     guard = basis.guard(settings)
     if not guard.get("latched"):
         # Another process may have released the latch: a later one must not
         # restore the policies remembered for this one.
-        _policies.pop(settings.base_data_dir, None)
+        _policies.pop(base, None)
     return guard, basis
 
 
@@ -155,6 +173,10 @@ def _guard_locks(settings: Settings) -> LockManager:
 
 class _Conflict(Exception):
     """Another process wrote the guard state while this one was writing it."""
+
+
+class _Unsynced(OSError):
+    """The guard file was replaced, but its directory could not be synced."""
 
 
 @dataclass(eq=False)
@@ -182,10 +204,13 @@ class _Unlocked:
     accepted: list[dict[str, Any]] = field(default_factory=list)
     saved: dict[str, Any] | None = None  # the last write of this process
     rewrite: bool = False  # the latch on disk lost that write
-    newer: dict[str, Any] | None = None  # a decision of another process since
+    newer: _Basis | None = None  # a decision of another process since
+    rests_on: dict[str, Any] | None = field(default=None, init=False)
     lock: threading.Lock = field(default_factory=threading.Lock)
 
     def __post_init__(self) -> None:
+        # A missing file rests on its default state, but releases no latch.
+        self.rests_on = self.basis.stored if self.basis.trusted else None
         if self.basis.readable:
             self.accepted.append(self.basis.stored)
 
@@ -201,20 +226,27 @@ class _Unlocked:
             if self.newer is not None:
                 return False
             now = _Basis.read(self.settings)
-            if now != self.basis:
-                if now.readable:
-                    stored = now.stored
-                    if not any(_same_decision(stored, seen) for seen in self.accepted):
-                        self.newer = stored
-                        return False
-                    guard["paused"] = stored.get("paused", False)
-                # A pause that read the state before the last write of this
-                # process, or that write failed: write the latch again.
-                self.rewrite = self.saved is not None and (
-                    not now.readable or not _same_decision(now.stored, self.saved)
-                )
-                self.basis = now
+            if now.trusted:
+                stored = now.stored
+                if not any(_same_decision(stored, seen) for seen in self.accepted):
+                    self.newer = now
+                    return False
+                guard["paused"] = stored.get("paused", False)
+            # Compared with the last write of this process even when the file
+            # equals the state this stop rests on again: a pause that read that
+            # state may have put it back. Then, or when the write failed or the
+            # file vanished, write the latch again.
+            self.rewrite = self.saved is not None and (
+                not now.trusted or not _same_decision(now.stored, self.saved)
+            )
+            self.basis = now
             return self._same_holder()
+
+    def released(self) -> bool:
+        """The newer decision lifts the latch this stop wrote or rests on."""
+        return self.newer is not None and any(
+            _released(latch, self.newer) for latch in (self.saved, self.rests_on)
+        )
 
     def unchanged(self) -> bool:
         """Checked right before a write: nobody has written or taken the lock."""
@@ -237,65 +269,87 @@ class _Unlocked:
     def abandon(self) -> None:
         """Leave the decision to the process that made a newer one.
 
-        A newer release also lifts the memory latch and the policies remembered
-        since a failed write: the file is authoritative. A newer latch or a new
-        holder leaves only the memory latch this decision added; once this one
-        has written, a failed write keeps it.
+        A release of this latch also lifts the memory latch and the policies
+        remembered since a failed write: the file is authoritative. A newer
+        latch or a new holder leaves only the memory latch this decision
+        added; once this one has written, a failed write keeps it.
         """
-        if self.newer is not None and not self.newer.get("latched"):
-            _emergency.discard(self.settings.base_data_dir)
-            _policies.pop(self.settings.base_data_dir, None)
+        base = self.settings.base_data_dir
+        if self.released():
+            _emergency.discard(base)
+            _policies.pop(base, None)
         elif (self.newer is not None or self.saved is None) and not self.emergency:
-            _emergency.discard(self.settings.base_data_dir)
+            _emergency.discard(base)
         logger.warning(_CHANGED_HANDS)
 
     def restore(self, changed: list[Any], policies: dict[str, Any]) -> None:
-        """Give back the restart policies this stop took, after a newer release.
+        """Give back the restart policies this stop took, after a release.
 
         That release may have restored them before this process disabled them.
-        A newer latch keeps restarts off. A new holder has not decided yet:
-        the policies wait until the monitor sees its decision with the lock.
+        Whatever is not given back now waits in _unsettled for the monitor to
+        see the outcome with the lock: a release gets them back, a latch takes
+        them over.
         """
-        if self.newer is None:
-            taken = _unsettled.setdefault(self.settings.base_data_dir, {})
-            for container in changed:
-                taken.setdefault(container.id, policies[container.id])
-            return
-        if not self.newer.get("latched"):
-            _restore_policies(
-                self.settings, {c.id: policies[c.id] for c in changed}, changed
+        taken = {container.id: policies[container.id] for container in changed}
+        if self.released():
+            taken = _restore_policies(
+                self.settings, taken, {container.id: container for container in changed}
             )
+        _unsettled.setdefault(self.settings.base_data_dir, {}).update(taken)
 
 
 def _restore_policies(
-    settings: Settings, taken: dict[str, Any], containers: list[Any]
-) -> None:
-    """Restore *taken* restart policies while the latch on disk stays released."""
-    for container in containers:
-        if _stored(settings).get("latched"):
-            return
+    settings: Settings,
+    taken: dict[str, Any],
+    containers: dict[str, Any] | None = None,
+    client: Any = None,
+) -> dict[str, Any]:
+    """Restore *taken* restart policies while the latch stays released.
+
+    Checked before each update: an existing, readable guard file without the
+    latch, and no memory latch. Returns what is left to restore: after a
+    failure, or once the latch is back.
+    """
+    left = dict(taken)
+    for container_id, policy in taken.items():
+        now = _Basis.read(settings)
+        if (
+            not now.trusted
+            or now.stored.get("latched")
+            or settings.base_data_dir in _emergency
+        ):
+            break
         try:
-            container.update(restart_policy=taken[container.id])
+            container = (containers or {}).get(container_id)
+            if container is None:
+                if client is None:
+                    continue
+                container = client.containers.get(container_id)
+            container.update(restart_policy=policy)
+        except docker.errors.NotFound:
+            pass  # gone: nothing to restore
         except Exception:
-            logger.exception("Could not restore restart for %s", container.name)
+            logger.exception("Could not restore restart for %s", container_id)
+            continue  # tried again on the next sample
+        del left[container_id]
+    return left
 
 
 def _settle_policies(client: Any, settings: Settings, basis: _Basis) -> None:
-    """With the lock: the outcome of a holder that took over an unlocked stop.
+    """With the lock: give back the policies a stop disabled, once released.
 
-    A release gets back the restart policies that stop disabled, perhaps after
-    the release restored them; a latch keeps restarts off.
+    Waits while the guard file is unreadable or missing or the memory latch is
+    set; a latch on disk takes them over in enforce_stop.
     """
-    taken = _unsettled.pop(settings.base_data_dir, None)
-    if not taken or not basis.readable or basis.stored.get("latched"):
+    base = settings.base_data_dir
+    taken = _unsettled.get(base)
+    if not taken or not basis.trusted or basis.guard(settings).get("latched"):
         return
-    containers = []
-    for container_id in taken:
-        try:
-            containers.append(client.containers.get(container_id))
-        except docker.errors.NotFound:
-            continue
-    _restore_policies(settings, taken, containers)
+    left = _restore_policies(settings, taken, client=client)
+    if left:
+        _unsettled[base] = left
+    else:
+        _unsettled.pop(base, None)
 
 
 @contextmanager
@@ -351,8 +405,8 @@ def _save(
     the next boot. A memory latch also prevents starts if both writes fail.
     *unchanged* is asked right before the file is replaced or overwritten,
     after the slow fsync: False raises _Conflict and keeps the other write,
-    with the file untouched. An OSError after the rename leaves this write in
-    place, perhaps not durably.
+    with the file untouched. _Unsynced after the rename leaves this write in
+    place, perhaps not durably: it is known to be on disk, yet a failure.
     """
     os.makedirs(settings.base_data_dir, exist_ok=True)
     payload = json.dumps(value, sort_keys=True).encode().ljust(_STATE_SIZE, b" ")
@@ -383,11 +437,11 @@ def _save(
                 os.fsync(directory)
             finally:
                 os.close(directory)
-        except OSError:
+        except OSError as exc:
             if replaced:
                 # The file holds this write already, perhaps not durably. Never
                 # write by path again: another process may have written since.
-                raise
+                raise _Unsynced(*exc.args) from exc
             # Existing fixed-size blocks can be overwritten without allocating
             # a new file on ext4. Never truncate the reservation first.
             with open(_path(settings), "r+b") as f:
@@ -921,13 +975,18 @@ def _persist(
             if not unlocked.holds(guard):
                 return False
             continue  # a pause, say: write again with it
-        except OSError:
+        except OSError as exc:
             # Half written, or not durable after the rename: the memory latch
             # stays, and the next check still tells this write from others.
+            # A rename that happened is on disk all the same: a later release
+            # of this latch must be seen as one.
+            if isinstance(exc, _Unsynced):
+                _on_disk[settings.base_data_dir] = json.loads(json.dumps(guard))
             logger.exception(
                 "Could not persist WAL protection; disabling Docker restarts"
             )
         else:
+            _on_disk[settings.base_data_dir] = json.loads(json.dumps(guard))
             # The file is authoritative now. Keeping the memory latch would
             # override a release made by another process (`oduflow wal release`).
             if guard.get("latched"):
@@ -968,6 +1027,11 @@ def enforce_stop(
     remembered = _policies.setdefault(settings.base_data_dir, {})
     for container_id, policy in remembered.items():
         policies.setdefault(container_id, policy)
+    if unlocked is None:
+        # With the lock this latch takes over the policies an earlier stop
+        # disabled and no release gave back: its own release restores them.
+        for container_id, policy in _unsettled.pop(settings.base_data_dir, {}).items():
+            policies.setdefault(container_id, policy)
     for container in containers:
         if container.id in policies:
             continue
@@ -1215,7 +1279,6 @@ class Monitor:
         self.unsaved_incident: dict[str, Any] = {}
         self.guard_busy_since: float | None = None
         self.guard_holder: int | None = None
-        self.disk: _Basis | None = None  # the guard on disk at the last read
         self.reported: dict[str, float] = {}
 
     def _may_report(self, problem: str) -> bool:
@@ -1361,8 +1424,7 @@ class Monitor:
                 finished.callback(
                     lambda: self._record_incident(settings, client, sampled_at)
                 )
-            guard, basis = _read_guard(settings, self.disk)
-            self.disk = basis
+            guard, basis = _read_guard(settings)
             emergency = settings.base_data_dir in _emergency
             if may_decide and (local_only or self.guard_busy_since is None):
                 _settle_policies(client, settings, basis)
@@ -1393,8 +1455,7 @@ class Monitor:
                 # started a recovery that must not be undone.
                 before = basis
                 may_decide = self._enter_guard(settings, guarded)
-                guard, basis = _read_guard(settings, before)
-                self.disk = basis
+                guard, basis = _read_guard(settings)
                 emergency = settings.base_data_dir in _emergency
                 if may_decide and self.guard_busy_since is None:
                     _settle_policies(client, settings, basis)

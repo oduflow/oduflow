@@ -26,6 +26,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from typing import Callable
 
 import docker
 import oduflow
@@ -331,7 +332,10 @@ def race(slow: float) -> None:
     try:
         recover_and_release(slow)
     except BaseException:
-        evidence = race_evidence(since, offset)
+        try:
+            evidence = race_evidence(since, offset)
+        except Exception as exc:  # the race's own error matters more
+            evidence = {"stopped_by_server": False, "error": repr(exc)}
         print(f"race evidence: {json.dumps(evidence)}", flush=True)
         raise
 
@@ -466,6 +470,49 @@ def wait_holding(cli: subprocess.Popen, offset: int) -> None:
     wait_logged(cli, offset, HOLDING)
 
 
+class StandFailure(AssertionError):
+    """The stand, not Oduflow, failed: the run proves nothing."""
+
+
+def published_sample() -> float | None:
+    """When the server took the sample it published last; None if unreadable.
+
+    A failed sample is published with the time of the last good one.
+    """
+    published = Path(settings().base_data_dir) / "wal_status.json"
+    try:
+        value = json.loads(published.read_text()).get("sampled_at")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return value if isinstance(value, (int, float)) else None
+
+
+def wait_fresh_samples(
+    read: Callable[[], float | None],
+    count: int,
+    timeout: float,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+) -> list[float]:
+    """Wait for *count* samples newer than the one published now."""
+    last = read()
+    fresh: list[float] = []
+    deadline = clock() + timeout
+    while len(fresh) < count:
+        if clock() >= deadline:
+            raise StandFailure(
+                f"the server published {len(fresh)} of {count} fresh samples in "
+                f"{timeout:.0f}s while the recover held the lock: is it sampling? "
+                f"see {LOG}"
+            )
+        sleep(0.2)
+        now = read()
+        if now is not None and (last is None or now > last):
+            fresh.append(now)
+            last = now
+    return fresh
+
+
 def wait_sample() -> float:
     """Wait for the server to publish a sample; it sleeps a full interval then."""
     published = Path(settings().base_data_dir) / "wal_status.json"
@@ -518,7 +565,9 @@ def recover_after(holder: subprocess.Popen) -> None:
         # Every protective stop rewrites this file, even with nothing to stop.
         guard = Path(wal._path(settings()))
         before = guard.stat().st_mtime_ns
-        time.sleep(SETTLE)
+        # A server that stopped sampling would not act either: two fresh
+        # samples while the new `recover` holds the lock, or the stand failed.
+        wait_fresh_samples(published_sample, 2, 2 * wal.INTERVAL + 10)
         assert cli.poll() is None, f"recover exited early; see {LOG}"
         assert guard.stat().st_mtime_ns == before, "protection acted under a recover"
         assert cli.wait(300) == 0, f"recover failed; see {LOG}"
