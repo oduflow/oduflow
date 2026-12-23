@@ -66,6 +66,10 @@ def state(settings: Settings) -> dict[str, Any]:
     return value
 
 
+def _guard_locks(settings: Settings) -> LockManager:
+    return LockManager(os.path.join(settings.base_data_dir, ".locks"))
+
+
 @contextmanager
 def _guard_lock(settings: Settings, timeout: float) -> Iterator[None]:
     """Serialize decisions on the latch across processes, from reading to acting.
@@ -74,13 +78,14 @@ def _guard_lock(settings: Settings, timeout: float) -> Iterator[None]:
     `release` in another process, and stops PostgreSQL or restores the latch.
     Not reentrant, and the kernel releases it when its holder dies.
     """
-    locks = LockManager(os.path.join(settings.base_data_dir, ".locks"))
+    locks = _guard_locks(settings)
     if not locks.acquire_env_blocking(_GUARD_KEY, timeout):
         raise BusyError(
             "Another Oduflow process is handling production WAL protection. "
             "Try again later."
         )
     try:
+        locks.mark_holder(_GUARD_KEY)
         yield
     finally:
         locks.release_env(_GUARD_KEY)
@@ -893,6 +898,7 @@ class Monitor:
         self.thread: threading.Thread | None = None
         self.unsaved_incident: dict[str, Any] = {}
         self.guard_busy_since: float | None = None
+        self.guard_holder: int | None = None
         self.reported: dict[str, float] = {}
 
     def _may_report(self, problem: str) -> bool:
@@ -907,6 +913,8 @@ class Monitor:
         """Take the guard lock. False while another process may be deciding.
 
         A hung process or an unwritable disk must not switch protection off.
+        Each holder gets its own time, or the first operator action after a hung
+        one would be stopped at once. An unknown holder counts as the same one.
         """
         try:
             held.enter_context(_guard_lock(settings, 0))
@@ -914,8 +922,13 @@ class Monitor:
             return True
         except BusyError as exc:
             now = time.monotonic()
-            if self.guard_busy_since is None:
+            holder = _guard_locks(settings).holder_mark(_GUARD_KEY)
+            if self.guard_busy_since is None or holder not in (
+                None,
+                self.guard_holder,
+            ):
                 self.guard_busy_since = now
+                self.guard_holder = holder
             if now - self.guard_busy_since < _GUARD_STUCK:
                 return False
             problem: Exception = exc
@@ -1012,7 +1025,19 @@ class Monitor:
                         "Could not reserve WAL guard state; still checking disk safety"
                     )
             try:
-                sample = sample_local(client, settings)
+                try:
+                    sample = sample_local(client, settings)
+                finally:
+                    if (
+                        may_decide
+                        and not local_only
+                        and self.guard_busy_since is not None
+                    ):
+                        # Acting without the lock of a hung process. Sampling
+                        # takes seconds: it may have died since, and an operator
+                        # may have started a recovery that must not be undone.
+                        may_decide = self._enter_guard(settings, guarded)
+                        guard = state(settings)
             except docker.errors.NotFound:
                 self.latest = {
                     "status": "off",

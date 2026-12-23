@@ -4,7 +4,7 @@ import json
 import subprocess
 import threading
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -1268,6 +1268,96 @@ def test_hung_process_does_not_switch_protection_off(settings, caplog):
         assert caplog.text.count("without its lock") == 1
         monitor.tick(settings, client)
     assert monitor.guard_busy_since is None
+
+
+def _hang(settings, client, monitor):
+    """Tick against a holder that has kept the lock for too long."""
+    monitor.tick(settings, client)
+    monitor.guard_busy_since -= wal._GUARD_STUCK
+    monitor.tick(settings, client)
+
+
+def _next_holder(settings):
+    # File timestamps are coarse; a real successor starts much later.
+    time.sleep(0.02)
+    return wal._guard_lock(settings, 0)
+
+
+def test_new_lock_holder_gets_its_own_time(settings):
+    client, pg, app, events = containers(settings)
+    wal._save(settings, {"version": 1, "latched": True})
+    monitor = wal.Monitor()
+    with patch.object(wal, "sample_local", return_value=sample(free=50 * wal.GIB)):
+        with wal._guard_lock(settings, 0):
+            _hang(settings, client, monitor)
+        assert events == [app.name, pg.name]
+        events.clear()
+        # The operator kills it and starts another recovery between two ticks.
+        with _next_holder(settings):
+            monitor.tick(settings, client)
+            assert not events
+            # That one may hang as well.
+            _hang(settings, client, monitor)
+            assert events == [app.name, pg.name]
+
+
+@pytest.mark.parametrize("fails", [False, True])
+@pytest.mark.parametrize("finished", [False, True])
+def test_recovery_started_while_sampling_is_not_undone(settings, fails, finished):
+    client, pg, app, events = containers(settings)
+    wal._save(settings, {"version": 1, "latched": True})
+    monitor = wal.Monitor()
+    healthy = sample(free=50 * wal.GIB)
+    recovering = {"version": 1, "latched": True, "recovering": True}
+    with ExitStack() as hung, ExitStack() as operator:
+        hung.enter_context(wal._guard_lock(settings, 0))
+        with patch.object(wal, "sample_local", return_value=healthy):
+            _hang(settings, client, monitor)
+        events.clear()
+
+        def recover(*args):
+            hung.close()
+            operator.enter_context(_next_holder(settings))
+            wal._save(settings, recovering)
+            if finished:
+                operator.close()
+            if fails:
+                raise RuntimeError("failed")
+            return healthy
+
+        with (
+            patch.object(wal, "sample_local", side_effect=recover),
+            pytest.raises(RuntimeError) if fails else nullcontext(),
+        ):
+            monitor.tick(settings, client)
+    assert pg.name not in events
+    assert wal.state(settings)["recovering"] is True
+
+
+def test_unknown_lock_holder_does_not_switch_protection_off(settings):
+    client, pg, app, events = containers(settings)
+    wal._save(settings, {"version": 1, "latched": True})
+    monitor = wal.Monitor()
+    with (
+        patch.object(wal, "sample_local", return_value=sample(free=50 * wal.GIB)),
+        wal._guard_lock(settings, 0),
+    ):
+        monitor.tick(settings, client)
+        monitor.guard_busy_since -= wal._GUARD_STUCK
+        with patch.object(wal.LockManager, "holder_mark", return_value=None):
+            monitor.tick(settings, client)
+    assert events == [app.name, pg.name]
+
+
+def test_production_start_is_checked_after_another_process_was_busy(settings):
+    client, pg, app, events = containers(settings)
+    wal._save(settings, {"version": 1, "latched": True})
+    monitor = wal.Monitor()
+    with patch.object(wal, "sample_local", return_value=sample(free=50 * wal.GIB)):
+        with wal._guard_lock(settings, 0):
+            monitor.tick(settings, client)
+        monitor.tick(settings, client, local_only=True)
+    assert events == [app.name, pg.name]
 
 
 @pytest.mark.parametrize("free, stopped", [(1, True), (50, False)])

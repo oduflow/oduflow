@@ -42,15 +42,25 @@ PORT = 8000
 GIB = 1024**3
 SETTLE = 35  # two monitor samples
 CLI = [str(Path(sys.executable).with_name("oduflow")), "--no-telemetry"]
-# The real CLI whose PostgreSQL takes longer to become ready.
-SLOW_CLI = """
+HOLDING = "wal-stand: holding the lock"
+# The real CLI, slower in one of two places. `ready`: PostgreSQL takes longer to
+# become ready; the guard lock is free meanwhile. `lock`: `recover` keeps the
+# lock longer, with PostgreSQL stopped and the recovery not recorded yet.
+SLOW_CLI = f"""
 import sys, time
+from oduflow import wal_monitor
 from oduflow.docker_ops import system_ops
-ready, delay = system_ops._wait_pg_ready, float(sys.argv.pop(1))
+place, delay = sys.argv.pop(1), float(sys.argv.pop(1))
+module, name = dict(
+    ready=(system_ops, "_wait_pg_ready"), lock=(wal_monitor, "recovery_fence")
+)[place]
+original = getattr(module, name)
 def slow(*args, **kwargs):
+    if place == "lock":
+        print({HOLDING!r}, file=sys.stderr, flush=True)
     time.sleep(delay)
-    return ready(*args, **kwargs)
-system_ops._wait_pg_ready = slow
+    return original(*args, **kwargs)
+setattr(module, name, slow)
 from oduflow.server import main
 main()
 """
@@ -143,11 +153,18 @@ def control(action: str, slow: float = 0) -> subprocess.CompletedProcess:
     )
 
 
-def control_command(action: str, slow: float = 0) -> list[str]:
+def control_command(action: str, slow: float = 0, place: str = "ready") -> list[str]:
     tail = ["wal", action, "--confirm", "ALL-PRODUCTIONS"]
     if slow:
-        return [sys.executable, "-c", SLOW_CLI, str(slow), "--no-telemetry", *tail]
+        slow_cli = [sys.executable, "-c", SLOW_CLI, place, str(slow)]
+        return [*slow_cli, "--no-telemetry", *tail]
     return [*CLI, *tail]
+
+
+def log_since(offset: int) -> str:
+    with LOG.open() as log:
+        log.seek(offset)
+        return log.read()
 
 
 def pg():
@@ -234,6 +251,10 @@ def recover_and_release(slow: float = 0) -> None:
     check("after recover", pg="running", app="exited", latched=True, recovering=True)
     assert reported == "running", f"recover reported pg_status={reported}"
     time.sleep(random.uniform(0, wal.INTERVAL))
+    release()
+
+
+def release() -> None:
     done = control("release")
     assert done.returncode == 0, f"release failed: {done.stderr[-2000:]}"
     time.sleep(SETTLE)
@@ -277,34 +298,79 @@ def disk(_: float) -> None:
     recover_and_release()
 
 
-def started_slow_recover(delay: float) -> subprocess.Popen:
-    latch()
+def start_recover(delay: float, place: str) -> subprocess.Popen:
     with LOG.open("a") as log:
-        cli = subprocess.Popen(
-            control_command("recover", delay), stdout=log, stderr=log
+        return subprocess.Popen(
+            control_command("recover", delay, place), stdout=log, stderr=log
         )
+
+
+def wait_holding(cli: subprocess.Popen, offset: int) -> None:
+    deadline = time.monotonic() + 120
+    while HOLDING not in log_since(offset):
+        assert cli.poll() is None, f"recover exited with {cli.returncode}; see {LOG}"
+        assert time.monotonic() < deadline, f"recover never took the lock; see {LOG}"
+        time.sleep(0.2)
+
+
+def started_holder() -> subprocess.Popen:
+    """A `recover` that keeps the lock while protection has something to stop."""
+    latch()
+    offset = LOG.stat().st_size
+    cli = start_recover(900, "lock")
     try:
-        wait_for(120, pg="running")
+        wait_holding(cli, offset)
+        pg().start()  # by someone else: `recover` has not come to it yet
+        wait_for(30, pg="running")
     except BaseException:
         cli.kill()
+        cli.wait()
         raise
     return cli
 
 
+def recover_after(holder: subprocess.Popen) -> None:
+    """A new `recover` is not taken for the dead one: nobody acts under it."""
+    offset = LOG.stat().st_size
+    cli = start_recover(SETTLE + 15, "lock")  # across two samples
+    try:
+        # Let it queue for the lock first, so that it gets the lock before the
+        # server's next sample does. It waits for a minute at most.
+        time.sleep(15)
+        holder.kill()
+        holder.wait()
+        wait_holding(cli, offset)
+        # Every protective stop rewrites this file, even with nothing to stop.
+        guard = Path(wal._path(settings()))
+        before = guard.stat().st_mtime_ns
+        time.sleep(SETTLE)
+        assert cli.poll() is None, f"recover exited early; see {LOG}"
+        assert guard.stat().st_mtime_ns == before, "protection acted under a recover"
+        assert cli.wait(300) == 0, f"recover failed; see {LOG}"
+    finally:
+        cli.kill()
+        cli.wait()
+    time.sleep(SETTLE)
+    check("after recover", pg="running", app="exited", latched=True, recovering=True)
+    release()
+
+
 def kill(_: float) -> None:
     """A killed CLI releases the lock; protection resumes by itself."""
-    cli = started_slow_recover(120)
-    time.sleep(SETTLE)
-    check("while the CLI works", pg="running", latched=True)
-    cli.kill()
-    cli.wait()
+    cli = started_holder()
+    try:
+        time.sleep(SETTLE)
+        check("while the CLI works", pg="running", latched=True)
+    finally:
+        cli.kill()
+        cli.wait()
     wait_for(90, pg="exited", latched=True)
     recover_and_release()
 
 
 def hang(_: float) -> None:
     """A stopped CLI keeps the lock, but protection resumes after 3 minutes."""
-    cli = started_slow_recover(900)
+    cli = started_holder()
     try:
         cli.send_signal(signal.SIGSTOP)
         offset = LOG.stat().st_size
@@ -313,27 +379,28 @@ def hang(_: float) -> None:
         check("two minutes into the hang", pg="running", latched=True)
         wait_for(180, pg="exited", latched=True)
         print(f"protection resumed after {time.monotonic() - began:.0f}s")
-        with LOG.open() as log:
-            log.seek(offset)
-            assert "without its lock" in log.read(), "no warning in the server log"
+        assert "without its lock" in log_since(offset), "no warning in the server log"
+        recover_after(cli)
     finally:
         cli.kill()
         cli.wait()
-    recover_and_release()
 
 
 def restart(_: float) -> None:
     """A server starting in the middle of a recovery must not undo it."""
-    cli = started_slow_recover(45)
-    stop_server()
-    start_server()
-    assert cli.wait(300) == 0, f"recover failed; see {LOG}"
+    latch()
+    cli = start_recover(45, "ready")
+    try:
+        wait_for(120, pg="running")
+        stop_server()
+        start_server()
+        assert cli.wait(300) == 0, f"recover failed; see {LOG}"
+    finally:
+        cli.kill()
+        cli.wait()
     time.sleep(SETTLE)
     check("after restart", pg="running", latched=True, recovering=True)
-    done = control("release")
-    assert done.returncode == 0, f"release failed: {done.stderr[-2000:]}"
-    time.sleep(SETTLE)
-    check("after release", pg="running", latched=False)
+    release()
 
 
 def wal_status() -> dict:
@@ -353,9 +420,7 @@ def wait_archive_ok(timeout: float) -> None:
 
 
 def events(offset: int, name: str) -> int:
-    with LOG.open() as log:
-        log.seek(offset)
-        return log.read().count(f"event={name}")
+    return log_since(offset).count(f"event={name}")
 
 
 def s3(_: float) -> None:
