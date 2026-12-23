@@ -55,13 +55,22 @@ def _inherit_owner(fd: int, parent: Path) -> None:
             os.fchown(fd, owner.st_uid, owner.st_gid)
 
 
-def open_lock(settings: Settings, name: str) -> int:
-    # A CLI running as root must leave the registry usable by the server.
-    directory = root(settings)
+def _open_directory(directory: Path) -> int:
+    # A root CLI can write the first registry before any worker starts.
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     dfd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         _inherit_owner(dfd, directory.parent)
+        return dfd
+    except BaseException:
+        os.close(dfd)
+        raise
+
+
+def open_lock(settings: Settings, name: str) -> int:
+    directory = root(settings)
+    dfd = _open_directory(directory)
+    try:
         fd = os.open(name, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600, dir_fd=dfd)
         try:
             _inherit_owner(fd, directory.parent)
@@ -74,7 +83,7 @@ def open_lock(settings: Settings, name: str) -> int:
 
 
 def atomic_write(path: Path, data: str) -> None:
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.close(_open_directory(path.parent))
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".tunnel-")
     try:
         with os.fdopen(fd, "w") as stream:

@@ -22,11 +22,14 @@ from oduflow.naming import get_resource_name, get_team_network_name
 from oduflow.settings import Settings, TeamSettings, TunnelSettings
 from oduflow.tunnels import cloudflare, containers, manager, ngrok, store
 
+_cloudflare_publish = cloudflare.publish
 _cloudflare_stop = cloudflare.stop
+_ngrok_publish = ngrok.publish
 
 
 @pytest.fixture
-def settings(tmp_path):
+def settings(tmp_path, monkeypatch):
+    monkeypatch.setattr(manager, "_server_stop", None)
     team = TeamSettings(team_id="1", data_dir=str(tmp_path / "team"))
     return Settings(
         base_data_dir=str(tmp_path),
@@ -723,17 +726,21 @@ def test_root_writes_use_data_directory_owner(settings, runtime, monkeypatch, tm
     import os
 
     owner = tmp_path.stat()
-    chown = Mock()
+    changed = set()
+    original_fstat = os.fstat
+
+    def chown(fd, uid, gid):
+        assert (uid, gid) == (owner.st_uid, owner.st_gid)
+        changed.add(original_fstat(fd).st_ino)
+
     monkeypatch.setattr(os, "geteuid", lambda: 0)
     monkeypatch.setattr(
         os, "fstat", lambda fd: SimpleNamespace(st_uid=owner.st_uid + 1)
     )
     monkeypatch.setattr(os, "fchown", chown)
     manager.publish(settings, runtime.team, "feature/x")
-    assert chown.call_count >= 3
-    assert all(
-        call.args[1:] == (owner.st_uid, owner.st_gid) for call in chown.call_args_list
-    )
+    assert store.root(settings).stat().st_ino in changed
+    assert (store.root(settings) / "registry.json").stat().st_ino in changed
     path = store.root(settings) / "registry.json"
     before = path.stat().st_ino
     manager.pause_environment(settings, runtime.team, "unrelated")
@@ -1021,27 +1028,226 @@ def test_ngrok_retries_session_startup(settings, monkeypatch):
     assert [c.args[1] for c in api.call_args_list] == ["GET", "POST", "POST"]
 
 
-def test_stdio_sigterm_runs_teardown(settings, runtime, monkeypatch):
-    import signal
-
-    from oduflow import backup_scheduler, server, wal_monitor
+def test_stdio_sigterm_runs_teardown(settings, runtime):
+    import os
+    import select
+    import subprocess
+    import sys
+    from pathlib import Path
 
     manager.publish(settings, runtime.team, "feature/x")
-    previous = signal.getsignal(signal.SIGTERM)
-    monkeypatch.setattr(server, "_get_settings", lambda: settings)
-    monkeypatch.setattr(server, "_warn_local_path_security", Mock())
-    monkeypatch.setattr(server.reaper, "start_reaper", Mock())
-    monkeypatch.setattr(server.branding, "start_grace_renewal", Mock())
-    monkeypatch.setattr(backup_scheduler, "start_backup_scheduler", Mock())
-    monkeypatch.setattr(wal_monitor, "start_monitor", Mock())
+    # Keep real FastMCP and its stdin reader. Only fake unrelated background
+    # services and Docker, using the test registry as proof of teardown.
+    script = """
+import sys
+from unittest.mock import Mock
+from oduflow import backup_scheduler, server, wal_monitor
+from oduflow.tunnels import manager
+from oduflow.settings import Settings
+
+server._no_telemetry = True
+server._get_settings = lambda: Settings(base_data_dir=sys.argv[1])
+server._warn_local_path_security = Mock()
+server.reaper.start_reaper = server.branding.start_grace_renewal = Mock()
+backup_scheduler.start_backup_scheduler = wal_monitor.start_monitor = Mock()
+manager.sweep = manager.get_client = manager.containers.remove = Mock()
+server._start_stdio()
+"""
+    init = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "test", "version": "1"},
+        },
+    }
+    with subprocess.Popen(
+        [sys.executable, "-c", script, settings.base_data_dir, "--no-telemetry"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        env={
+            **os.environ,
+            "PYTHONPATH": str(Path(manager.__file__).resolve().parents[2]),
+        },
+    ) as child:
+        try:
+            child.stdin.write((json.dumps(init) + "\n").encode())
+            child.stdin.flush()
+            assert select.select([child.stdout], [], [], 30)[0]
+            assert "result" in json.loads(child.stdout.readline())
+            child.terminate()
+            assert child.wait(timeout=4) == 143
+        finally:
+            if child.poll() is None:
+                child.kill()
+    assert manager.status(settings, runtime.team, "feature/x")["status"] == "stopped"
+
+
+def test_ngrok_discovery_never_connects_odoo_before_reservation(
+    settings, runtime, monkeypatch
+):
+    settings = replace(
+        settings, tunnel=TunnelSettings(provider="ngrok", ngrok_authtoken="token")
+    )
+    monkeypatch.setattr(
+        manager, "build_name_index", Mock(side_effect=OSError("unavailable"))
+    )
+    result = manager.publish(settings, runtime.team, "feature/x")
+    assert result["status"] == "error"
+    assert [event[:2] for event in runtime.events] == [
+        ("publish", "ngrok"),
+        ("stop", "ngrok"),
+    ]
+    assert runtime.events[0][2] == "http://127.0.0.1:1"
+    assert not store.read(settings)["publications"][store.key("1", "feature/x")].get(
+        "connector"
+    )
+
+
+def test_removing_ngrok_default_rediscovers_address(settings, runtime):
+    fixed = replace(
+        settings,
+        tunnel=TunnelSettings(
+            provider="ngrok",
+            ngrok_authtoken="token",
+            ngrok_domain="previous.example.com",
+        ),
+    )
+    manager.publish(fixed, runtime.team, "feature/x")
+    dynamic = replace(fixed, tunnel=replace(fixed.tunnel, ngrok_domain=""))
+    manager.sweep(lambda: dynamic, LockManager())
+    assert runtime.events[-2][2] == "http://127.0.0.1:1"
+    assert (
+        manager.status(dynamic, runtime.team, "feature/x")["url"]
+        != "https://previous.example.com"
+    )
+
+
+def test_rejected_cross_team_name_cannot_block_true_owner(settings, runtime):
+    settings = _managed(settings)
+    owner = TeamSettings(
+        team_id="2",
+        hostname="dash.demo.example.com",
+        base_domain="other.demo.example.com",
+    )
+    settings.teams["2"] = owner
+    hostname = "x.other.demo.example.com"
+    assert (
+        manager.publish(settings, runtime.team, "feature/x", hostname)["status"]
+        == "error"
+    )
+    runtime.odoo.labels[settings.team_label] = "2"
+    assert (
+        manager.publish(settings, owner, "feature/x", hostname)["status"] == "published"
+    )
+
+
+def test_pending_team_removal_keeps_running_publication(settings, runtime, tmp_path):
+    path = tmp_path / "oduflow.toml"
+    path.write_text('[team.2]\n[tunnel]\nprovider = "cloudflare_quick"\n')
+    manager.publish(settings, runtime.team, "feature/x")
+    running = replace(settings, toml_path=str(path), tunnel=TunnelSettings())
+    manager.sweep(lambda: running, LockManager())
+    result = manager.status(running, runtime.team, "feature/x")
+    assert result["provider"] == "cloudflare_quick"
+    assert result["url"] and result["status"] == "published"
+
+
+def test_ngrok_real_endpoint_is_created_only_under_reserved_name(
+    settings, runtime, monkeypatch
+):
+    settings = replace(
+        settings, tunnel=TunnelSettings(provider="ngrok", ngrok_authtoken="token")
+    )
+    monkeypatch.setattr(ngrok, "publish", _ngrok_publish)
+    monkeypatch.setattr(containers, "ensure", Mock())
+    posts = []
+    url = "https://assigned.ngrok.app"
+
+    def request(container, method, path, body=None):
+        if method == "GET":
+            if not posts:
+                return 404, {}
+            return 200, posts[-1]
+        if method == "DELETE":
+            return 204, {}
+        posts.append(body)
+        if len(posts) == 1:
+            assert body["upstream"]["url"] == "http://127.0.0.1:1"
+            assert "url" not in body
+        else:
+            assert body["url"] == url
+            record = store.read(settings)["publications"][store.key("1", "feature/x")]
+            assert record["reserved_host"] == "assigned.ngrok.app"
+            assert body["upstream"]["url"] == f"http://{runtime.odoo.name}:8069"
+        return 201, {"url": url}
+
+    monkeypatch.setattr(containers, "ngrok_request", request)
+    assert manager.publish(settings, runtime.team, "feature/x")["url"] == url
+    assert len(posts) == 2
+
+
+def test_ngrok_rediscovery_on_account_change(settings, runtime):
+    first = replace(
+        settings, tunnel=TunnelSettings(provider="ngrok", ngrok_authtoken="a")
+    )
+    manager.publish(first, runtime.team, "feature/x")
+    second = replace(first, tunnel=replace(first.tunnel, ngrok_authtoken="b"))
+    runtime.events.clear()
+    manager.sweep(lambda: second, LockManager())
+    assert runtime.events[1][2] == "http://127.0.0.1:1"
+
+
+def test_shutdown_during_request_pull_cannot_start_connector(
+    settings, runtime, monkeypatch
+):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    started, release = Event(), Event()
+
+    def pull(image):
+        started.set()
+        assert release.wait(5)
+
+    runtime.client.images.get.side_effect = docker.errors.ImageNotFound("missing")
+    runtime.client.images.pull.side_effect = pull
+    runtime.client.containers.get.side_effect = lambda name: (
+        runtime.odoo if name == runtime.odoo.name else None
+    )
+    monkeypatch.setattr(cloudflare, "publish", _cloudflare_publish)
     monkeypatch.setattr(manager, "sweep", Mock())
+    worker = manager.Worker(lambda: settings, LockManager())
+    worker.start()
+    with ThreadPoolExecutor(1) as pool:
+        future = pool.submit(manager.publish, settings, runtime.team, "feature/x")
+        try:
+            assert started.wait(3)
+            worker.stop()
+        finally:
+            release.set()
+        try:
+            future.result()
+        except FlowError as exc:
+            assert "changed during reconciliation" in str(exc)
+    runtime.client.containers.create.return_value.start.assert_not_called()
+    assert not manager.status(settings, runtime.team, "feature/x")["url"]
 
-    async def terminate():
-        handler = signal.getsignal(signal.SIGTERM)
-        assert callable(handler)
-        handler(signal.SIGTERM, None)
 
-    monkeypatch.setattr(server.mcp, "run_stdio_async", terminate)
-    server._start_stdio()
-    assert signal.getsignal(signal.SIGTERM) == previous
+def test_shutdown_uses_fresh_record_after_docker_removal(
+    settings, runtime, monkeypatch
+):
+    manager.publish(settings, runtime.team, "feature/x")
+
+    def remove(*args, **kwargs):
+        with store.Registry(settings) as registry:
+            registry.publications[store.key("1", "feature/x")]["failures"] = 1
+
+    monkeypatch.setattr(containers, "remove", remove)
+    monkeypatch.setattr(manager, "sweep", Mock())
+    worker = manager.Worker(lambda: settings, LockManager())
+    worker.start()
+    worker.stop()
     assert manager.status(settings, runtime.team, "feature/x")["status"] == "stopped"

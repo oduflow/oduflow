@@ -61,6 +61,9 @@ def ensure(
         if stop is not None and stop.is_set():
             raise FlowError("Tunnel worker is shutting down.")
         container.start()
+        if stop is not None and stop.is_set():
+            container.stop(timeout=0)
+            raise FlowError("Tunnel worker is shutting down.")
 
     signature = fingerprint([image, command, config, entrypoint])
     container = get(client, name)

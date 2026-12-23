@@ -2851,7 +2851,7 @@ def get_environment_info(env_name: str, ctx: Context | None = None) -> str:
                 lines.append(f"Public hostname: {publication['hostname']}")
             if publication["error"]:
                 lines.append(f"Tunnel error: {publication['error']}")
-        lines.append(f"Tunnel provider: {settings.tunnel.provider}")
+            lines.append(f"Tunnel provider: {publication['provider']}")
         lines.append(
             f"UI shared: {'yes' if env_name in env_share.shared_environments(team) else 'no'}"
         )
@@ -9661,7 +9661,16 @@ def _start_stdio() -> None:
     # Only requests of this server check Traefik before publishing routes:
     # unlike HTTP startup, stdio startup kept the proxy it found.
     _serving_stdio_mcp = True
-    previous = signal.signal(signal.SIGTERM, signal.default_int_handler)
+
+    def terminate(signum: int, frame: object) -> None:
+        # FastMCP can be blocked on stdin in an executor thread. Waiting for
+        # asyncio.run to join it would require the parent to close its pipe.
+        try:
+            tunnel_worker.stop()
+        finally:
+            os._exit(128 + signum)
+
+    previous = signal.signal(signal.SIGTERM, terminate)
     try:
         asyncio.run(mcp.run_stdio_async())
     except KeyboardInterrupt:

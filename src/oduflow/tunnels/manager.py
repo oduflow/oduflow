@@ -34,6 +34,9 @@ from oduflow.settings import (
 from oduflow.tunnels import cloudflare, containers, ngrok, store
 
 logger = logging.getLogger("oduflow")
+# HTTP and stdio request threads share the worker's shutdown signal. A
+# standalone CLI invocation has no worker.
+_server_stop: threading.Event | None = None
 
 # Only a network publication is granted. The Odoo database/user permissions
 # and the dashboard's independent Share UI credentials are never touched.
@@ -66,8 +69,10 @@ def _live_settings(settings: Settings) -> Settings:
         return replace(
             settings,
             tunnel=current.tunnel,
-            teams=current.teams,
-            extra_routes=current.extra_routes,
+            # Membership and routes change on restart. Keep running owners
+            # while also protecting any teams introduced by a newer sibling.
+            teams=current.teams | settings.teams,
+            extra_routes=settings.extra_routes + current.extra_routes,
         )
     except (OSError, ValueError) as exc:
         raise FlowError("Cannot load current tunnel settings.") from exc
@@ -130,6 +135,7 @@ def _payload(settings: Settings, record: dict[str, Any] | None) -> dict[str, Any
 
 
 def status(settings: Settings, team: TeamSettings, env_name: str) -> dict[str, Any]:
+    settings = _live_settings(settings)
     if not store.exists(settings):
         return _payload(settings, None)
     record = store.read(settings)["publications"].get(store.key(team.team_id, env_name))
@@ -141,6 +147,7 @@ def summaries(
 ) -> dict[str, dict[str, Any]]:
     """Card indicators from one registry read, with no URLs or credentials."""
     try:
+        settings = _live_settings(settings)
         records = store.read(settings)["publications"] if store.exists(settings) else {}
     except FlowError:
         # An unreadable publication registry must not hide the environment list
@@ -239,11 +246,7 @@ def _check_hostname(
     )
     if requested_domain:
         for other_key, other in registry.publications.items():
-            other_domain = (
-                other.get("reserved_host")
-                or other.get("hostname")
-                or other.get("config", {}).get("ngrok_domain")
-            )
+            other_domain = other.get("reserved_host")
             if (
                 other_key != key
                 and other.get("desired")
@@ -300,7 +303,11 @@ def _reconcile(
             return
         if record.get("hostname_provider", record["provider"]) != active["provider"]:
             record["hostname"] = ""
-        if record.get("reserved_provider") != active["provider"]:
+        if record.get("reserved_provider") != active["provider"] or (
+            active["provider"] == "ngrok"
+            and record.get("assigned_account")
+            != containers.fingerprint(active["ngrok_authtoken"])
+        ):
             record.pop("reserved_host", None)
         # Reserve the hostname before adopting the new config. Otherwise two
         # publications switching to the same fixed domain could both claim it.
@@ -352,21 +359,27 @@ def _reconcile(
     url: str | None
     try:
         if settings.tunnel.provider == "ngrok":
-            host = (
-                record.get("hostname")
-                or settings.tunnel.ngrok_domain
-                or record.get("reserved_host")
+            configured = record.get("hostname") or settings.tunnel.ngrok_domain
+            host = configured or record.get("reserved_host")
+            if not host:
+                # Learn the account-assigned URL without forwarding any traffic
+                # to Odoo. The next call replaces this loopback-only upstream
+                # with the real one under the explicitly reserved hostname.
+                probe = ngrok.publish(
+                    client, settings, team, record, registry, "http://127.0.0.1:1"
+                )
+                host = validate_domain(urlsplit(probe).hostname or "")
+            record["assigned_account"] = (
+                None
+                if configured
+                else containers.fingerprint(settings.tunnel.ngrok_authtoken)
             )
-            if host:
-                _reserve_host(client, settings, team, record, registry, host)
+            _reserve_host(client, settings, team, record, registry, host)
             url = ngrok.publish(client, settings, team, record, registry, upstream)
-            assigned = validate_domain(urlsplit(url).hostname or "")
-            if host and assigned != host:
+            if validate_domain(urlsplit(url).hostname or "") != host:
                 raise ConflictError(
                     "ngrok returned a different hostname than requested."
                 )
-            if not host:
-                _reserve_host(client, settings, team, record, registry, assigned)
         else:
             if settings.tunnel.provider == "cloudflare":
                 _reserve_host(
@@ -378,7 +391,7 @@ def _reconcile(
                     cloudflare.managed_hostname(record),
                 )
             url = cloudflare.publish(client, settings, team, record, registry, upstream)
-    except (ConflictError, ValueError):
+    except Exception:
         if record.get("connector"):
             _stop(client, record, registry)
         raise
@@ -446,7 +459,7 @@ def publish(
     container = _odoo(client, settings, team, env_name)
     if container.status != "running":
         raise FlowError("Start the Odoo environment before publishing it.")
-    with _registry(settings, team.team_id, env_name) as registry:
+    with _registry(settings, team.team_id, env_name, _server_stop) as registry:
         key = store.key(team.team_id, env_name)
         _check_hostname(settings, registry, key, hostname)
         record = registry.publications.get(key)
@@ -642,11 +655,13 @@ class Worker:
         self.presence: int | None = None
 
     def start(self) -> None:
+        global _server_stop
         settings = self.get_settings()
         if not settings.base_data_dir:
             return
         self.presence = store.open_lock(settings, ".servers.lock")
         fcntl.flock(self.presence, fcntl.LOCK_SH)
+        _server_stop = self.stop_event
         self.thread = threading.Thread(
             target=self._lead,
             args=(settings,),
@@ -685,25 +700,31 @@ class Worker:
             settings = self.get_settings()
             if not store.exists(settings):
                 return
-            with store.Registry(settings) as registry:
+            snapshot = store.read(settings)
+            names = {
+                item["connector"]
+                for item in snapshot["publications"].values()
+                if item.get("connector")
+            }
+            closed = set()
+            for name in names:
+                try:
+                    containers.remove(
+                        get_client(), name, snapshot["instance"], immediate=True
+                    )
+                    closed.add(name)
+                except Exception:
+                    logger.warning("Could not stop a tunnel connector during shutdown.")
+            # Docker removal can race a final checkpoint. Mark only connectors
+            # we actually closed, against the latest registry contents.
+            with (
+                keyed_mutex("tunnel-registry", settings.base_data_dir),
+                store.Registry(settings) as registry,
+            ):
                 for record in registry.publications.values():
-                    name = record.get("connector")
-                    if not name:
-                        continue
-                    try:
-                        # Stop the agent itself, including all ngrok endpoints.
-                        containers.remove(
-                            get_client(),
-                            name,
-                            registry.data["instance"],
-                            immediate=True,
-                        )
+                    if record.get("connector") in closed:
                         record.pop("connector")
                         record.update(url=None, status="stopped")
-                    except Exception:
-                        logger.warning(
-                            "Could not stop a tunnel connector during shutdown."
-                        )
         finally:
             os.close(presence)
 
