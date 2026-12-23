@@ -1,6 +1,8 @@
 """The `race` control of scripts/wal_stand.py proves the race, not a crash."""
 
 import importlib.util
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -68,6 +70,13 @@ def test_server_stop_before_the_recovery_was_recorded_proves_the_race():
         ([event(1, "start"), event(9, "die", exit_code=1)], [(PG, 8)], None),
         # A launch error: nothing happened to PostgreSQL at all.
         ([], [], None),
+        # The call fell after one run ended; someone else stopped the next.
+        (
+            [event(1, "start"), event(5, "die", exit_code=1), event(9, "start")]
+            + stopped(12),
+            [(PG, 7)],
+            None,
+        ),
     ],
     ids=[
         "crash",
@@ -78,6 +87,7 @@ def test_server_stop_before_the_recovery_was_recorded_proves_the_race():
         "recorded first",
         "no signal",
         "launch error",
+        "between runs",
     ],
 )
 def test_anything_else_does_not_prove_the_race(events, stops, recorded):
@@ -92,3 +102,25 @@ def test_server_stops_are_read_from_its_log():
         f"{stand.STOPS} {OTHER} at 1009.5\n"
     )
     assert stand.server_stops(log) == [(PG, 1008.25), (OTHER, 1009.5)]
+
+
+@pytest.mark.parametrize("status, told", [("running", True), ("exited", False)])
+def test_server_tells_only_a_docker_stop_it_calls(status, told):
+    """A protective stop of a container seen exited calls nothing."""
+    probe = stand.SERVER.replace(
+        "from oduflow.server import main\nmain()",
+        "class Container:\n"
+        f"    id, name, status = {PG!r}, 'oduflow-prod-db', {status!r}\n"
+        "    def stop(self, timeout):\n"
+        "        print('stopped', timeout)\n"
+        "container = Container()\n"
+        "print('result', wal_monitor._stop_container(container))\n"
+        "assert 'stop' not in vars(container)\n",
+    )
+    assert probe != stand.SERVER
+    done = subprocess.run(
+        [sys.executable, "-c", probe], capture_output=True, text=True, check=True
+    )
+    stops = stand.server_stops(done.stderr)
+    assert [container for container, _ in stops] == ([PG] if told else [])
+    assert ("stopped 30" in done.stdout) is told

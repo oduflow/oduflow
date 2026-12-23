@@ -83,8 +83,10 @@ if gated:
 main()
 """
 STOPS = "wal-stand: server stops"
-# The real server, telling each protective stop it begins: the `race` control
-# must prove that the server, not a crash or someone else, stopped PostgreSQL.
+# The real server, telling each Docker stop that its protection calls: the
+# `race` control must prove that the server, not a crash or someone else,
+# stopped PostgreSQL. A protective stop of a container it sees exited calls
+# nothing, and is not told.
 SERVER = f"""
 import sys, time
 from oduflow import wal_monitor
@@ -93,8 +95,15 @@ if original is None:
     print("wal-stand: cannot trace protective stops", file=sys.stderr, flush=True)
 else:
     def traced(container):
-        print(f"{STOPS} {{container.id}} at {{time.time()}}", file=sys.stderr, flush=True)
-        return original(container)
+        stop = container.stop
+        def told(*args, **kwargs):
+            print(f"{STOPS} {{container.id}} at {{time.time()}}", file=sys.stderr, flush=True)
+            return stop(*args, **kwargs)
+        container.stop = told
+        try:
+            return original(container)
+        finally:
+            del container.stop
     wal_monitor._stop_container = traced
 from oduflow.server import main
 main()
@@ -364,10 +373,11 @@ def judge_race(
     recorded: float | None,
     since: float,
 ) -> dict:
-    """A run fails the race only if the server began stopping PostgreSQL after
-    it was started, Docker then sent it a signal and it exited, without running
-    out of memory, all before the recovery was recorded. A crash, an OOM kill
-    or a stop by anyone else lacks the server's stop of that container."""
+    """A run fails the race only if, within one run of the PostgreSQL
+    container, the server called Docker to stop it after it was started, Docker
+    then sent it a signal and it exited, without running out of memory, all
+    before the recovery was recorded. A crash, an OOM kill or a stop by anyone
+    else lacks the server's call in that run."""
     seen = sorted(
         (
             event["timeNano"] / 1e9,
@@ -387,9 +397,12 @@ def judge_race(
         died = [t for t, what, _ in seen if what == "die" and t > at]
         if not started or not died or (recorded is not None and died[0] >= recorded):
             continue
-        window = [what for t, what, _ in seen if started[-1] < t <= died[0]]
-        signalled = [what for t, what, _ in seen if at <= t <= died[0]]
-        if "oom" not in window and "kill" in signalled:
+        start, end = started[-1], died[0]
+        run = [what for t, what, _ in seen if start < t <= end]
+        if run.count("die") != 1 or "start" in run:
+            continue  # the call fell between two runs, not in one
+        signalled = [what for t, what, _ in seen if at <= t <= end]
+        if "oom" not in run and "kill" in signalled:
             proven.append(at)
     return {
         "pg_events": [
