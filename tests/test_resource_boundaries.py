@@ -1,6 +1,8 @@
 """Regression coverage for team-scoped resources and bounded tool calls."""
 
 import asyncio
+import http.client
+import socket
 import threading
 import time
 import urllib.error
@@ -8,8 +10,11 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from docker.models.containers import Container
+from docker.types import CancellableStream
 from fastmcp.exceptions import ToolError
+from requests import Response
 from requests.exceptions import ConnectionError as RequestConnectionError
+from urllib3.response import HTTPResponse
 
 from oduflow import activity, health, migrations, server
 from oduflow.docker_ops import bounded, odoo_ops, system_ops
@@ -168,6 +173,22 @@ def test_sdk_stream_limit_and_demux():
         9,
         marker + b"efgh",
     )
+
+
+@pytest.mark.parametrize("limit", [1, 2])
+def test_collect_closes_docker_http_response(limit):
+    sock, peer = socket.socketpair()
+    with sock, peer, http.client.HTTPResponse(sock) as body, Response() as response:
+        peer.sendall(b"HTTP/1.1 101 Switching Protocols\r\n\r\n")
+        body.begin()
+        response.raw = HTTPResponse(body=body, preload_content=False)
+        stream = CancellableStream(iter([b"ab"]), response)
+        if limit == 1:
+            with pytest.raises(FlowError, match="exceeds"):
+                bounded.collect(stream, limit=limit)
+        else:
+            assert bounded.collect(stream, limit=limit) == b"ab"
+        assert body.isclosed()
 
 
 def test_log_tail_fits_output_cache_without_a_second_truncation():
