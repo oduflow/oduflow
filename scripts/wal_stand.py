@@ -26,6 +26,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from typing import Callable
 
 import docker
 import oduflow
@@ -42,20 +43,75 @@ PORT = 8000
 GIB = 1024**3
 SETTLE = 35  # two monitor samples
 CLI = [str(Path(sys.executable).with_name("oduflow")), "--no-telemetry"]
-# The real CLI whose PostgreSQL takes longer to become ready.
-SLOW_CLI = """
+HOLDING = "wal-stand: holding the lock"
+TOOK = "wal-stand: took the lock"
+GATED = "wal-stand: waiting to start"
+# The real CLI, slower in one of two places. `ready`: PostgreSQL takes longer to
+# become ready; the guard lock is free meanwhile. `lock`: `recover` keeps the
+# lock longer, with PostgreSQL stopped and the recovery not recorded yet.
+# Gated, it also starts on a line from stdin, before taking any lock, and tells
+# when it takes the guard lock. Only `hang` needs that, and only versions with
+# the guard lock have it: the control of `race` runs v1.95.0.
+SLOW_CLI = f"""
 import sys, time
+from oduflow import wal_monitor
 from oduflow.docker_ops import system_ops
-ready, delay = system_ops._wait_pg_ready, float(sys.argv.pop(1))
+place, delay = sys.argv.pop(1), float(sys.argv.pop(1))
+gated = sys.argv.pop(1) == "gated"
+module, name = dict(
+    ready=(system_ops, "_wait_pg_ready"), lock=(wal_monitor, "recovery_fence")
+)[place]
+original = getattr(module, name)
 def slow(*args, **kwargs):
+    if place == "lock":
+        print({HOLDING!r}, file=sys.stderr, flush=True)
     time.sleep(delay)
-    return ready(*args, **kwargs)
-system_ops._wait_pg_ready = slow
+    return original(*args, **kwargs)
+setattr(module, name, slow)
+if gated:
+    from contextlib import contextmanager
+    guard_lock = wal_monitor._guard_lock
+    @contextmanager
+    def announced(*args, **kwargs):
+        with guard_lock(*args, **kwargs):
+            print({TOOK!r}, file=sys.stderr, flush=True)
+            yield
+    wal_monitor._guard_lock = announced
+from oduflow.server import main
+if gated:
+    print({GATED!r}, file=sys.stderr, flush=True)
+    sys.stdin.readline()
+main()
+"""
+STOPS = "wal-stand: server stops"
+# The real server, telling each Docker stop that its protection calls: the
+# `race` control must prove that the server, not a crash or someone else,
+# stopped PostgreSQL. A protective stop of a container it sees exited calls
+# nothing, and is not told.
+SERVER = f"""
+import sys, time
+from oduflow import wal_monitor
+original = getattr(wal_monitor, "_stop_container", None)
+if original is None:
+    print("wal-stand: cannot trace protective stops", file=sys.stderr, flush=True)
+else:
+    def traced(container):
+        stop = container.stop
+        def told(*args, **kwargs):
+            print(f"{STOPS} {{container.id}} at {{time.time()}}", file=sys.stderr, flush=True)
+            return stop(*args, **kwargs)
+        container.stop = told
+        try:
+            return original(container)
+        finally:
+            del container.stop
+    wal_monitor._stop_container = traced
 from oduflow.server import main
 main()
 """
 client: docker.DockerClient
 server: subprocess.Popen | None = None
+evidence: dict | None = None  # why the last run failed, where a scenario tells
 
 
 def require_disposable_engine() -> docker.DockerClient:
@@ -110,7 +166,11 @@ port_range = [52100, 52200]
 def start_server(timeout: int = 900) -> None:
     global server
     with LOG.open("a") as log:
-        server = subprocess.Popen([*CLI, "--transport", "http"], stdout=log, stderr=log)
+        server = subprocess.Popen(
+            [sys.executable, "-c", SERVER, *CLI[1:], "--transport", "http"],
+            stdout=log,
+            stderr=log,
+        )
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if server.poll() is not None:
@@ -143,11 +203,21 @@ def control(action: str, slow: float = 0) -> subprocess.CompletedProcess:
     )
 
 
-def control_command(action: str, slow: float = 0) -> list[str]:
+def control_command(
+    action: str, slow: float = 0, place: str = "ready", gated: bool = False
+) -> list[str]:
     tail = ["wal", action, "--confirm", "ALL-PRODUCTIONS"]
     if slow:
-        return [sys.executable, "-c", SLOW_CLI, str(slow), "--no-telemetry", *tail]
+        gate = "gated" if gated else "now"
+        slow_cli = [sys.executable, "-c", SLOW_CLI, place, str(slow), gate]
+        return [*slow_cli, "--no-telemetry", *tail]
     return [*CLI, *tail]
+
+
+def log_since(offset: int) -> str:
+    with LOG.open() as log:
+        log.seek(offset)
+        return log.read()
 
 
 def pg():
@@ -234,6 +304,10 @@ def recover_and_release(slow: float = 0) -> None:
     check("after recover", pg="running", app="exited", latched=True, recovering=True)
     assert reported == "running", f"recover reported pg_status={reported}"
     time.sleep(random.uniform(0, wal.INTERVAL))
+    release()
+
+
+def release() -> None:
     done = control("release")
     assert done.returncode == 0, f"release failed: {done.stderr[-2000:]}"
     time.sleep(SETTLE)
@@ -252,8 +326,100 @@ def recover_and_release(slow: float = 0) -> None:
 
 
 def race(slow: float) -> None:
+    global evidence
     latch()
-    recover_and_release(slow)
+    since, offset = time.time(), LOG.stat().st_size
+    try:
+        recover_and_release(slow)
+    except BaseException:
+        try:
+            evidence = race_evidence(since, offset)
+        except Exception as exc:  # the race's own error matters more
+            evidence = {"stopped_by_server": False, "error": repr(exc)}
+        print(f"race evidence: {json.dumps(evidence)}", flush=True)
+        raise
+
+
+def race_evidence(since: float, offset: int) -> dict:
+    """Whether the server stopped the PostgreSQL that `recover` had started,
+    before the recovery was recorded: the race the control must reproduce."""
+    current = settings()
+    pg_id = pg().id
+    events = list(
+        client.events(
+            since=int(since),
+            until=int(time.time()) + 1,
+            decode=True,
+            filters={"type": "container", "container": current.prod_db_container},
+        )
+    )
+    stops = server_stops(log_since(offset))
+    recorded = wal.state(current).get("recovery_started_at")
+    if not isinstance(recorded, (int, float)) or recorded < since:
+        recorded = None  # left by an earlier run
+    return judge_race(events, stops, pg_id, recorded, since)
+
+
+def server_stops(log: str) -> list[tuple[str, float]]:
+    """The protective stops the server began: container ID and time."""
+    stops = []
+    for line in log.splitlines():
+        if line.startswith(STOPS):
+            container, _, at = line[len(STOPS) :].split()
+            stops.append((container, float(at)))
+    return stops
+
+
+def judge_race(
+    events: list[dict],
+    stops: list[tuple[str, float]],
+    pg_id: str,
+    recorded: float | None,
+    since: float,
+) -> dict:
+    """A run fails the race only if, within one run of the PostgreSQL
+    container, the server called Docker to stop it after it was started, Docker
+    then sent it a signal and it exited, without running out of memory, all
+    before the recovery was recorded. A crash, an OOM kill or a stop by anyone
+    else lacks the server's call in that run."""
+    seen = sorted(
+        (
+            event["timeNano"] / 1e9,
+            event.get("Action") or event.get("status"),
+            event.get("Actor", {}).get("Attributes", {}).get("exitCode"),
+        )
+        for event in events
+        if (event.get("Actor", {}).get("ID") or event.get("id")) == pg_id
+        and (event.get("Action") or event.get("status"))
+        in {"start", "kill", "die", "stop", "oom"}
+    )
+    proven = []
+    for container, at in stops:
+        if container != pg_id:
+            continue
+        started = [t for t, what, _ in seen if what == "start" and t < at]
+        died = [t for t, what, _ in seen if what == "die" and t > at]
+        if not started or not died or (recorded is not None and died[0] >= recorded):
+            continue
+        start, end = started[-1], died[0]
+        run = [what for t, what, _ in seen if start < t <= end]
+        if run.count("die") != 1 or "start" in run:
+            continue  # the call fell between two runs, not in one
+        signalled = [what for t, what, _ in seen if at <= t <= end]
+        if "oom" not in run and "kill" in signalled:
+            proven.append(at)
+    return {
+        "pg_events": [
+            f"{what} +{t - since:.1f}s" + (f" exit={code}" if code is not None else "")
+            for t, what, code in seen
+        ],
+        "server_stops": [
+            f"{'pg' if container == pg_id else container[:12]} +{at - since:.1f}s"
+            for container, at in stops
+        ],
+        "recovering_at": None if recorded is None else f"+{recorded - since:.1f}s",
+        "stopped_by_server": bool(proven),
+    }
 
 
 def disk(_: float) -> None:
@@ -277,34 +443,166 @@ def disk(_: float) -> None:
     recover_and_release()
 
 
-def started_slow_recover(delay: float) -> subprocess.Popen:
-    latch()
+def start_recover(delay: float, place: str, gated: bool = False) -> subprocess.Popen:
     with LOG.open("a") as log:
-        cli = subprocess.Popen(
-            control_command("recover", delay), stdout=log, stderr=log
+        return subprocess.Popen(
+            control_command("recover", delay, place, gated),
+            stdin=subprocess.PIPE if gated else subprocess.DEVNULL,
+            stdout=log,
+            stderr=log,
+            text=True,
         )
+
+
+def wait_logged(
+    cli: subprocess.Popen, offset: int, line: str, timeout: float = 120
+) -> float:
+    """Wait for *cli* to log *line*; the time it was seen."""
+    deadline = time.monotonic() + timeout
+    while line not in log_since(offset):
+        assert cli.poll() is None, f"recover exited with {cli.returncode}; see {LOG}"
+        assert time.monotonic() < deadline, f"no {line!r} in {timeout}s; see {LOG}"
+        time.sleep(0.05)
+    return time.monotonic()
+
+
+def wait_holding(cli: subprocess.Popen, offset: int) -> None:
+    wait_logged(cli, offset, HOLDING)
+
+
+class StandFailure(AssertionError):
+    """The stand, not Oduflow, failed: the run proves nothing."""
+
+
+def published_sample() -> float | None:
+    """When the server took the sample it published last; None if unreadable.
+
+    A failed sample is published with the time of the last good one.
+    """
+    published = Path(settings().base_data_dir) / "wal_status.json"
     try:
-        wait_for(120, pg="running")
+        value = json.loads(published.read_text()).get("sampled_at")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return value if isinstance(value, (int, float)) else None
+
+
+def wait_fresh_samples(
+    read: Callable[[], float | None],
+    count: int,
+    timeout: float,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+) -> list[float]:
+    """Wait for *count* samples newer than the one published now.
+
+    The first time that can be read is where counting starts: one that is
+    unreadable at first counts nothing as fresh.
+    """
+    last = read()
+    fresh: list[float] = []
+    deadline = clock() + timeout
+    while len(fresh) < count:
+        if clock() >= deadline:
+            raise StandFailure(
+                f"the server published {len(fresh)} of {count} fresh samples in "
+                f"{timeout:.0f}s while the recover held the lock: is it sampling? "
+                f"see {LOG}"
+            )
+        sleep(0.2)
+        now = read()
+        if now is None:
+            continue
+        if last is None:
+            last = now
+        elif now > last:
+            fresh.append(now)
+            last = now
+    return fresh
+
+
+def wait_sample() -> float:
+    """Wait for the server to publish a sample; it sleeps a full interval then."""
+    published = Path(settings().base_data_dir) / "wal_status.json"
+    before = published.stat().st_mtime_ns
+    deadline = time.monotonic() + 3 * wal.INTERVAL
+    while published.stat().st_mtime_ns == before:
+        assert time.monotonic() < deadline, "the server publishes no samples"
+        time.sleep(0.05)
+    return time.monotonic()
+
+
+def started_holder() -> subprocess.Popen:
+    """A `recover` that keeps the lock while protection has something to stop."""
+    latch()
+    offset = LOG.stat().st_size
+    cli = start_recover(900, "lock")
+    try:
+        wait_holding(cli, offset)
+        pg().start()  # by someone else: `recover` has not come to it yet
+        wait_for(30, pg="running")
     except BaseException:
         cli.kill()
+        cli.wait()
         raise
     return cli
 
 
+def recover_after(holder: subprocess.Popen) -> None:
+    """A new `recover` is not taken for the dead one: nobody acts under it."""
+    offset = LOG.stat().st_size
+    cli = start_recover(SETTLE + 15, "lock", gated=True)  # across two samples
+    try:
+        # The dead one keeps the system lock of the CLI too, and the CLI does
+        # not wait for that. So the new one starts only once the holder is
+        # dead, right after a sample: the server takes no lock until its next
+        # one, and the guard lock goes to the new `recover` directly.
+        wait_logged(cli, offset, GATED)
+        sampled = wait_sample()
+        holder.kill()
+        holder.wait()
+        assert cli.stdin is not None
+        cli.stdin.write("\n")
+        cli.stdin.close()
+        took = wait_logged(cli, offset, TOOK, wal.INTERVAL)
+        assert took - sampled < wal.INTERVAL / 2, (
+            f"the guard lock took {took - sampled:.1f}s to change hands: "
+            "the server may have taken it in between; run again"
+        )
+        wait_holding(cli, offset)
+        # Every protective stop rewrites this file, even with nothing to stop.
+        guard = Path(wal._path(settings()))
+        before = guard.stat().st_mtime_ns
+        # A server that stopped sampling would not act either: two fresh
+        # samples while the new `recover` holds the lock, or the stand failed.
+        wait_fresh_samples(published_sample, 2, 2 * wal.INTERVAL + 10)
+        assert cli.poll() is None, f"recover exited early; see {LOG}"
+        assert guard.stat().st_mtime_ns == before, "protection acted under a recover"
+        assert cli.wait(300) == 0, f"recover failed; see {LOG}"
+    finally:
+        cli.kill()
+        cli.wait()
+    time.sleep(SETTLE)
+    check("after recover", pg="running", app="exited", latched=True, recovering=True)
+    release()
+
+
 def kill(_: float) -> None:
     """A killed CLI releases the lock; protection resumes by itself."""
-    cli = started_slow_recover(120)
-    time.sleep(SETTLE)
-    check("while the CLI works", pg="running", latched=True)
-    cli.kill()
-    cli.wait()
+    cli = started_holder()
+    try:
+        time.sleep(SETTLE)
+        check("while the CLI works", pg="running", latched=True)
+    finally:
+        cli.kill()
+        cli.wait()
     wait_for(90, pg="exited", latched=True)
     recover_and_release()
 
 
 def hang(_: float) -> None:
     """A stopped CLI keeps the lock, but protection resumes after 3 minutes."""
-    cli = started_slow_recover(900)
+    cli = started_holder()
     try:
         cli.send_signal(signal.SIGSTOP)
         offset = LOG.stat().st_size
@@ -313,27 +611,28 @@ def hang(_: float) -> None:
         check("two minutes into the hang", pg="running", latched=True)
         wait_for(180, pg="exited", latched=True)
         print(f"protection resumed after {time.monotonic() - began:.0f}s")
-        with LOG.open() as log:
-            log.seek(offset)
-            assert "without its lock" in log.read(), "no warning in the server log"
+        assert "without its lock" in log_since(offset), "no warning in the server log"
+        recover_after(cli)
     finally:
         cli.kill()
         cli.wait()
-    recover_and_release()
 
 
 def restart(_: float) -> None:
     """A server starting in the middle of a recovery must not undo it."""
-    cli = started_slow_recover(45)
-    stop_server()
-    start_server()
-    assert cli.wait(300) == 0, f"recover failed; see {LOG}"
+    latch()
+    cli = start_recover(45, "ready")
+    try:
+        wait_for(120, pg="running")
+        stop_server()
+        start_server()
+        assert cli.wait(300) == 0, f"recover failed; see {LOG}"
+    finally:
+        cli.kill()
+        cli.wait()
     time.sleep(SETTLE)
     check("after restart", pg="running", latched=True, recovering=True)
-    done = control("release")
-    assert done.returncode == 0, f"release failed: {done.stderr[-2000:]}"
-    time.sleep(SETTLE)
-    check("after release", pg="running", latched=False)
+    release()
 
 
 def wal_status() -> dict:
@@ -353,9 +652,7 @@ def wait_archive_ok(timeout: float) -> None:
 
 
 def events(offset: int, name: str) -> int:
-    with LOG.open() as log:
-        log.seek(offset)
-        return log.read().count(f"event={name}")
+    return log_since(offset).count(f"event={name}")
 
 
 def s3(_: float) -> None:
@@ -482,7 +779,7 @@ def cleanup() -> None:
 
 
 def main() -> None:
-    global client
+    global client, evidence
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     scenarios = {f.__name__: f for f in (race, disk, kill, hang, restart, s3)}
     parser.add_argument("command", choices=["prepare", "cleanup", *scenarios])
@@ -498,7 +795,7 @@ def main() -> None:
             return
         reset()
         for run in range(1, args.runs + 1):
-            error = ""
+            error, evidence = "", None
             try:
                 scenarios[args.command](args.slow)
             except Exception as exc:
@@ -514,6 +811,8 @@ def main() -> None:
                 "error": error,
                 "state": snapshot(),
             }
+            if evidence is not None:
+                record["evidence"] = evidence
             with (ROOT / "results.jsonl").open("a") as results:
                 results.write(json.dumps(record) + "\n")
             print(f"{args.command} {run}/{args.runs}: {error or 'ok'}", flush=True)

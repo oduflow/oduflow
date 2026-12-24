@@ -17,7 +17,7 @@ import hashlib
 import os
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from typing import Iterator, cast
 from weakref import WeakValueDictionary
 
@@ -429,6 +429,27 @@ class LockManager:
         self._restart_pending = False
         self._map_lock = threading.Lock()  # protects dict access
 
+    @staticmethod
+    def _gate_path(lock_dir: str, gate: str) -> str:
+        return os.path.join(lock_dir, hashlib.sha256(gate.encode()).hexdigest())
+
+    def mark_holder(self, key: str) -> None:
+        """Let other processes tell this holder of *key* from the previous one.
+
+        Only its holder may call this. A timestamp needs no space, so it also
+        works on a full disk.
+        """
+        if self.lock_dir:
+            with suppress(OSError):
+                os.utime(self._gate_path(self.lock_dir, "key:" + key))
+
+    def holder_mark(self, key: str) -> int | None:
+        """The mark of the last holder of *key*; None when it is unknown."""
+        if self.lock_dir:
+            with suppress(OSError):
+                return os.stat(self._gate_path(self.lock_dir, "key:" + key)).st_mtime_ns
+        return None
+
     def _acquire_files(
         self, kind: str, key: str, gates: list[tuple[str, bool]]
     ) -> None:
@@ -450,9 +471,7 @@ class LockManager:
         try:
             owner = _prepare_lock_dir(self.lock_dir)
             for gate, exclusive in gates:
-                path = os.path.join(
-                    self.lock_dir, hashlib.sha256(gate.encode()).hexdigest()
-                )
+                path = self._gate_path(self.lock_dir, gate)
                 fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
                 handles.append(fd)
                 if owner is not None and os.fstat(fd).st_uid != owner[0]:

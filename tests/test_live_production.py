@@ -414,16 +414,23 @@ def test_failed_upgrade_and_manual_code_rollback(production_settings, repo):
     _attachment(settings, team, PROD, b"keep me")
 
 
-def test_snapshot_pair_integrity_and_retention(backed_up_settings, repo):
+def test_snapshot_pair_integrity_and_retention(backed_up_settings, repo, monkeypatch):
     settings, team = backed_up_settings
     system_ops.init_system(settings)
     commit = _create(settings, team, repo)["commit"]
     _attachment(settings, team, PROD, b"snapshot A", write=True)
-    a = backup_ops.snapshot_production(settings, team, NAME)
-    b_file = Path(prod.prod_filestore_dir(team, NAME)) / _attachment(
-        settings, team, PROD, b"snapshot B", write=True
-    )
-    b = backup_ops.snapshot_production(settings, team, NAME)
+    # Force both snapshots into one UTC second, even on a slow Docker host.
+    now = dt.datetime.now(dt.timezone.utc)
+    with monkeypatch.context() as clock:
+        clock.setattr(backup_ops, "_now_utc", lambda: now)
+        a = backup_ops.snapshot_production(settings, team, NAME)
+        b_file = Path(prod.prod_filestore_dir(team, NAME)) / _attachment(
+            settings, team, PROD, b"snapshot B", write=True
+        )
+        b = backup_ops.snapshot_production(settings, team, NAME)
+    assert a["id"] < b["id"]
+    assert a["db"]["key"] != b["db"]["key"]
+    assert backup_ops.list_snapshots(settings, team, NAME, refresh=True) == [a, b]
     assert a["commit_sha"] == b["commit_sha"] == commit
     assert a["filestore"]["revision"] < b["filestore"]["revision"]
     assert b_file.read_bytes() == b"snapshot B"
