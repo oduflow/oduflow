@@ -15,6 +15,7 @@ from typing import Any, TypeVar
 
 from docker.errors import APIError
 from docker.models.containers import Container
+from docker.types import CancellableStream
 from requests.exceptions import ConnectionError as RequestConnectionError
 from requests.exceptions import Timeout as RequestTimeout
 
@@ -109,6 +110,11 @@ def collect(
             # Some transports do not support explicit stream cancellation.
             with suppress(Exception):
                 close()
+        if isinstance(chunks, CancellableStream):
+            # docker-py 7.x cancels the socket but leaves the HTTP response
+            # open. Close it while its buffered reader is still alive.
+            with suppress(Exception):
+                chunks._response.close()
     if truncated and limit > len(_TAIL_MARKER):
         buffers[0][: len(_TAIL_MARKER)] = _TAIL_MARKER
     return (bytes(buffers[0]), bytes(buffers[1])) if demux else bytes(buffers[0])
