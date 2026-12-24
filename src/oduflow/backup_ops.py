@@ -233,10 +233,20 @@ def snapshot_production(
         client, settings, team, env_name, container_name=settings.prod_db_container
     )
 
-    snapshot_id = _snapshot_id()
+    s3 = s3_client.make_client(backup)
     prefix = _snapshot_prefix(backup, team, name)
+    storage = s3_client.S3Storage(backup, prefix, client=s3)
+    started = _now_utc()
+    # The backup lock serializes writers, but two snapshots can start in one
+    # second. Check both keys in S3 before uploading even the first byte.
+    candidate = started
+    snapshot_id = _snapshot_id(candidate)
+    while storage.exists(f"manifests/{snapshot_id}.json") or storage.exists(
+        f"db/{snapshot_id}.pgdump"
+    ):
+        candidate += datetime.timedelta(seconds=1)
+        snapshot_id = _snapshot_id(candidate)
     db_key = f"{prefix}/db/{snapshot_id}.pgdump"
-    started = _now_utc().isoformat()
 
     # The caller holds the production's lock: report under its key, so a
     # rejected caller and the dashboard see the snapshot advancing.
@@ -247,7 +257,6 @@ def snapshot_production(
     # 1. Database: stream pg_dump straight into a multipart upload — no
     # temp disk. -Fc is internally compressed and MVCC-consistent.
     pg = client.containers.get(settings.prod_db_container)
-    s3 = s3_client.make_client(backup)
     digest = hashlib.sha256()
 
     def _hashing_frames() -> Any:
@@ -314,7 +323,7 @@ def snapshot_production(
         "id": snapshot_id,
         "team": team.team_id,
         "production": name,
-        "created_at": started,
+        "created_at": started.isoformat(),
         "finished_at": _now_utc().isoformat(),
         "trigger": trigger,
         "note": note,

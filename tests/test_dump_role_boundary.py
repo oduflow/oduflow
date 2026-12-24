@@ -506,6 +506,7 @@ def _snapshot(settings, team, client):
         patch.object(backup_ops.production_registry, "set_nested"),
         patch.object(backup_ops, "get_client", return_value=client),
         patch.object(backup_ops.s3_client, "make_client", return_value=s3),
+        patch.object(backup_ops.s3_client.S3Storage, "exists", return_value=False),
         patch.object(
             backup_ops.s3_client, "multipart_upload_stream", side_effect=upload
         ),

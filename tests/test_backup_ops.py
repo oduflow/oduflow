@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import hashlib
 import os
 from contextlib import ExitStack
@@ -421,6 +422,59 @@ def test_env_restore_swaps_staged_pair_without_backup_config(tmp_path):
     assert result["warning"] == ""
 
 
+def test_snapshot_skips_occupied_keys_without_a_local_cache(tmp_path):
+    from oduflow.chunkstore import LocalStorage
+
+    settings, team = _restore_settings(tmp_path)
+    backup_ops.production_registry.create_production(team, "erp", {})
+    storage = LocalStorage(str(tmp_path / "store"))
+    # Neither a manifest with a missing dump nor an orphan dump may be reused.
+    storage.put("manifests/20241231T235959Z.json", b"existing manifest")
+    storage.put("db/20250101T000000Z.pgdump", b"existing dump")
+    now = dt.datetime(2024, 12, 31, 23, 59, 59, tzinfo=dt.timezone.utc)
+    with (
+        patch.object(backup_ops, "_now_utc", return_value=now),
+        patch.object(backup_ops, "get_client"),
+        patch.object(backup_ops, "scoped_dump_role", return_value="prod_user"),
+        patch.object(backup_ops.s3_client, "make_client") as s3,
+        patch.object(
+            backup_ops.s3_client.S3Storage, "exists", side_effect=storage.exists
+        ),
+        patch.object(
+            backup_ops.s3_client, "multipart_upload_stream", return_value=42
+        ) as upload,
+    ):
+        snapshot = backup_ops.snapshot_production(settings, team, "erp")
+
+    prefix = backup_ops._snapshot_prefix(settings.backup, team, "erp")
+    assert snapshot["id"] == "20250101T000001Z"
+    assert snapshot["created_at"] == now.isoformat()
+    assert upload.call_args.args[2] == f"{prefix}/db/20250101T000001Z.pgdump"
+    assert s3.return_value.put_object.call_args.kwargs["Key"] == (
+        f"{prefix}/manifests/20250101T000001Z.json"
+    )
+
+
+def test_snapshot_does_not_upload_when_key_lookup_fails(tmp_path):
+    settings, team = _restore_settings(tmp_path)
+    backup_ops.production_registry.create_production(team, "erp", {})
+    with (
+        patch.object(backup_ops, "get_client"),
+        patch.object(backup_ops, "scoped_dump_role", return_value="prod_user"),
+        patch.object(backup_ops.s3_client, "make_client") as s3,
+        patch.object(
+            backup_ops.s3_client.S3Storage, "exists", side_effect=TimeoutError
+        ),
+        patch.object(
+            backup_ops.s3_client, "multipart_upload_stream", return_value=42
+        ) as upload,
+        pytest.raises(TimeoutError),
+    ):
+        backup_ops.snapshot_production(settings, team, "erp")
+    upload.assert_not_called()
+    s3.return_value.put_object.assert_not_called()
+
+
 def test_env_restore_keeps_empty_mount_guard_for_next_snapshot(tmp_path):
     settings, team = _restore_settings(tmp_path)
     registry = backup_ops.production_registry
@@ -458,6 +512,7 @@ def test_env_restore_keeps_empty_mount_guard_for_next_snapshot(tmp_path):
         patch.object(backup_ops, "get_client"),
         patch.object(backup_ops, "scoped_dump_role", return_value="prod_user"),
         patch.object(backup_ops.s3_client, "make_client") as s3,
+        patch.object(backup_ops.s3_client.S3Storage, "exists", return_value=False),
         patch.object(backup_ops.s3_client, "multipart_upload_stream", return_value=42),
         pytest.raises(PrerequisiteNotMetError, match="unexpectedly became empty"),
     ):
