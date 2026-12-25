@@ -1,5 +1,25 @@
 # Changelog
 
+## v1.100.0
+
+### Upgrade notes
+
+- **Native installs with UFW:** package upgrades leave the installed systemd unit unchanged. Save any local edits, run `oduflow systemd-install` as root to rewrite the unit so it starts after UFW, then reapply your edits. Oduflow reconciles its tagged firewall rule on startup and keeps operator rules. (#453)
+- **Docker Compose installs in Traefik mode:** remove the `8000:8000` port mapping from the Oduflow service and run `docker compose up -d`. Traefik now reaches Oduflow by Docker DNS. Docker processes published ports before UFW, so an old mapping on all addresses can still expose the backend. Oduflow warns at startup while the port is still published. (#453)
+
+### Features
+
+- **Publish an Odoo environment through a tunnel** — operators can enable Cloudflare Quick Tunnel (no account), a managed Cloudflare tunnel or ngrok in Server settings. Publication is off by default and is enabled per environment with **More → Access → Publish Odoo** or the team MCP tools. Links go to the environment's Odoo, which handles login and permissions; dashboard sharing stays separate. Deleting or renaming an environment closes its link, and a future environment with the same name does not inherit it. The first publication may restart Odoo to enable proxy mode. See [Public Odoo tunnels](tunnels.md). (#457)
+- **Store multiline secrets** — Credentials has a Value type selector: single-line text, multiline text or JSON. Multiline values are masked by default, stored exactly as entered, including blank lines and trailing newlines, and are referenced as `secret:<name>` like other text secrets. (#458)
+
+### Bug Fixes
+
+- **Fix Traefik routing behind UFW** — since v1.97.0, native Linux installs with UFW could lose routing, because Docker could send traffic for `host.docker.internal` through a team bridge. Native installs now route through the shared Docker bridge gateway, and Compose installs route to the Oduflow container directly. (#453)
+- **Keep WAL disk protection active on incomplete Docker output** — the WAL monitor no longer fails with `KeyError: 'DISK'` when Docker returns a truncated sample. It retries once, and a confirmed disk reserve breach triggers protection even when the archive scan is incomplete. A partial reading can never release protection or authorize recovery. (#454)
+- **Do not stop a WAL recovery started after a hung one** — each holder of the WAL guard lock gets its own three-minute allowance, and the monitor rechecks the holder after sampling. A new `oduflow wal recover` started after a killed, hung one no longer has PostgreSQL stopped under it. (#456)
+- **Stop readiness probes from piling up during cold starts** — each login probe uses the remaining 120-second readiness budget instead of a five-second timeout, so slow `/web/login` requests no longer keep running in Odoo and exhaust its database connections while an environment is created. (#455)
+- **Close Docker responses after bounded streams** — the HTTP response is closed once output is collected or the output limit is reached, avoiding errors during garbage collection on Python 3.14 with Docker SDK 7.x. (#459)
+
 ## v1.99.0
 
 ### Upgrade notes
