@@ -2284,7 +2284,16 @@ def _configure_serving_environment(
     # restarting only when pip installed something left a repo that ships an
     # .oduflow/odoo.conf but no requirements.txt serving on the stock
     # addons_path and worker settings until some later restart.
-    container.restart()
+    if dep_logs:
+        # The installs ran while Odoo booted; let it shut down in order.
+        container.restart()
+    else:
+        # The container started a moment ago. Its PID 1 is still the image's
+        # entrypoint or an Odoo that has not reached its signal handlers, and
+        # the kernel drops a SIGTERM that PID 1 does not handle. Docker would
+        # then sit out its whole 10-second stop timeout before the same
+        # SIGKILL, which was most of the time it took to create an environment.
+        container.restart(timeout=0)
     if template_upgrades:
         # Before the strict gate: until these upgrades add the new columns, the
         # serving registry cannot render /web/login and the gate would only

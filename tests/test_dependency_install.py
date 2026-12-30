@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 from unittest.mock import MagicMock
+from unittest.mock import call as mock_call
 
 import pytest
 
@@ -316,3 +317,96 @@ class TestConfigureServingEnvironment:
             self._run(monkeypatch, str(tmp_path), container, ready=False)
 
         assert "Environment setup did not complete" in str(exc_info.value)
+
+    def test_setup_restart_does_not_wait_for_a_booting_odoo(
+        self, monkeypatch, tmp_path
+    ):
+        # PID 1 of a container that has only just started ignores SIGTERM, so
+        # any stop timeout here is spent waiting for nothing: it was 10 of the
+        # 15-19 seconds of every create (ODU-105).
+        container = _mock_container()
+
+        events = self._run(monkeypatch, str(tmp_path), container, stub_pip=False)
+
+        assert events == ["conf", "apt", "restart", "wait"]
+        assert container.restart.call_args_list == [mock_call(timeout=0)]
+
+    @pytest.mark.parametrize(
+        ("repo", "dependency_file"),
+        [
+            ("main", ".oduflow/apt_packages.txt"),
+            ("main", ".oduflow/requirements.txt"),
+            ("main", "requirements.txt"),
+            ("extra", ".oduflow/apt_packages.txt"),
+            ("extra", "requirements.txt"),
+        ],
+    )
+    def test_setup_restart_is_graceful_after_installing_dependencies(
+        self, monkeypatch, tmp_path, repo, dependency_file
+    ):
+        # The installs give Odoo the time to boot and open its database, so
+        # this restart keeps Docker's stop timeout.
+        for name in ("main", "extra"):
+            (tmp_path / name).mkdir()
+        _write(str(tmp_path / repo / dependency_file), "libfoo\n")
+        container = _mock_container()
+        monkeypatch.setattr(env_ops, "_copy_file_to_container", MagicMock())
+        monkeypatch.setattr(
+            env_ops,
+            "_wait_for_container_odoo_ready",
+            lambda *a, **kw: env_ops._OdooReadinessResult(True, 1.0, 1, 120),
+        )
+
+        logs = env_ops._configure_serving_environment(
+            MagicMock(),  # client
+            MagicMock(),  # settings
+            MagicMock(),  # team
+            container,
+            str(tmp_path / "main"),
+            "oduflow_1_dev",
+            "dev",
+            None,  # template_name
+            False,  # sanitize
+            None,  # auto_install_modules
+            "/tmp/odoo.conf",
+            [(str(tmp_path / "extra"), "/mnt/extra-addons-extra")],
+        )
+
+        assert len(logs) == 1 and "nstalled" in logs[0], logs
+        assert container.restart.call_args_list == [mock_call()]
+
+    def test_only_the_setup_restart_skips_the_stop_timeout(self, monkeypatch, tmp_path):
+        # The restarts after a module upgrade and after an auto-install stop an
+        # Odoo that has been serving the database.
+        container = _mock_container()
+        for name, value in (
+            ("_copy_file_to_container", None),
+            ("_upgrade_template_modules", "upgraded"),
+            ("_auto_install_modules", "installed"),
+            (
+                "_wait_for_container_odoo_ready",
+                env_ops._OdooReadinessResult(True, 1.0, 1, 120),
+            ),
+        ):
+            monkeypatch.setattr(env_ops, name, MagicMock(return_value=value))
+
+        env_ops._configure_serving_environment(
+            MagicMock(),  # client
+            MagicMock(),  # settings
+            MagicMock(),  # team
+            container,
+            str(tmp_path),
+            "oduflow_1_dev",
+            "dev",
+            "base",  # template_name
+            False,  # sanitize
+            ["sale"],  # auto_install_modules
+            "/tmp/odoo.conf",
+            template_upgrades={"crm": ("19.0.1.0", "19.0.1.1")},
+        )
+
+        assert container.restart.call_args_list == [
+            mock_call(timeout=0),
+            mock_call(),
+            mock_call(),
+        ]

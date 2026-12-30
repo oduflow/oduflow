@@ -1149,6 +1149,73 @@ class TestCreateEnvironment:
             "zipfit_delivery_email_rfq": ("18.0.1.17.0", "18.0.1.18.0")
         }
 
+    @pytest.mark.parametrize("template_name", [None, "base"])
+    def test_create_restarts_the_new_container_without_a_stop_timeout(
+        self, mock_docker_client, tmp_path, template_name
+    ):
+        # From scratch and from a template alike: the configuration lands, the
+        # container that just started restarts at once, and nothing touches the
+        # database before the restarted Odoo has loaded its registry.
+        container = MagicMock()
+        mock_docker_client.containers.get.side_effect = docker.errors.NotFound("nf")
+        mock_docker_client.containers.list.return_value = []
+        mock_docker_client.containers.run.return_value = container
+        init = mock_docker_client.containers.create.return_value
+        init.wait.return_value = {"StatusCode": 0}
+        events = MagicMock()
+        events.attach_mock(mock_docker_client.containers.run, "run")
+        events.attach_mock(container.restart, "restart")
+
+        with ExitStack() as stack:
+            for provisioning_patch in self._template_create_patches(
+                patch("oduflow.docker_ops.env_ops._agent_add_env"),
+                exec_sql=lambda *args, **kwargs: "{}",
+            ):
+                stack.enter_context(provisioning_patch)
+            for name, target, result in (
+                ("copy", "docker_ops.env_ops._copy_file_to_container", None),
+                (
+                    "wait",
+                    "docker_ops.env_ops._wait_for_container_odoo_ready",
+                    env_ops._OdooReadinessResult(True, 1.0, 1, 120),
+                ),
+                ("neutralize", "sanitizer.neutralize_environment", ["neutralized"]),
+                ("sanitize", "sanitizer.sanitize_environment", ["sanitized"]),
+            ):
+                events.attach_mock(
+                    stack.enter_context(
+                        patch(f"oduflow.{target}", return_value=result)
+                    ),
+                    name,
+                )
+            created = env_ops.create_environment(
+                TEST_SETTINGS,
+                TEST_TEAM,
+                "feature",
+                "",
+                "odoo:19.0",
+                template_name=template_name,
+                local_path=str(tmp_path),
+            )
+
+        started = [name for name, _, _ in events.mock_calls].index("run")
+        steps = events.mock_calls[started:]
+        sanitized = ["neutralize", "sanitize"] if template_name else []
+        assert [name for name, _, _ in steps] == [
+            "run",
+            "copy",
+            "restart",
+            "wait",
+            *sanitized,
+        ]
+        assert steps[2] == mock_call.restart(timeout=0)
+        assert steps[1].args[0] is container
+        assert created["setup_logs"][-2:] == (
+            ["neutralized", "sanitized"]
+            if template_name
+            else ["[INIT] odoo -i base completed successfully"]
+        )
+
     def test_create_closes_the_cloned_database_before_its_role_exists(
         self, mock_docker_client, tmp_path
     ):
