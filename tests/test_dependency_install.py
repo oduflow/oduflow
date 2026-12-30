@@ -220,14 +220,8 @@ class TestEnsureUserSitePackages:
 
 
 class TestConfigureServingEnvironment:
-    """Ordering guard: the serving container boots before Oduflow can exec into
-    it, so it always starts with the image's stock conf and without the repo's
-    pip packages. Setup must therefore end with exactly one restart that picks
-    up both — and it must happen even when the repo ships no requirements.txt,
-    which previously left an ``.oduflow/odoo.conf`` unapplied. The restart is
-    then gated on a readiness probe, because neutralization execs a second Odoo
-    process that must not race the reloading registry.
-    """
+    """A late config or package install requires one restart. Both cold and
+    restarted processes must load the target registry before neutralization."""
 
     def _run(
         self,
@@ -238,6 +232,8 @@ class TestConfigureServingEnvironment:
         odoo_conf="/tmp/odoo.conf",
         stub_pip=True,
         ready=True,
+        conf_preloaded=False,
+        apt_log="",
     ):
         events: list[str] = []
         monkeypatch.setattr(
@@ -248,7 +244,7 @@ class TestConfigureServingEnvironment:
         monkeypatch.setattr(
             env_ops,
             "_install_apt_packages",
-            lambda *a, **kw: events.append("apt") or "",
+            lambda *a, **kw: events.append("apt") or apt_log,
         )
 
         if stub_pip:
@@ -283,8 +279,25 @@ class TestConfigureServingEnvironment:
             False,  # sanitize
             None,  # auto_install_modules
             odoo_conf,
+            conf_preloaded=conf_preloaded,
         )
         return events
+
+    @pytest.mark.parametrize("late_package", ["apt", "pip"])
+    def test_dependency_added_during_start_still_reloads(
+        self, monkeypatch, tmp_path, late_package
+    ):
+        if late_package == "pip":
+            (tmp_path / "requirements.txt").write_text("example\n")
+        events = self._run(
+            monkeypatch,
+            str(tmp_path),
+            _mock_container(),
+            conf_preloaded=True,
+            stub_pip=False,
+            apt_log="[APT] Installed: example" if late_package == "apt" else "",
+        )
+        assert events == ["apt", "restart", "wait"]
 
     def test_conf_and_deps_land_before_a_single_restart(self, monkeypatch, tmp_path):
         container = _mock_container()
@@ -306,13 +319,23 @@ class TestConfigureServingEnvironment:
         assert _pip_cmd(container) is None, "there is no requirements.txt to install"
         assert events == ["conf", "apt", "restart", "wait"]
 
-    def test_unready_odoo_after_the_setup_restart_is_fatal(self, monkeypatch, tmp_path):
+    @pytest.mark.parametrize("conf_preloaded", [False, True])
+    def test_unready_odoo_after_setup_is_fatal(
+        self, monkeypatch, tmp_path, conf_preloaded
+    ):
         # Without this gate, neutralize_environment execs a second Odoo process
         # into a container whose registry is still reloading, and only logs a
         # warning when that collides — handing back an unsanitized environment.
         container = _mock_container()
 
         with pytest.raises(PrerequisiteNotMetError) as exc_info:
-            self._run(monkeypatch, str(tmp_path), container, ready=False)
+            self._run(
+                monkeypatch,
+                str(tmp_path),
+                container,
+                ready=False,
+                conf_preloaded=conf_preloaded,
+            )
 
         assert "Environment setup did not complete" in str(exc_info.value)
+        assert container.restart.call_count == (0 if conf_preloaded else 1)
