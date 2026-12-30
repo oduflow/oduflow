@@ -357,7 +357,7 @@ variables `HOST`, `PORT`, `USER`, and `PASSWORD` cannot be overridden.
 
 Every process in the container inherits these variables: the server, the
 deploy's `odoo -u` and the pip installs. For that reason, a new set may not
-contain `HOME`, `PYTHONHOME`, `PYTHONUSERBASE` or `PYTHONNOUSERSITE`. Odoo
+contain `ODOO_RC`, `ODOO_DATA_DIR`, `HOME`, `PYTHONHOME`, `PYTHONUSERBASE` or `PYTHONNOUSERSITE`. Odoo
 keeps its filestore and sessions under `HOME`, and the repositories'
 requirements are installed into the `odoo` user's pip `--user` site.
 Overriding these variables hides the installed packages or moves data out of
@@ -365,8 +365,8 @@ the mounted volumes. `PYTHONPATH` may not list a `site-packages` or
 `dist-packages` directory either. Python searches `PYTHONPATH` before the
 standard library, so a backport installed there (such as `dataclasses`)
 shadows the stdlib module and Odoo fails to start. A production that already
-stores such a variable keeps it and still recreates; only setting a new
-variable set is refused.
+stores such a variable can only be recreated if its current data location
+can be verified.
 
 No sanitization happens — the data goes *into* production. One caveat: if
 the source environment was itself created from a production
@@ -533,6 +533,22 @@ Two things reconfigure deliberately does **not** do:
 The dashboard offers the same settings on each production card under
 **More → Settings**, together with the *agent copy to dev* gate
 (dashboard-only, see [Copying production data to dev](#copying-production-data-to-dev)).
+
+### Production data location
+
+Oduflow pins `data_dir = /var/lib/odoo/.local/share/Odoo` in the generated
+production configuration. The database's filestore and the sessions directory
+each have a writable bind mount from the production workspace.
+
+Before replacing a container or overwriting its configuration, Oduflow
+checks the ownership labels, installed `/etc/odoo/odoo.conf`, environment
+and actual mounts. An older configuration without `data_dir` relies on
+the Odoo user's home. If verification fails, keep the container and volumes
+intact. Check the running configuration and `docker inspect` mounts. Back up
+the database and matching attachments, then migrate any misplaced filestore
+and sessions to the intended persistent directories during downtime. Verify
+the files and ownership before changing paths or retrying. Changing the
+configuration alone does not move attachments.
 
 ### odoo.conf overrides
 

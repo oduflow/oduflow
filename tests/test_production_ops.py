@@ -1,9 +1,11 @@
 import configparser
 import datetime
 import fcntl
+import io
 import json
 import os
 import sqlite3
+import tarfile
 import tempfile
 from contextlib import contextmanager
 from dataclasses import replace
@@ -1424,20 +1426,187 @@ def _patch_reconfigure_stack(client):
     return patches
 
 
+def _conf_archive(text):
+    data = text.encode()
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as archive:
+        member = tarfile.TarInfo("odoo.conf")
+        member.size = len(data)
+        archive.addfile(member, io.BytesIO(data))
+    return [buf.getvalue()], {}
+
+
+def _production_container(settings, team):
+    container = MagicMock()
+    container.labels = {
+        settings.managed_label: "true",
+        settings.team_label: team.team_id,
+        "oduflow.prod": "true",
+        "oduflow.prod_name": "erp",
+    }
+    db = production_ops.prod_db_name(team, "erp")
+    workspace = production_ops._workspace(team, "erp")
+    container.attrs = {
+        "Config": {
+            "Env": ["ODOO_RC=/etc/odoo/odoo.conf", "HOME=/var/lib/odoo"],
+            "Cmd": ["odoo", "-d", db],
+        },
+        "Mounts": [
+            {"Type": "volume", "Destination": "/var/lib/odoo"},
+            *[
+                {
+                    "Type": "bind",
+                    "RW": True,
+                    "Destination": f"/var/lib/odoo/.local/share/Odoo/{dest}",
+                    "Source": os.path.join(workspace, source),
+                }
+                for source, dest in (
+                    ("filestore", f"filestore/{db}"),
+                    ("sessions", "sessions"),
+                )
+            ],
+        ],
+    }
+    container.get_archive.return_value = _conf_archive("[options]\n")
+    return container
+
+
 class TestReconfigureProduction:
     def _client_with_container(self, settings, team):
         # A present, team-owned container routed as the record dictates: no
         # drift to repair. Call after _seed_prod_record.
         record = production_registry.get_production(team, "erp")
-        container = MagicMock()
-        container.labels = {
-            settings.team_label: "1",
-            "oduflow.server_mode": production_ops.server_mode_of(record),
-            **production_ops.prod_routing_labels(settings, team, "erp", record),
-        }
+        container = _production_container(settings, team)
+        container.labels.update(
+            {
+                "oduflow.server_mode": production_ops.server_mode_of(record),
+                **production_ops.prod_routing_labels(settings, team, "erp", record),
+            }
+        )
         client = MagicMock()
         client.containers.get.return_value = container
         return client
+
+    @pytest.mark.parametrize(
+        "labels",
+        [
+            {},
+            {"oduflow.managed": "false"},
+            {"oduflow.team": "other"},
+            {"oduflow.prod": "false"},
+            {"oduflow.prod_name": "other"},
+        ],
+    )
+    def test_foreign_container_is_untouched(self, settings, team, labels):
+        _seed_prod_record(team)
+        client = self._client_with_container(settings, team)
+        old = client.containers.get.return_value
+        old.labels = {**old.labels, **labels} if labels else {}
+        with (
+            _PatchAll(_patch_reconfigure_stack(client)),
+            pytest.raises(ConflictError, match="ownership"),
+        ):
+            production_ops.reconfigure_production(
+                settings, team, "erp", force_recreate=True
+            )
+        old.get_archive.assert_not_called()
+        old.stop.assert_not_called()
+        old.remove.assert_not_called()
+        client.containers.run.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "problem",
+        [
+            "data_dir",
+            "HOME",
+            "unknown home",
+            "missing config",
+            "invalid config",
+            "other config",
+            "command",
+            "missing bind",
+            "anonymous",
+            "wrong source",
+            "nested mount",
+            "sessions",
+        ],
+    )
+    def test_unverified_storage_blocks_before_stop(self, settings, team, problem):
+        _seed_prod_record(team)
+        client = self._client_with_container(settings, team)
+        old = client.containers.get.return_value
+        config = old.attrs["Config"]
+        mounts = old.attrs["Mounts"]
+        if problem == "data_dir":
+            old.get_archive.return_value = _conf_archive(
+                "[options]\ndata_dir = /var/lib/odoo"
+            )
+        elif problem == "HOME":
+            config["Env"][1] = "HOME=/srv/odoo"
+        elif problem == "unknown home":
+            config["Env"].pop()
+            old.exec_run.return_value = (1, b"")
+        elif problem == "missing config":
+            old.get_archive.side_effect = docker.errors.NotFound("missing")
+        elif problem == "invalid config":
+            old.get_archive.return_value = _conf_archive("admin_passwd = private-value")
+        elif problem == "other config":
+            config["Env"][0] = "ODOO_RC=/other"
+        elif problem == "command":
+            config["Cmd"].append("--data-dir=/tmp")
+        elif problem == "missing bind":
+            mounts.pop(1)
+        elif problem == "anonymous":
+            mounts[1]["Type"] = "volume"
+        elif problem == "wrong source":
+            mounts[1]["Source"] = "/another/production"
+        elif problem == "nested mount":
+            mounts.append(
+                {"Type": "volume", "Destination": mounts[1]["Destination"] + "/ab"}
+            )
+        elif problem == "sessions":
+            mounts.pop()
+        with (
+            _PatchAll(_patch_reconfigure_stack(client)),
+            pytest.raises(PrerequisiteNotMetError, match="persistent storage") as exc,
+        ):
+            production_ops.reconfigure_production(
+                settings, team, "erp", domain="new.example.com"
+            )
+        assert "private-value" not in str(exc.value)
+        assert (
+            production_registry.get_production(team, "erp")["domain"]
+            == "erp.example.com"
+        )
+        old.stop.assert_not_called()
+        old.rename.assert_not_called()
+        old.remove.assert_not_called()
+        client.containers.run.assert_not_called()
+
+    def test_reapply_cannot_hide_legacy_data_root(self, settings, team):
+        old = _production_container(settings, team)
+        old.get_archive.return_value = _conf_archive(
+            "[options]\ndata_dir = /var/lib/odoo"
+        )
+        with pytest.raises(PrerequisiteNotMetError, match="data_dir"):
+            production_ops.reapply_prod_odoo_conf(settings, team, "erp", old)
+        old.put_archive.assert_not_called()
+
+    def test_pinned_data_dir_takes_precedence_over_legacy_home(self, settings, team):
+        old = _production_container(settings, team)
+        old.attrs["Config"]["Env"][1] = "HOME=/other"
+        old.get_archive.return_value = _conf_archive(
+            "[options]\ndata_dir = /var/lib/odoo/.local/share/Odoo\n"
+        )
+        production_ops._check_production_storage(old, team, "erp")
+        old.exec_run.assert_not_called()
+
+    def test_runtime_home_when_docker_omits_home(self, settings, team):
+        old = _production_container(settings, team)
+        old.attrs["Config"]["Env"].pop()
+        old.exec_run.return_value = (0, b"/var/lib/odoo")
+        production_ops._check_production_storage(old, team, "erp")
+        old.exec_run.assert_called_once()
 
     def test_image_error_keeps_record_and_running_container(self, settings, team):
         _seed_prod_record(team)
@@ -1553,9 +1722,9 @@ class TestReconfigureProduction:
             container.labels["oduflow.env_vars"] = json.dumps(
                 record_env, sort_keys=True
             )
-        container.attrs = {
-            "Config": {"Env": [f"{key}={value}" for key, value in env.items()]}
-        }
+        container.attrs["Config"]["Env"].extend(
+            f"{key}={value}" for key, value in env.items()
+        )
         return client
 
     def test_new_or_repointed_secret_reference_is_not_a_rotation(self, settings, team):
@@ -1803,8 +1972,7 @@ class TestReconfigureProduction:
 
     def test_domain_change_recreates_container_with_new_host_rule(self, settings, team):
         _seed_prod_record(team)
-        old_container = MagicMock()
-        old_container.labels = {settings.team_label: "1"}
+        old_container = _production_container(settings, team)
         client = MagicMock()
         client.containers.get.return_value = old_container
         with _PatchAll(_patch_reconfigure_stack(client)):
@@ -2019,14 +2187,14 @@ class TestReconfigureGivesAProductionItsRole:
             answers={"FROM pg_database": "1"},
             failures=failures,
         )
-        container = MagicMock(name="prod-odoo")
+        container = _production_container(settings, team)
         container.status = "running" if running else "exited"
         container.labels = {
-            settings.team_label: "1",
+            **container.labels,
             "oduflow.server_mode": production_ops.server_mode_of(record),
             **production_ops.prod_routing_labels(settings, team, "erp", record),
         }
-        container.attrs = {"Config": {"Env": [f"{k}={v}" for k, v in env.items()]}}
+        container.attrs["Config"]["Env"].extend(f"{k}={v}" for k, v in env.items())
         for step in ("stop", "start", "remove"):
             getattr(container, step).side_effect = lambda *a, _step=step, **kw: (
                 events.append(_step)
@@ -2288,6 +2456,8 @@ class TestLayoutEnvVars:
         [
             {"PYTHONUSERBASE": "/tmp/empty"},
             {"HOME": "/root"},
+            {"ODOO_RC": "/other"},
+            {"ODOO_DATA_DIR": "/other"},
             {"PYTHONNOUSERSITE": "1"},
             {"PYTHONHOME": "/opt/py"},
             {"PYTHONPATH": "/var/lib/odoo/.local/lib/python3.12/site-packages"},
@@ -2497,9 +2667,9 @@ class TestServerMode:
         # its traefik labels lack the _bus router. A plain reconfigure
         # recreates it instead of reporting a no-op.
         _seed_prod_record(team)
-        old = MagicMock()
+        old = _production_container(settings, team)
         old.labels = {
-            settings.team_label: "1",
+            **old.labels,
             f"{self.ROUTER}.rule": "Host(`erp.example.com`)",
             f"{self.SERVICE}.loadbalancer.server.port": "8069",
         }
@@ -2572,6 +2742,7 @@ class TestServerMode:
         repo.mkdir()
         (tmp_path / "team_1" / "odoo.prod.conf").write_text(
             "[options]\n"
+            "data_dir = /var/lib/odoo\n"
             "gevent_port = 8073\n"
             "Longpolling_Port = 8090\n"
             "http_port = 8069\n"
@@ -2602,6 +2773,7 @@ class TestServerMode:
         cp.optionxform = str  # type: ignore[assignment,method-assign]
         cp.read(out)
         options = dict(cp.items("options"))
+        assert options["data_dir"] == "/var/lib/odoo/.local/share/Odoo"
         assert options["gevent_port"] == "8072"
         assert options["longpolling_port"] == "8072"
         assert "Longpolling_Port" not in options
@@ -3394,7 +3566,7 @@ class TestProductionEnvironmentVariables(TestCreateFromEnvironment):
         self, settings, team
     ):
         original = _seed_prod_record(team, env_vars={"MODE": "live"})
-        old_container = MagicMock()
+        old_container = _production_container(settings, team)
         client = MagicMock()
         client.containers.get.return_value = old_container
         with _PatchAll(_patch_reconfigure_stack(client)):

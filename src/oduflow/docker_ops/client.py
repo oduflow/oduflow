@@ -32,13 +32,14 @@ _CGROUP_ID_RE = re.compile(r"\b([0-9a-f]{64})\b")
 
 def container_log_config(settings: Settings) -> dict[str, Any]:
     """Docker requires string log options. Disposable helpers have smaller limits."""
-    return {
-        "type": "json-file",
-        "config": {
-            "max-size": f"{settings.docker_log_max_size_mb}m",
-            "max-file": str(settings.docker_log_max_files),
-        },
+    options = {
+        "max-size": f"{settings.docker_log_max_size_mb}m",
+        "max-file": str(settings.docker_log_max_files),
     }
+    if settings.docker_log_max_files == 1:
+        # Docker merges daemon defaults and rejects compression without rotation.
+        options["compress"] = "false"
+    return {"type": "json-file", "config": options}
 
 
 class ConflictingContainerIdError(Exception):

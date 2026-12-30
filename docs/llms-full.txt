@@ -1151,8 +1151,8 @@ port_range = [50000, 50100]          # port range for Odoo containers [start, en
 | `[storage].data_dir` | `/srv/oduflow` or `~/.oduflow/data` | Base directory for all data. Team data directories are `team_{ID}` subdirectories inside |
 | `[storage].etc_dir` | directory of the loaded `oduflow.toml` | Config directory: `postgresql.conf`, `postgresql-prod.conf`, `traefik-dynamic/`, `license.key` (the overridable `odoo.conf` lives in each team's data directory, not here). The PostgreSQL and Traefik containers bind-mount files from here, so when Oduflow itself runs in Docker it must be a host path mounted at the same path inside the container (see [Running in Docker](docker.md#the-one-rule-both-directories-must-be-the-same-path-on-the-host)). Must exist and be writable at startup. Locked: existing containers keep mounting the old path, so move the files, edit it in Raw TOML, then recreate `oduflow-db` and Traefik |
 | `[storage].overlay_threshold_mb` | `50` | Template filestore size threshold (MB). Templates smaller than this use a simple copy per environment; larger templates use fuse-overlayfs. The decision is stored in `metadata.json` at template creation time |
-| `[storage].docker_log_max_size_mb` | `100` | Positive integer. Docker rotates each `json-file` log at this size in MB. Oduflow explicitly selects this driver for new Odoo environments and productions, both PostgreSQL containers, Traefik, auxiliary services and team agents, overriding the daemon's default driver. |
-| `[storage].docker_log_max_files` | `5` | Positive integer. Number of log files per container, including the active file. `production_logs` and `get_environment_logs` can only read retained entries. Restart Oduflow after changing either setting. Recreate existing containers to apply the limits. |
+| `[storage].docker_log_max_size_mb` | `100` | Positive integer. Docker rotates each `json-file` log at this size in MB. Oduflow explicitly selects this driver for new Odoo environments and productions, both PostgreSQL containers, Traefik, auxiliary services and team agents, overriding the daemon's driver and both retention limits, even if `daemon.json` sets stricter limits. |
+| `[storage].docker_log_max_files` | `5` | Positive integer. Number of log files per container, including the active file. `production_logs` and `get_environment_logs` can only read retained entries. Setting this to 1 disables compression. See [Applying Docker log limits](admin.md#applying-docker-log-limits) before restarting Oduflow. |
 | `[lifecycle].auto_stop_hours` | `48` | Auto-stop environments after N hours without work (env-scoped MCP calls or dashboard actions). `0` disables. Protected environments are exempt. A team can override it with `[team.X] auto_stop_hours` |
 | `[lifecycle].auto_delete_hours` | `0` | Auto-delete stopped environments N hours after they stopped (manual stops count). Default `0` = **disabled** — auto-delete is opt-in and destructive; set a positive value to enable. Protected environments are exempt; `pull_and_apply` wakes a stopped environment automatically |
 | `[lifecycle].prod_purge_hours` | `0` | Purge the database and workspace kept by `delete_production` N hours after the deletion (tombstoned leftovers only; a re-created production is never purged). Default `0` = **disabled** — leftovers are kept forever; `oduflow cleanup --purge-deleted-productions --force` purges them immediately |
@@ -4217,7 +4217,7 @@ variables `HOST`, `PORT`, `USER`, and `PASSWORD` cannot be overridden.
 
 Every process in the container inherits these variables: the server, the
 deploy's `odoo -u` and the pip installs. For that reason, a new set may not
-contain `HOME`, `PYTHONHOME`, `PYTHONUSERBASE` or `PYTHONNOUSERSITE`. Odoo
+contain `ODOO_RC`, `ODOO_DATA_DIR`, `HOME`, `PYTHONHOME`, `PYTHONUSERBASE` or `PYTHONNOUSERSITE`. Odoo
 keeps its filestore and sessions under `HOME`, and the repositories'
 requirements are installed into the `odoo` user's pip `--user` site.
 Overriding these variables hides the installed packages or moves data out of
@@ -4225,8 +4225,8 @@ the mounted volumes. `PYTHONPATH` may not list a `site-packages` or
 `dist-packages` directory either. Python searches `PYTHONPATH` before the
 standard library, so a backport installed there (such as `dataclasses`)
 shadows the stdlib module and Odoo fails to start. A production that already
-stores such a variable keeps it and still recreates; only setting a new
-variable set is refused.
+stores such a variable can only be recreated if its current data location
+can be verified.
 
 No sanitization happens — the data goes *into* production. One caveat: if
 the source environment was itself created from a production
@@ -4393,6 +4393,22 @@ Two things reconfigure deliberately does **not** do:
 The dashboard offers the same settings on each production card under
 **More → Settings**, together with the *agent copy to dev* gate
 (dashboard-only, see [Copying production data to dev](#copying-production-data-to-dev)).
+
+### Production data location
+
+Oduflow pins `data_dir = /var/lib/odoo/.local/share/Odoo` in the generated
+production configuration. The database's filestore and the sessions directory
+each have a writable bind mount from the production workspace.
+
+Before replacing a container or overwriting its configuration, Oduflow
+checks the ownership labels, installed `/etc/odoo/odoo.conf`, environment
+and actual mounts. An older configuration without `data_dir` relies on
+the Odoo user's home. If verification fails, keep the container and volumes
+intact. Check the running configuration and `docker inspect` mounts. Back up
+the database and matching attachments, then migrate any misplaced filestore
+and sessions to the intended persistent directories during downtime. Verify
+the files and ownership before changing paths or retrying. Changing the
+configuration alone does not move attachments.
 
 ### odoo.conf overrides
 
@@ -13090,7 +13106,7 @@ commented-out line is uncommented in place.
 |---|---|
 | **Live** | Applied the moment you save — slots, quotas, lifecycle hours, team dashboard passwords, WAL thresholds, backup schedule and more |
 | **Restart** | Saved now, used after Oduflow restarts — auth tokens, new teams, hostnames, ports, agent settings, production and backup enablement, extra routes |
-| **Recreate** | Needs a restart, and existing environments, services and productions keep the old value until each is recreated — routing mode, TLS and Docker log rotation |
+| **Recreate** | Restart Oduflow, then recreate affected containers for routing, TLS or log changes. New log limits recreate team agents on startup, interrupting chat and CLI sessions. Environments, productions, services, both PostgreSQL containers and Traefik keep their previous limits until recreated. |
 | **Read-only** | Changing the file alone would break the deployment — the PostgreSQL user, password and image, and the data directory |
 
 The console applies live changes on its own and keeps everything else out of
@@ -13104,6 +13120,38 @@ restart while an operation (a deploy, an environment build) holds a lock.
 Read-only keys need work outside Oduflow first, for example `ALTER ROLE` for
 the database password or moving the data directory. Do that, then change the
 key in **Raw TOML**.
+
+## Applying Docker log limits
+
+Changing either limit under **Storage** overrides the Docker daemon's
+`max-size` and `max-file` for newly created containers. Export any logs you
+need to retain and finish active agent sessions before restarting Oduflow.
+Use `update_environment`, `reconfigure_production` with `recreate=true`, and
+`update_service` for the application containers. Service updates also check
+for a newer image.
+
+A change to log limits alone leaves **Traefik and both PostgreSQL containers**
+in place. To apply the limits to them, schedule downtime and handle one
+container at a time.
+
+1. Verify backups, pause writes and scheduled jobs, and check that no
+   migration, restore or WAL protection is active. Record the current image
+   and mounts with `docker inspect`. Confirm that PostgreSQL uses the expected
+   named data volume (`oduflow-db-data` or `oduflow-prod-db-data`) and that
+   the same PostgreSQL major version and host paths will be used. Only proceed
+   with the production database if production hosting is enabled and there is
+   a registered production. For Traefik, verify HTTP startup in Traefik mode,
+   the dynamic configuration directory and any `oduflow-traefik-acme` volume.
+   Stop here if the data location is uncertain.
+2. Stop the Oduflow server and clients of the affected database. Gracefully
+   stop the selected container (`oduflow-db`, `oduflow-prod-db` or
+   `oduflow-traefik`) and confirm clean shutdown. Remove only that stopped
+   container with `docker rm <container>`. Preserve all volumes and host
+   directories. Avoid `-v`, pruning and system destruction.
+3. Start Oduflow with the same configuration so startup recreates the
+   missing container. Verify the reattached mounts, database readiness, routing and
+   `docker inspect --format '{{json .HostConfig.LogConfig}}' <container>`
+   before resuming clients and writes.
 
 ## Saving safely
 

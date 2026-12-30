@@ -163,7 +163,15 @@ def test_retune_stages_existing_production_odoo_config(tmp_path, monkeypatch, ca
 
     container = MagicMock()
     container.name = "oduflow-1-prod-erp-odoo"
-    container.labels = {settings.team_label: team.team_id}
+    container.labels = {
+        settings.team_label: team.team_id,
+        settings.managed_label: "true",
+        "oduflow.prod": "true",
+        "oduflow.prod_name": "erp",
+    }
+    monkeypatch.setattr(
+        "oduflow.docker_ops.production_ops._check_production_storage", MagicMock()
+    )
     client = MagicMock()
     client.containers.get.return_value = container
     monkeypatch.setattr("oduflow.docker_ops.client.get_client", lambda: client)

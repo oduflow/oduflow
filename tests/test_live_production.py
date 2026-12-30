@@ -347,6 +347,7 @@ def test_reconfigure_replaces_only_the_odoo_volume(production_settings, repo):
             if mount["Destination"] == "/var/lib/odoo"
         )
 
+    _attachment(settings, team, PROD, b"preserve me", write=True)
     previous = client.containers.get(info["odoo_container"])
     old_volume = odoo_volume(previous)
     before = {volume.name for volume in client.volumes.list()}
@@ -364,6 +365,7 @@ def test_reconfigure_replaces_only_the_odoo_volume(production_settings, repo):
     assert log_config["Type"] == "json-file"
     assert log_config["Config"]["max-size"] == "20m"
     assert log_config["Config"]["max-file"] == "3"
+    _attachment(settings, team, PROD, b"preserve me")
 
 
 def test_promotion_copy_and_lifecycle(production_settings, repo):

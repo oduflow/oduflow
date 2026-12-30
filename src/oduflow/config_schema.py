@@ -176,6 +176,12 @@ _PUBLIC_SCHEME_HELP = (
     "terminates TLS in front of a tls = false deployment."
 )
 
+_DOCKER_LOG_NOTE = (
+    "Restarting Oduflow recreates team agents and interrupts chat and CLI sessions. "
+    "Recreate environments, productions, services, both PostgreSQL containers "
+    "and Traefik separately to apply these limits."
+)
+
 GROUPS: tuple[Group, ...] = (
     Group(
         id="tunnel",
@@ -479,7 +485,7 @@ GROUPS: tuple[Group, ...] = (
                 default=Settings.docker_log_max_size_mb,
                 minimum=1,
                 apply=RECREATE,
-                note="Existing containers keep their log settings until recreated.",
+                note=_DOCKER_LOG_NOTE,
             ),
             Field(
                 "docker_log_max_files",
@@ -489,7 +495,7 @@ GROUPS: tuple[Group, ...] = (
                 default=Settings.docker_log_max_files,
                 minimum=1,
                 apply=RECREATE,
-                note="Existing containers keep their log settings until recreated.",
+                note=_DOCKER_LOG_NOTE,
             ),
         ),
     ),

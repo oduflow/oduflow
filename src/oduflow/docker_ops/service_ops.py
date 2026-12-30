@@ -1451,8 +1451,19 @@ def update_service(
     # Services created before the implicit ACME mount was introduced are
     # brought forward by an ordinary update, even when the image digest and
     # user-controlled settings are otherwise unchanged.
+    # Inspect also includes options inherited from the Docker daemon. Compare
+    # only the driver and retention limits, so extra options never cause churn.
+    current_log = (container.attrs.get("HostConfig") or {}).get("LogConfig") or {}
+    options = current_log.get("Config") or {}
+    desired_log = container_log_config(settings)
     config_changed = (
-        _needs_traefik_acme_mount(settings, container) or candidate_runtime != runtime
+        _needs_traefik_acme_mount(settings, container)
+        or candidate_runtime != runtime
+        or current_log.get("Type") != desired_log["type"]
+        or any(
+            options.get(key) != desired_log["config"][key]
+            for key in ("max-size", "max-file")
+        )
     )
     runtime = candidate_runtime
     persisted_stack_labels = {
