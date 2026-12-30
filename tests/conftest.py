@@ -10,7 +10,8 @@ from contextlib import closing
 
 import pytest
 
-from oduflow.docker_ops import env_ops, system_ops
+from oduflow import service_database_credentials
+from oduflow.docker_ops import env_ops, service_database_ops, system_ops
 from oduflow.docker_ops.client import get_client
 from oduflow.errors import ExternalCommandError
 from oduflow.naming import get_resource_name
@@ -265,5 +266,10 @@ def live_environment(request, tmp_path):
 
         yield settings, team
     finally:
+        # destroy_system deliberately refuses to discard retained databases.
+        if scenario.get("tool") == "create_service_database":
+            name = scenario["args"]["name"]
+            if service_database_credentials.exists(team, name):
+                service_database_ops.delete_database(settings, team, name)
         _cleanup_test_resources(settings, team)
         atexit.unregister(_cleanup_test_resources)

@@ -4,6 +4,7 @@ import json
 import time
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from starlette.applications import Starlette
@@ -108,4 +109,9 @@ def test_dashboard_sql_and_mcp_share_data(live_environment, tmp_path, monkeypatc
     assert activity.get_all(team)[name]["stopped_by"] == "auto"
     age("stopped_at")
     reaper.sweep(settings, locks)
+    # The activity file is stale, but Docker's FinishedAt is still recent.
+    assert env_ops.list_environments(settings, team)[0]["status"] == "stopped"
+    with patch.object(reaper, "time", wraps=time) as clock:
+        clock.time.return_value = time.time() + settings.auto_delete_hours * 3600 + 60
+        reaper.sweep(settings, locks)
     assert env_ops.list_environments(settings, team) == [] and checkout.is_dir()

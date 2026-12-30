@@ -123,7 +123,7 @@ def local_registry(build_team):
                 with urlopen(f"http://{host}/v2/", timeout=2) as response:
                     assert response.status == 200
                 break
-            except URLError:
+            except (URLError, ConnectionResetError):
                 if time.monotonic() >= deadline:
                     raise
                 time.sleep(0.1)
