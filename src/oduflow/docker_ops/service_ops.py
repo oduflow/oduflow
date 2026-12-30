@@ -15,6 +15,7 @@ from oduflow.docker_ops import service_presets, volume_ops
 from oduflow.docker_ops.build_ops import STAGING_REPOSITORY_PREFIX
 from oduflow.docker_ops.client import (
     container_env,
+    container_log_config,
     docker_error_detail,
     docker_operation_error,
     get_client,
@@ -497,6 +498,7 @@ def create_service(
         "detach": True,
         "labels": labels,
         "restart_policy": {"Name": "unless-stopped"},
+        "log_config": container_log_config(settings),
     }
 
     # stop_timeout is not a containers.run() argument in docker-py; it is

@@ -249,6 +249,7 @@ class TestLazyProvisioning:
 
 class TestProdPgContainer:
     def test_container_config(self, settings):
+        settings = replace(settings, docker_log_max_size_mb=16, docker_log_max_files=2)
         client = _client_without_prod()
         with (
             patch("oduflow.walg.ensure_walg"),
@@ -260,6 +261,10 @@ class TestProdPgContainer:
             system_ops.ensure_prod_infra(client, settings, force=True)
 
         kwargs = client.containers.run.call_args[1]
+        assert kwargs["log_config"] == {
+            "type": "json-file",
+            "config": {"max-size": "16m", "max-file": "2"},
+        }
         assert kwargs["name"] == "oduflow-prod-db"
         volumes = kwargs["volumes"]
         assert volumes[settings.prod_db_volume]["bind"] == ("/var/lib/postgresql/data")

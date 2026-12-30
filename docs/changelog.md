@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Upgrade notes
+
+- **Docker log rotation** — New Odoo, PostgreSQL, Traefik, auxiliary service and team agent containers use Docker's `json-file` driver with up to five 100 MB files each, overriding the daemon's default driver. Set `docker_log_max_size_mb` and `docker_log_max_files` under `[storage]` to adjust retention. After changing these settings, restart Oduflow. Existing containers keep their previous log settings until recreated. Team agents can be recreated automatically on startup. Export older logs first if needed. `production_logs` and `get_environment_logs` can only read retained entries.
+
+### Bug fixes
+
+- **Production storage** — After committing a replacement, `reconfigure_production` removes the previous container's anonymous volumes. Named volumes, bind mounts and orphaned volumes from earlier versions are left untouched.
+
 ## v1.100.0
 
 ### Upgrade notes

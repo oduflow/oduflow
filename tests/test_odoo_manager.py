@@ -17,6 +17,7 @@ import pytest
 import docker
 from oduflow import agent_uids, po_tools
 from oduflow.docker_ops import env_ops, odoo_ops, system_ops
+from oduflow.docker_ops.client import container_log_config
 from oduflow.env_credentials import MissingCredentialsError
 from oduflow.errors import (
     ConflictError,
@@ -793,6 +794,7 @@ class TestCreateEnvironment:
             else mock_docker_client.containers.run
         )
         run = serving.call_args.kwargs
+        assert run["log_config"] == container_log_config(settings)
         if mode == "traefik":
             assert run["labels"]["traefik.enable"] == "true"
             assert result["url"] == "https://feature-payments.localhost"
@@ -2901,6 +2903,7 @@ class TestUpdateEnvironment:
                 settings, team, "main", pull_image=False, install_dependencies=False
             )
         run = mock_docker_client.containers.create.call_args.kwargs
+        assert run["log_config"] == container_log_config(settings)
         assert run["ports"] == {"8069/tcp": ("127.0.0.1", 50000)}
         assert result["local_url"] == "http://127.0.0.1:50000"
         assert result["url"] == "https://main.dev.example.com"
@@ -6697,6 +6700,7 @@ class TestAgentContainer:
         # Team-wide: no per-env branch label.
         assert s.branch_label not in kwargs["labels"]
         assert kwargs["extra_hosts"] == {"host.docker.internal": "host-gateway"}
+        assert kwargs["log_config"] == container_log_config(s)
         assert kwargs["shm_size"] == "1g"
         # A real PID 1 reaps ended sessions and killed environments' processes.
         assert kwargs["init"] is True

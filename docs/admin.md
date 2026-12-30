@@ -70,7 +70,7 @@ commented-out line is uncommented in place.
 |---|---|
 | **Live** | Applied the moment you save — slots, quotas, lifecycle hours, team dashboard passwords, WAL thresholds, backup schedule and more |
 | **Restart** | Saved now, used after Oduflow restarts — auth tokens, new teams, hostnames, ports, agent settings, production and backup enablement, extra routes |
-| **Recreate** | Needs a restart, and existing environments, services and productions keep the old value until each is recreated — routing mode and TLS |
+| **Recreate** | Needs a restart, and existing environments, services and productions keep the old value until each is recreated — routing mode, TLS and Docker log rotation |
 | **Read-only** | Changing the file alone would break the deployment — the PostgreSQL user, password and image, and the data directory |
 
 The console applies live changes on its own and keeps everything else out of

@@ -10,6 +10,7 @@ import pytest
 
 import docker
 from oduflow.docker_ops import service_ops, system_ops
+from oduflow.docker_ops.client import container_log_config
 from oduflow.errors import (
     ConflictError,
     FlowError,
@@ -467,6 +468,7 @@ class TestCreateService:
         assert result["image"] == "redis:7"
 
         run_kwargs = mock_docker_client.containers.run.call_args
+        assert run_kwargs.kwargs["log_config"] == container_log_config(TEST_SETTINGS)
         assert run_kwargs[1]["name"] == "oduflow-1-svc-redis"
         assert run_kwargs[1]["image"] == "sha256:registry"
         assert run_kwargs[1]["labels"]["oduflow.service_image"] == "redis:7"

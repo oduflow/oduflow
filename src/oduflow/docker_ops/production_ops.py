@@ -48,6 +48,7 @@ from oduflow.docker_ops.bounded import execute
 from oduflow.docker_ops.client import (
     chown_recursive,
     container_env,
+    container_log_config,
     get_client,
     get_odoo_uid_gid,
 )
@@ -1667,6 +1668,7 @@ def _run_odoo_container(
         labels=labels,
         volumes=odoo_volumes,
         restart_policy={"Name": "unless-stopped"},
+        log_config=container_log_config(settings),
         # No --dev=xml: production serves with workers>0 and never
         # auto-reloads assets; any change requires at least a restart.
         command=f"odoo -d {prod_db_name(team, name)}",
@@ -2777,7 +2779,7 @@ def reconfigure_production(
             rollback.pop_all()
         if previous is not None:
             try:
-                previous.remove(force=True)
+                previous.remove(force=True, v=True)
             except Exception:
                 logger.exception("Could not remove previous container for %s", name)
     finally:

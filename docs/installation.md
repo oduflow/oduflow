@@ -371,6 +371,8 @@ image = "pgvector/pgvector:0.8.7-pg16-trixie"  # PostgreSQL Docker image (15-17;
 # data_dir = "/srv/oduflow"         # base directory for all data (default: /srv/oduflow or ~/.oduflow/data)
 # etc_dir = "/etc/oduflow"          # config directory (default: the directory of the loaded oduflow.toml)
 overlay_threshold_mb = 50            # template filestore size threshold (MB) — larger uses fuse-overlayfs, smaller uses copy
+docker_log_max_size_mb = 100         # Docker JSON log rotation threshold per file
+docker_log_max_files = 5             # files per container, including the active file
 
 # ── Lifecycle ─────────────────────────────────────────
 [lifecycle]
@@ -496,6 +498,8 @@ port_range = [50000, 50100]          # port range for Odoo containers [start, en
 | `[storage].data_dir` | `/srv/oduflow` or `~/.oduflow/data` | Base directory for all data. Team data directories are `team_{ID}` subdirectories inside |
 | `[storage].etc_dir` | directory of the loaded `oduflow.toml` | Config directory: `postgresql.conf`, `postgresql-prod.conf`, `traefik-dynamic/`, `license.key` (the overridable `odoo.conf` lives in each team's data directory, not here). The PostgreSQL and Traefik containers bind-mount files from here, so when Oduflow itself runs in Docker it must be a host path mounted at the same path inside the container (see [Running in Docker](docker.md#the-one-rule-both-directories-must-be-the-same-path-on-the-host)). Must exist and be writable at startup. Locked: existing containers keep mounting the old path, so move the files, edit it in Raw TOML, then recreate `oduflow-db` and Traefik |
 | `[storage].overlay_threshold_mb` | `50` | Template filestore size threshold (MB). Templates smaller than this use a simple copy per environment; larger templates use fuse-overlayfs. The decision is stored in `metadata.json` at template creation time |
+| `[storage].docker_log_max_size_mb` | `100` | Positive integer. Docker rotates each `json-file` log at this size in MB. Oduflow explicitly selects this driver for new Odoo environments and productions, both PostgreSQL containers, Traefik, auxiliary services and team agents, overriding the daemon's default driver. |
+| `[storage].docker_log_max_files` | `5` | Positive integer. Number of log files per container, including the active file. `production_logs` and `get_environment_logs` can only read retained entries. Restart Oduflow after changing either setting. Recreate existing containers to apply the limits. |
 | `[lifecycle].auto_stop_hours` | `48` | Auto-stop environments after N hours without work (env-scoped MCP calls or dashboard actions). `0` disables. Protected environments are exempt. A team can override it with `[team.X] auto_stop_hours` |
 | `[lifecycle].auto_delete_hours` | `0` | Auto-delete stopped environments N hours after they stopped (manual stops count). Default `0` = **disabled** — auto-delete is opt-in and destructive; set a positive value to enable. Protected environments are exempt; `pull_and_apply` wakes a stopped environment automatically |
 | `[lifecycle].prod_purge_hours` | `0` | Purge the database and workspace kept by `delete_production` N hours after the deletion (tombstoned leftovers only; a re-created production is never purged). Default `0` = **disabled** — leftovers are kept forever; `oduflow cleanup --purge-deleted-productions --force` purges them immediately |

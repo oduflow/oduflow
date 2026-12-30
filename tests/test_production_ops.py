@@ -1776,6 +1776,13 @@ class TestReconfigureProduction:
                 settings, team, "erp", force_recreate=True
             )
         client.containers.run.assert_called_once()
+        client.containers.get.return_value.remove.assert_called_once_with(
+            force=True, v=True
+        )
+        assert client.containers.run.call_args.kwargs["log_config"] == {
+            "type": "json-file",
+            "config": {"max-size": "100m", "max-file": "5"},
+        }
         assert result["rotated_secrets"] == []
         assert any("recreated on request" in note for note in result["notes"])
 

@@ -10,6 +10,7 @@ from docker.models.containers import Container
 import docker
 from docker import DockerClient
 from oduflow.errors import FlowError, PrerequisiteNotMetError
+from oduflow.settings import Settings
 
 logger = logging.getLogger("oduflow")
 
@@ -27,6 +28,17 @@ _MOUNTINFO_ROOT_RE = re.compile(
     r"/containers/([0-9a-f]{64})/(" + "|".join(map(re.escape, _RUNTIME_FILES)) + r")$"
 )
 _CGROUP_ID_RE = re.compile(r"\b([0-9a-f]{64})\b")
+
+
+def container_log_config(settings: Settings) -> dict[str, Any]:
+    """Docker requires string log options. Disposable helpers have smaller limits."""
+    return {
+        "type": "json-file",
+        "config": {
+            "max-size": f"{settings.docker_log_max_size_mb}m",
+            "max-file": str(settings.docker_log_max_files),
+        },
+    }
 
 
 class ConflictingContainerIdError(Exception):

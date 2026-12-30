@@ -334,6 +334,38 @@ print('FILE=' + row.store_fname + ' BYTES=' + row.raw.hex())
     return relative
 
 
+def test_reconfigure_replaces_only_the_odoo_volume(production_settings, repo):
+    settings, team = production_settings
+    system_ops.init_system(settings)
+    info = _create(settings, team, repo)
+    client = get_client()
+
+    def odoo_volume(container):
+        return next(
+            mount["Name"]
+            for mount in container.attrs["Mounts"]
+            if mount["Destination"] == "/var/lib/odoo"
+        )
+
+    previous = client.containers.get(info["odoo_container"])
+    old_volume = odoo_volume(previous)
+    before = {volume.name for volume in client.volumes.list()}
+    assert old_volume in before
+
+    settings = replace(settings, docker_log_max_size_mb=20, docker_log_max_files=3)
+    prod.reconfigure_production(settings, team, NAME, force_recreate=True)
+    current = client.containers.get(info["odoo_container"])
+    new_volume = odoo_volume(current)
+    assert new_volume != old_volume
+    assert {volume.name for volume in client.volumes.list()} == (
+        before - {old_volume}
+    ) | {new_volume}
+    log_config = current.attrs["HostConfig"]["LogConfig"]
+    assert log_config["Type"] == "json-file"
+    assert log_config["Config"]["max-size"] == "20m"
+    assert log_config["Config"]["max-file"] == "3"
+
+
 def test_promotion_copy_and_lifecycle(production_settings, repo):
     settings, team = production_settings
     system_ops.init_system(settings)
