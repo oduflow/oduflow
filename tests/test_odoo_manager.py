@@ -713,6 +713,7 @@ class TestCreateEnvironment:
             self.restrict = restrict
             yield
 
+    @pytest.mark.parametrize("with_deps", [False, True])
     @pytest.mark.parametrize(
         ("mode", "engine", "local"),
         [
@@ -767,7 +768,13 @@ class TestCreateEnvironment:
         mode,
         engine,
         local,
+        with_deps,
+        tmp_path,
+        monkeypatch,
     ):
+        monkeypatch.setattr(env_ops, "get_repo_path", lambda *args: str(tmp_path))
+        if with_deps:
+            (tmp_path / "requirements.txt").write_text("example\n")
         mock_odoo = MagicMock()
         mock_odoo.exec_run.return_value = (0, b"OK")
         mock_odoo.wait.return_value = {"StatusCode": 0}
@@ -787,9 +794,10 @@ class TestCreateEnvironment:
             "odoo:15.0",
         )
 
+        explicit_create = local or not with_deps
         serving = (
             mock_docker_client.containers.create
-            if local
+            if explicit_create
             else mock_docker_client.containers.run
         )
         run = serving.call_args.kwargs
@@ -816,8 +824,16 @@ class TestCreateEnvironment:
         mock_creds.assert_called_once()
         mock_role.assert_called_once()
         creates = mock_docker_client.containers.create.call_args_list
-        assert len(creates) == (2 if local else 1)
-        assert mock_docker_client.containers.run.call_count == (0 if local else 1)
+        assert len(creates) == (2 if explicit_create else 1)
+        assert mock_docker_client.containers.run.call_count == (
+            0 if explicit_create else 1
+        )
+        if explicit_create:
+            mock_odoo.start.assert_called_once_with()
+        if with_deps:
+            mock_odoo.restart.assert_called_once_with()
+        else:
+            mock_odoo.restart.assert_not_called()
         for call in (creates[0], serving.call_args):
             assert call.kwargs["extra_hosts"] == {
                 "host.docker.internal": "host-gateway"
@@ -832,10 +848,8 @@ class TestCreateEnvironment:
         mock_odoo = MagicMock()
         mock_odoo.exec_run.return_value = (0, b"OK")
         mock_odoo.wait.return_value = {"StatusCode": 0}
-        mock_docker_client.containers.run.return_value = mock_odoo
-        mock_docker_client.containers.create.return_value.wait.return_value = {
-            "StatusCode": 0
-        }
+        init = mock_docker_client.containers.create.return_value
+        mock_docker_client.containers.create.side_effect = [init, mock_odoo]
         mock_docker_client.containers.get.side_effect = docker.errors.NotFound("nf")
 
         with ExitStack() as stack:
@@ -881,7 +895,7 @@ class TestCreateEnvironment:
                 "odoo:15.0",
                 **create_kwargs,
             )
-        return mock_docker_client.containers.run.call_args.kwargs["labels"]
+        return mock_docker_client.containers.create.call_args.kwargs["labels"]
 
     @pytest.mark.parametrize("sanitize", [True, False])
     def test_sanitization_is_recorded_without_stack_labels(
@@ -931,6 +945,7 @@ class TestCreateEnvironment:
         assert labels["oduflow.git_base_branch"] == "17.0"
         assert labels["oduflow.template"] == "none"
 
+    @pytest.mark.parametrize("failure", ["copy", "start", "run"])
     @patch("oduflow.docker_ops.env_ops.rollback_port")
     @patch("oduflow.docker_ops.env_ops._cleanup_old_environment")
     @patch(
@@ -981,13 +996,23 @@ class TestCreateEnvironment:
         mock_cleanup,
         mock_restore_port,
         mock_docker_client,
+        failure,
+        tmp_path,
+        monkeypatch,
     ):
-        # Reach the serving containers.run, then fail it (e.g. bad image / port
-        # bind) and assert the partially-created resources are rolled back (#49).
+        monkeypatch.setattr(env_ops, "get_repo_path", lambda *args: str(tmp_path))
         mock_docker_client.containers.get.side_effect = docker.errors.NotFound("nf")
-        mock_docker_client.containers.run.side_effect = RuntimeError("bind failed")
+        container = mock_docker_client.containers.create.return_value
+        error = RuntimeError(f"{failure} failed")
+        if failure == "run":
+            (tmp_path / "requirements.txt").write_text("example\n")
+            mock_docker_client.containers.run.side_effect = error
+        elif failure == "copy":
+            mock_copy_conf.side_effect = error
+        else:
+            container.start.side_effect = error
 
-        with pytest.raises(RuntimeError, match="bind failed"):
+        with pytest.raises(RuntimeError, match=f"{failure} failed"):
             env_ops.create_environment(
                 TEST_SETTINGS,
                 TEST_TEAM,
@@ -997,6 +1022,11 @@ class TestCreateEnvironment:
                 template_name="base",
             )
 
+        if failure != "run":
+            container.remove.assert_called_once_with(force=True, v=True)
+            mock_docker_client.containers.run.assert_not_called()
+        if failure == "copy":
+            container.start.assert_not_called()
         # Rollback: the allocated port is released and the environment teardown
         # runs only on rollback.
         mock_restore_port.assert_called_once_with(
@@ -1007,9 +1037,8 @@ class TestCreateEnvironment:
         assert mock_cleanup.call_count == 1
 
     @staticmethod
-    def _template_create_patches(configure, exec_sql=None):
-        """Patches that carry a template create_environment up to the setup
-        step, which *configure* replaces."""
+    def _template_create_patches(setup_patch, exec_sql=None):
+        """Patches to reach serving setup during a template create_environment."""
         return [
             patch("oduflow.docker_ops.env_ops._db_exists", return_value=False),
             patch("oduflow.docker_ops.env_ops._ensure_system_ready"),
@@ -1041,13 +1070,124 @@ class TestCreateEnvironment:
                 return_value="100:101",
             ),
             patch("oduflow.extra_addons.generate_odoo_conf"),
+            patch("oduflow.docker_ops.env_ops._copy_file_to_container"),
             # What the bundled conf generates for a repo without addons/.
             patch(
                 "oduflow.module_versions.addons_path_from_conf",
                 return_value=["/mnt/extra-addons"],
             ),
-            configure,
+            setup_patch,
         ]
+
+    @pytest.mark.parametrize(
+        "extra_dep", [None, "apt_packages.txt", "requirements.txt"]
+    )
+    @patch("oduflow.sanitizer.sanitize_environment", return_value=["sanitize"])
+    @patch("oduflow.sanitizer.neutralize_environment", return_value=["neutralize"])
+    @patch("oduflow.extra_addons.ensure_shared_checkout")
+    def test_template_ready_before_sanitization(
+        self, checkout, neutralize, sanitize, mock_docker_client, tmp_path, extra_dep
+    ):
+        repo, extra = tmp_path / "repo", tmp_path / "extra"
+        repo.mkdir()
+        (extra / ".oduflow").mkdir(parents=True)
+        if extra_dep:
+            (extra / ".oduflow" / extra_dep).write_text("example\n")
+        checkout.return_value = {"path": str(extra), "revision": "abc"}
+        containers = mock_docker_client.containers
+        containers.get.side_effect = docker.errors.NotFound("nf")
+        containers.list.return_value = []
+        serving = MagicMock()
+        serving.exec_run.return_value = (0, b"OK")
+        containers.create.return_value = containers.run.return_value = serving
+        events = MagicMock()
+        events.attach_mock(serving.start, "start")
+        events.attach_mock(serving.restart, "restart")
+        events.attach_mock(neutralize, "neutralize")
+        events.attach_mock(sanitize, "sanitize")
+        with ExitStack() as stack:
+            wait = patch.object(
+                env_ops,
+                "_wait_for_container_odoo_ready",
+                return_value=env_ops._OdooReadinessResult(True, 1, 1, 120),
+            )
+            for item in self._template_create_patches(
+                wait, exec_sql=lambda *a, **k: "{}"
+            ):
+                stack.enter_context(item)
+            events.attach_mock(env_ops._copy_file_to_container, "copy")
+            events.attach_mock(env_ops._wait_for_container_odoo_ready, "wait")
+            result = env_ops.create_environment(
+                TEST_SETTINGS,
+                TEST_TEAM,
+                "feature",
+                "",
+                "odoo:19.0",
+                template_name="base",
+                local_path=str(repo),
+                extra_addons={"acme": "main"},
+            )
+
+        assert result["database"] == "oduflow_1_feature"
+        assert result["setup_logs"][-2:] == ["neutralize", "sanitize"]
+        if extra_dep:
+            containers.run.assert_called_once()
+            expected = (
+                "apt-get install -y example"
+                if extra_dep == "apt_packages.txt"
+                else "/mnt/extra-addons-acme/.oduflow/requirements.txt"
+            )
+            assert expected in serving.exec_run.call_args.args[0]
+        else:
+            containers.run.assert_not_called()
+            containers.create.assert_called_once()
+        assert [call[0] for call in events.mock_calls] == [
+            "copy",
+            "restart" if extra_dep else "start",
+            "wait",
+            "neutralize",
+            "sanitize",
+        ]
+        events.wait.assert_called_once_with(serving, "oduflow_1_feature")
+        for step in (neutralize, sanitize):
+            step.assert_called_once_with(
+                mock_docker_client, TEST_SETTINGS, TEST_TEAM, "feature"
+            )
+
+    def test_loopback_retry_stages_config_again(self, mock_docker_client):
+        failed, retry = MagicMock(), MagicMock()
+        failed.start.side_effect = docker.errors.APIError("port is already allocated")
+        containers = mock_docker_client.containers
+        containers.create.side_effect = [failed, retry]
+        events = MagicMock()
+        events.attach_mock(failed.start, "bind")
+        events.attach_mock(failed.remove, "remove")
+        events.attach_mock(retry.start, "retry")
+        logs = []
+        with patch.object(env_ops, "_copy_file_to_container", events.copy):
+            container, port = env_ops._run_env_container(
+                mock_docker_client,
+                dataclasses.replace(TEST_SETTINGS, routing_mode="traefik"),
+                50000,
+                {"image": "sha256:odoo"},
+                logs,
+                prestart_conf="odoo.conf",
+            )
+        assert container is retry and port is None
+        assert "Loopback port 50000" in logs[0]
+        first, second = containers.create.call_args_list
+        assert first.kwargs["ports"] == {"8069/tcp": ("127.0.0.1", 50000)}
+        assert "ports" not in second.kwargs
+        assert [call[0] for call in events.mock_calls] == [
+            "copy",
+            "bind",
+            "remove",
+            "copy",
+            "retry",
+        ]
+        assert [call.args[0] for call in events.copy.call_args_list] == [failed, retry]
+        failed.remove.assert_called_once_with(force=True, v=True)
+        retry.remove.assert_not_called()
 
     def test_create_rolls_back_on_required_setup_failure(
         self, mock_docker_client, tmp_path
@@ -1055,7 +1195,7 @@ class TestCreateEnvironment:
         container = MagicMock()
         mock_docker_client.containers.get.side_effect = docker.errors.NotFound("nf")
         mock_docker_client.containers.list.return_value = []
-        mock_docker_client.containers.run.return_value = container
+        mock_docker_client.containers.create.return_value = container
         setup_error = PrerequisiteNotMetError("registry not ready")
 
         # Entered through an ExitStack rather than a parenthesized `with` group:
@@ -1095,7 +1235,6 @@ class TestCreateEnvironment:
     ):
         mock_docker_client.containers.get.side_effect = docker.errors.NotFound("nf")
         mock_docker_client.containers.list.return_value = []
-        mock_docker_client.containers.run.return_value = MagicMock()
         for name, version in (
             ("zipfit_delivery_email_rfq", "18.0.1.18.0"),
             ("unchanged", "18.0.1.0.0"),
@@ -1156,7 +1295,6 @@ class TestCreateEnvironment:
         # the copy lets PUBLIC connect again until it is revoked.
         mock_docker_client.containers.get.side_effect = docker.errors.NotFound("nf")
         mock_docker_client.containers.list.return_value = []
-        mock_docker_client.containers.run.return_value = MagicMock()
         order = []
 
         def exec_sql(client, settings, sql, db="postgres", **kwargs):
@@ -1218,6 +1356,7 @@ class TestCreateEnvironment:
             )
 
         mock_docker_client.containers.run.assert_not_called()
+        mock_docker_client.containers.create.assert_not_called()
 
     @pytest.mark.parametrize(
         "existing,requested",
@@ -1339,12 +1478,14 @@ class TestCreateEnvironment:
         mock_odoo = MagicMock()
         mock_odoo.exec_run.return_value = (0, b"OK")
         mock_odoo.wait.return_value = {"StatusCode": 0}
-        mock_docker_client.containers.run.return_value = mock_odoo
         init_container = mock_docker_client.containers.create.return_value
+        mock_docker_client.containers.create.side_effect = [init_container, mock_odoo]
         init_container.wait.return_value = {"StatusCode": 0}
         events = MagicMock()
         events.attach_mock(mock_copy_conf, "copy")
         events.attach_mock(init_container.start, "start")
+        events.attach_mock(init_container.remove, "remove")
+        events.attach_mock(mock_odoo.start, "serve")
         mock_docker_client.containers.get.side_effect = docker.errors.NotFound("nf")
 
         result = env_ops.create_environment(
@@ -1365,7 +1506,8 @@ class TestCreateEnvironment:
         mock_mount.assert_not_called()
         # Greenfield init runs `-i base` in a SEPARATE isolated container,
         # before the serving container — so the serving PID1 never races it.
-        init_run = mock_docker_client.containers.create.call_args
+        init_run, serving = mock_docker_client.containers.create.call_args_list
+        assert serving.kwargs["command"] == "odoo -d oduflow_1_feature-no-tpl --dev=xml"
         assert "-i base" in init_run.kwargs["command"]
         assert "--stop-after-init" in init_run.kwargs["command"]
         assert init_run.kwargs["extra_hosts"] == {
@@ -1374,14 +1516,21 @@ class TestCreateEnvironment:
         # The init reads the generated conf (repo .oduflow/odoo.conf, demo
         # data settings included), copied in before the container starts.
         conf = "/tmp/flow-test/workspaces/feature-no-tpl/odoo.conf"
-        assert events.mock_calls[:2] == [
+        assert events.mock_calls == [
             mock_call.copy(
                 init_container, conf, "/etc/odoo", archive_name="odoo.conf", mode=0o644
             ),
             mock_call.start(),
+            mock_call.remove(force=True, v=True),
+            mock_call.copy(
+                mock_odoo, conf, "/etc/odoo", archive_name="odoo.conf", mode=0o644
+            ),
+            mock_call.serve(),
         ]
         init_container.remove.assert_called_once_with(force=True, v=True)
-        assert mock_docker_client.containers.run.call_count == 1
+        mock_docker_client.containers.run.assert_not_called()
+        mock_odoo.restart.assert_not_called()
+        assert "oduflow_1_feature-no-tpl" in mock_odoo.exec_run.call_args.args[0][2]
 
     @patch("oduflow.docker_ops.env_ops._rollback_partial_environment")
     @patch(
@@ -1451,6 +1600,7 @@ class TestCreateEnvironment:
         init_container.remove.assert_called_once_with(force=True, v=True)
         # The serving container must never start on the broken database.
         mock_docker_client.containers.run.assert_not_called()
+        mock_docker_client.containers.create.assert_called_once()
 
     @patch(
         "oduflow.extra_addons.generate_odoo_conf",
@@ -1499,8 +1649,8 @@ class TestCreateEnvironment:
         mock_odoo = MagicMock()
         mock_odoo.exec_run.return_value = (0, b"OK")
         mock_odoo.wait.return_value = {"StatusCode": 0}
-        mock_docker_client.containers.run.return_value = mock_odoo
         init_container = mock_docker_client.containers.create.return_value
+        mock_docker_client.containers.create.side_effect = [init_container, mock_odoo]
         init_container.wait.return_value = {"StatusCode": 0}
         mock_docker_client.containers.get.side_effect = docker.errors.NotFound("nf")
 
@@ -1522,7 +1672,7 @@ class TestCreateEnvironment:
         # Result and container label point at the live-mount directory.
         abs_local = os.path.abspath(local_dir)
         assert result["local_path"] == abs_local
-        run_kwargs = mock_docker_client.containers.run.call_args.kwargs
+        run_kwargs = mock_docker_client.containers.create.call_args.kwargs
         assert run_kwargs["labels"]["oduflow.local_path"] == abs_local
         # The local dir is bind-mounted to /mnt/extra-addons.
         assert run_kwargs["volumes"][abs_local]["bind"] == "/mnt/extra-addons"
@@ -2518,8 +2668,8 @@ class TestCreateEnvironmentEnvVars:
 
         mock_odoo = MagicMock()
         mock_odoo.exec_run.return_value = (0, b"OK")
-        mock_docker_client.containers.run.return_value = mock_odoo
         init_container = mock_docker_client.containers.create.return_value
+        mock_docker_client.containers.create.side_effect = [init_container, mock_odoo]
         init_container.wait.return_value = {"StatusCode": 0}
         mock_docker_client.containers.get.side_effect = docker.errors.NotFound("nf")
 
@@ -2533,7 +2683,7 @@ class TestCreateEnvironmentEnvVars:
             env_vars={"FOO": "bar", "BAZ": "qux"},
         )
 
-        run_kwargs = mock_docker_client.containers.run.call_args.kwargs
+        run_kwargs = mock_docker_client.containers.create.call_args.kwargs
         environment = run_kwargs["environment"]
         assert environment["FOO"] == "bar"
         assert environment["BAZ"] == "qux"
@@ -3864,6 +4014,7 @@ class TestProvisioningSetup:
         "oduflow.docker_ops.env_ops._wait_for_container_odoo_ready",
         return_value=env_ops._OdooReadinessResult(True, 1.0, 1, 120),
     )
+    @pytest.mark.parametrize("conf_preloaded", [False, True])
     @patch(
         "oduflow.docker_ops.env_ops._upgrade_template_modules",
         return_value="template-upgrade",
@@ -3886,6 +4037,7 @@ class TestProvisioningSetup:
         mock_wait,
         mock_neutralize,
         mock_sanitize,
+        conf_preloaded,
     ):
         container = MagicMock()
         upgrades = {"zipfit_delivery_email_rfq": ("18.0.1.17.0", "18.0.1.18.0")}
@@ -3910,12 +4062,13 @@ class TestProvisioningSetup:
             None,
             None,
             upgrades,
+            conf_preloaded=conf_preloaded,
         )
 
-        assert [entry[0] for entry in calls.mock_calls] == [
-            # Conf + dependencies are in place before -u imports the modules;
-            # the restart after it drops the serving pre-upgrade registry.
-            "restart",
+        # A preloaded config saves only the initial restart. Both module
+        # changes still require a reload and the strict readiness check.
+        setup = [] if conf_preloaded else ["restart"]
+        assert [entry[0] for entry in calls.mock_calls] == setup + [
             "upgrade",
             "restart",
             "wait",

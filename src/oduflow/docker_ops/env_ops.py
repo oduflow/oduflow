@@ -395,40 +395,62 @@ def _probe_loopback_port(
     return True
 
 
+def _stage_odoo_conf(container: Any, path: str) -> None:
+    """Give the initializer and serving process the same readable config."""
+    _copy_file_to_container(
+        container,
+        path,
+        "/etc/odoo",
+        archive_name="odoo.conf",
+        mode=_CONTAINER_CONF_MODE,
+    )
+
+
 def _run_env_container(
     client: DockerClient,
     settings: Settings,
     port: int | None,
     run_kwargs: dict[str, Any],
     setup_logs: list[str],
+    *,
+    prestart_conf: str | None = None,
 ) -> tuple[Any, int | None]:
-    if port is None:
-        return client.containers.run(**run_kwargs), None
+    """Start Odoo, staging any prestart config again on a loopback retry."""
+    while True:
+        kwargs = run_kwargs.copy()
+        if port is not None:
+            kwargs["ports"] = _odoo_port_binding(settings, port)
+        loopback = port is not None and settings.routing_mode == "traefik"
+        if prestart_conf is None and not loopback:
+            return client.containers.run(**kwargs), port
 
-    ports = _odoo_port_binding(settings, port)
-    if settings.routing_mode != "traefik":
-        return client.containers.run(**run_kwargs, ports=ports), port
+        # Retain the handle so a failed copy or start cannot leave the name
+        # or anonymous volumes behind. Only start can trigger a port retry.
+        container = client.containers.create(**kwargs)
+        started = False
+        try:
+            if prestart_conf is not None:
+                _stage_odoo_conf(container, prestart_conf)
+            try:
+                container.start()
+            except docker.errors.APIError as exc:
+                if not loopback or not _is_port_bind_conflict(exc):
+                    raise
+            else:
+                started = True
+                return container, port
+        finally:
+            if not started:
+                with contextlib.suppress(docker.errors.NotFound):
+                    container.remove(force=True, v=True)
 
-    # Retain the handle to the created container so a failed start cannot
-    # leave its name or anonymous volumes behind.
-    container = client.containers.create(**run_kwargs, ports=ports)
-    try:
-        container.start()
-    except Exception as exc:
-        with contextlib.suppress(docker.errors.NotFound):
-            container.remove(force=True, v=True)
-        if not isinstance(exc, docker.errors.APIError) or not _is_port_bind_conflict(
-            exc
-        ):
-            raise
         warning = (
             f"Loopback port {port} became unavailable during startup. "
             "The environment will use its public Traefik URL only."
         )
         logger.warning(warning)
         setup_logs.append(warning)
-        return client.containers.run(**run_kwargs), None
-    return container, port
+        port = None
 
 
 def _rollback_env_port(
@@ -2258,6 +2280,8 @@ def _configure_serving_environment(
     odoo_conf_to_copy: str | None,
     extra_mount_paths: list[tuple[str, str]] | None = None,
     template_upgrades: dict[str, tuple[str, str]] | None = None,
+    *,
+    conf_preloaded: bool = False,
 ) -> list[str]:
     """Run required post-start setup before the environment is declared ready.
 
@@ -2265,26 +2289,23 @@ def _configure_serving_environment(
     template database (see :func:`_template_module_upgrades`).
     """
     setup_logs: list[str] = []
-    if odoo_conf_to_copy:
+    if odoo_conf_to_copy and not conf_preloaded:
         _copy_file_to_container(container, odoo_conf_to_copy, "/etc/odoo")
 
-    # No restart here: the unconditional one below is the single gated restart
-    # that picks up both the conf and the freshly installed packages.
     dep_paths = [(repo_path, "/mnt/extra-addons")] + list(extra_mount_paths or [])
-    dep_status, _, dep_logs = _install_repo_dependencies(container, dep_paths)
+    dep_status, pip_installed, dep_logs = _install_repo_dependencies(
+        container, dep_paths
+    )
     if dep_status:
         raise ExternalCommandError(
             "install environment dependencies", dep_status, "\n".join(dep_logs)
         )
     setup_logs.extend(dep_logs)
 
-    # Odoo is PID1 and has already booted — with the image's stock conf and
-    # without the repo's pip packages. One restart here picks up both, in the
-    # same order as production's _run_odoo_container. Unconditional on purpose:
-    # restarting only when pip installed something left a repo that ships an
-    # .oduflow/odoo.conf but no requirements.txt serving on the stock
-    # addons_path and worker settings until some later restart.
-    container.restart()
+    # A live checkout can gain dependencies between the preflight and start.
+    # Always reload a late config or package install (including apt alone).
+    if not conf_preloaded or pip_installed or dep_logs:
+        container.restart()
     if template_upgrades:
         # Before the strict gate: until these upgrades add the new columns, the
         # serving registry cannot render /web/login and the gate would only
@@ -2295,7 +2316,7 @@ def _configure_serving_environment(
         # The serving process still holds the pre-upgrade registry.
         container.restart()
     logger.info(
-        "Waiting for serving Odoo after the setup restart",
+        "Waiting for serving Odoo after configuration",
         extra={"env_name": env_name},
     )
     readiness = _wait_for_container_odoo_ready(container, env_db)
@@ -2515,14 +2536,7 @@ def _init_empty_database(
     exit_code: int = -1
     logs = ""
     try:
-        # Copied in before start, the way the serving container gets it.
-        _copy_file_to_container(
-            init_container,
-            odoo_conf_path,
-            "/etc/odoo",
-            archive_name="odoo.conf",
-            mode=_CONTAINER_CONF_MODE,
-        )
+        _stage_odoo_conf(init_container, odoo_conf_path)
         init_container.start()
         result = init_container.wait(timeout=600)
         exit_code = (
@@ -3858,6 +3872,17 @@ def _create_environment_impl(
         )
         setup_logs.append(init_log)
 
+    # A custom config can load modules that need the repo's packages. Keep
+    # the stock boot + install + restart sequence for those checkouts. With
+    # no dependency files we can start directly with the final config.
+    from oduflow.git_analysis import DEP_FILE_PATHS
+
+    has_dependency_files = any(
+        os.path.isfile(os.path.join(root, path))
+        for root in [repo_path, *(host for host, _ in extra_mount_paths)]
+        for path in DEP_FILE_PATHS
+    )
+    prestart_conf = None if has_dependency_files else odoo_conf_to_copy
     reservation = preflight_port
     try:
         if reservation is None:
@@ -3872,7 +3897,12 @@ def _create_environment_impl(
             url = f"{settings.public_scheme_for(team)}://{team.hostname}:{reservation.port}"
         with _claim_env_route(client, settings, team, env_name, hostname):
             container, host_port = _run_env_container(
-                client, settings, reservation.port, run_kwargs, setup_logs
+                client,
+                settings,
+                reservation.port,
+                run_kwargs,
+                setup_logs,
+                prestart_conf=prestart_conf,
             )
         if host_port is None:
             _rollback_env_port(team, env_name, reservation)
@@ -3891,6 +3921,7 @@ def _create_environment_impl(
                 odoo_conf_to_copy,
                 extra_mount_paths,
                 template_upgrades,
+                conf_preloaded=prestart_conf is not None,
             )
         )
     except BaseException:
