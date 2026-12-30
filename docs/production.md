@@ -355,18 +355,18 @@ or `{}` to inherit none. `reconfigure_production(env_vars={...})` replaces the
 stored set; omitting it preserves the existing variables. The managed database
 variables `HOST`, `PORT`, `USER`, and `PASSWORD` cannot be overridden.
 
-Every process in the container inherits these variables: the server, the
-deploy's `odoo -u` and the pip installs. For that reason, a new set may not
-contain `ODOO_RC`, `ODOO_DATA_DIR`, `HOME`, `PYTHONHOME`, `PYTHONUSERBASE` or `PYTHONNOUSERSITE`. Odoo
-keeps its filestore and sessions under `HOME`, and the repositories'
-requirements are installed into the `odoo` user's pip `--user` site.
+The server, the deploy's `odoo -u` and pip all inherit these variables.
+Oduflow checks the complete set on every replacement, including a restore
+from the registry. Omit `ODOO_RC`, `ODOO_DATA_DIR`, `HOME`, `PYTHONHOME`,
+`PYTHONUSERBASE` and `PYTHONNOUSERSITE`. Odoo stores data under the default
+home directory and installs dependencies in the `odoo` user's pip `--user` site.
 Overriding these variables hides the installed packages or moves data out of
 the mounted volumes. `PYTHONPATH` may not list a `site-packages` or
 `dist-packages` directory either. Python searches `PYTHONPATH` before the
 standard library, so a backport installed there (such as `dataclasses`)
-shadows the stdlib module and Odoo fails to start. A production that already
-stores such a variable can only be recreated if its current data location
-can be verified.
+shadows the stdlib module and Odoo fails to start. If a legacy record contains
+a forbidden variable, supply a complete corrected set when recreating the
+container.
 
 No sanitization happens — the data goes *into* production. One caveat: if
 the source environment was itself created from a production
@@ -543,12 +543,33 @@ each have a writable bind mount from the production workspace.
 Before replacing a container or overwriting its configuration, Oduflow
 checks the ownership labels, installed `/etc/odoo/odoo.conf`, environment
 and actual mounts. An older configuration without `data_dir` relies on
-the Odoo user's home. If verification fails, keep the container and volumes
-intact. Check the running configuration and `docker inspect` mounts. Back up
-the database and matching attachments, then migrate any misplaced filestore
-and sessions to the intended persistent directories during downtime. Verify
-the files and ownership before changing paths or retrying. Changing the
-configuration alone does not move attachments.
+the Odoo user's home. A staged config can differ from the one in memory
+after `retune-postgres --apply`. Oduflow also checks the container's writable
+layer and scans its volumes read-only for data outside the workspace binds.
+An unverifiable layout blocks replacement. Code rollback and an ordinary
+restart can still use the same owned container and installed config. Check
+the installed config before restarting if you have staged changes. Routing
+changes may remain pending.
+
+Use scheduled downtime to finish a legacy migration.
+
+1. Record the container ID, volume names and mounts with `docker inspect`.
+   Confirm the active data location, including any previous `data_dir`.
+   Pause writes and stop the verified Odoo container. Keep its volumes.
+2. Back up the database, matching attachments and sessions, including any
+   files inside the container. Migrate misplaced files to the production
+   workspace's `filestore` and `sessions` directories. Verify the backup,
+   file contents, ownership and permissions before proceeding. A change to
+   the config alone cannot move attachments.
+3. Only after verification, remove the stopped container with
+   `docker rm <verified-container-id>` **without `-v`**. This preserves the
+   volumes but discards the container's writable layer. Keep the production
+   record, database and workspace intact.
+4. Run `reconfigure_production` for the same name to restore from its record.
+   Pass the complete corrected `env_vars` set without legacy overrides such
+   as `HOME`, `ODOO_RC` or `ODOO_DATA_DIR`. Use `{}` only to clear all user
+   variables. Verify health and open existing attachments before resuming
+   writes. Retain the old volumes and backup for recovery.
 
 ### odoo.conf overrides
 

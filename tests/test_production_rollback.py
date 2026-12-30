@@ -74,7 +74,12 @@ def prod_repo(team, tmp_path):
 
 def _container():
     container = MagicMock()
-    container.labels = {"oduflow.team": "1", "oduflow.prod": "true"}
+    container.labels = {
+        "oduflow.team": "1",
+        "oduflow.prod": "true",
+        "oduflow.managed": "true",
+        "oduflow.prod_name": "erp",
+    }
     container.status = "running"
     return container
 
@@ -94,7 +99,7 @@ def _run_update(settings, team, pull_result, healthy_sequence, container):
         patch.object(production_ops, "_require_container", return_value=container),
         patch("oduflow.docker_ops.env_ops.pull_environment", return_value=pull_result),
         patch.object(production_ops, "wait_production_healthy", health),
-        patch.object(production_ops, "reapply_prod_odoo_conf", return_value=True),
+        patch.object(production_ops, "_apply_checked_conf", return_value=True),
         patch.object(production_ops, "production_logs", side_effect=container_logs),
     ):
         result = production_ops.update_production(settings, team, "erp", trigger="test")
@@ -311,7 +316,7 @@ class TestUpdateRollback:
             patch.object(production_ops, "_require_container", return_value=container),
             patch("oduflow.docker_ops.env_ops.pull_environment", fake_pull),
             patch.object(production_ops, "wait_production_healthy", side_effect=[True]),
-            patch.object(production_ops, "reapply_prod_odoo_conf", return_value=True),
+            patch.object(production_ops, "_apply_checked_conf", return_value=True),
         ):
             result = production_ops.update_production(settings, team, "erp")
 
@@ -415,7 +420,7 @@ class TestFailureDiagnostics:
                 side_effect=RuntimeError("preflight query failed"),
             ),
             patch.object(production_ops, "wait_production_healthy", return_value=True),
-            patch.object(production_ops, "reapply_prod_odoo_conf", return_value=True),
+            patch.object(production_ops, "_apply_checked_conf", return_value=True),
         ):
             with pytest.raises(RuntimeError, match="preflight query failed"):
                 production_ops.update_production(settings, team, "erp")
@@ -619,17 +624,80 @@ class TestOutputTail:
 
 
 class TestManualRollback:
-    def test_rollback_to_explicit_commit(self, settings, team, prod_repo):
+    @pytest.mark.parametrize("automatic", [True, False])
+    def test_legacy_rollback_restarts_with_installed_conf(
+        self, settings, team, prod_repo, automatic
+    ):
+        from tests.test_production_ops import _conf_archive, _production_container
+
+        repo_path, old_head, new_head = prod_repo
+        container = _production_container(settings, team)
+        container.status = "running"
+        container.get_archive.return_value = _conf_archive(
+            "[options]\ndata_dir = /var/lib/odoo"
+        )
+        with (
+            patch.object(production_ops, "get_client"),
+            patch.object(production_ops, "_require_container", return_value=container),
+            patch.object(
+                production_ops,
+                "wait_production_healthy",
+                side_effect=[False, True] if automatic else [True],
+            ),
+            patch(
+                "oduflow.docker_ops.env_ops.pull_environment",
+                return_value={
+                    "action": "restart",
+                    "exit_code": 0,
+                    "changed_files": ["a.py"],
+                },
+            ),
+        ):
+            if automatic:
+                result = production_ops.update_production(settings, team, "erp")
+                assert result["action"] == "rolled_back"
+                assert rev_parse(repo_path) == new_head
+            else:
+                result = production_ops.rollback_production(
+                    settings, team, "erp", old_head
+                )
+                assert result["healthy"]
+                assert rev_parse(repo_path) == old_head
+        assert production_ops.read_deploys(team, "erp")[-1]["status"] == (
+            "rolled_back" if automatic else "success"
+        )
+        container.restart.assert_called_once()
+        container.put_archive.assert_not_called()
+
+    def test_foreign_container_blocks_reset(self, settings, team, prod_repo):
         repo_path, old_head, new_head = prod_repo
         container = _container()
+        container.labels.pop("oduflow.managed")
+        with (
+            patch.object(production_ops, "get_client"),
+            patch.object(production_ops, "_require_container", return_value=container),
+            pytest.raises(production_ops.ConflictError),
+        ):
+            production_ops.rollback_production(settings, team, "erp", old_head)
+        assert rev_parse(repo_path) == new_head
+        container.restart.assert_not_called()
+
+    def test_rollback_to_explicit_commit(self, settings, team, prod_repo):
+        from tests.test_production_ops import _production_container
+
+        repo_path, old_head, new_head = prod_repo
+        container = _production_container(settings, team)
         client = MagicMock()
         with (
             patch.object(production_ops, "get_client", return_value=client),
             patch.object(production_ops, "_require_container", return_value=container),
             patch.object(production_ops, "wait_production_healthy", return_value=True),
-            patch.object(production_ops, "reapply_prod_odoo_conf", return_value=True),
+            patch.object(
+                production_ops, "_apply_checked_conf", return_value=True
+            ) as apply,
         ):
             result = production_ops.rollback_production(settings, team, "erp", old_head)
+        apply.assert_called_once()
         assert result["healthy"] is True
         assert rev_parse(repo_path) == old_head
         deploys = production_ops.read_deploys(team, "erp")
@@ -717,7 +785,7 @@ class TestProductionDatabaseRouting:
             patch.object(
                 production_ops, "wait_production_healthy", return_value=healthy
             ),
-            patch.object(production_ops, "reapply_prod_odoo_conf", return_value=True),
+            patch.object(production_ops, "_apply_checked_conf", return_value=True),
         ):
             result = production_ops.update_production(
                 settings, team, "erp", upgrade=["oduflow"]

@@ -6,6 +6,7 @@
 
 - **Docker log rotation** — New long-running containers use `json-file` with up to five 100 MB files each. These values override the daemon's driver **and** `max-size` and `max-file`, even if `daemon.json` has stricter limits. To keep lower limits, set `docker_log_max_size_mb` and `docker_log_max_files` under `[storage]` before upgrading. With one file, compression is disabled.
 - **Plan the restart** — Upgrading or changing these settings recreates team agents on startup, interrupting chat and CLI sessions. Existing Odoo containers, services, both PostgreSQL containers and Traefik retain their settings until recreated. Follow [Applying Docker log limits](admin.md#applying-docker-log-limits). Export older logs first if needed. `production_logs` and `get_environment_logs` can only read retained entries.
+- **Service volumes** — Check anonymous volumes before calling `update_service`. A logging-only update skips replacement with a warning if it would discard a volume. Image and settings changes can still remove anonymous volumes. [Migrate their data first](services.md).
 - **Production attachments** — Oduflow now pins `data_dir` and refuses to replace a production when ownership or persistent storage cannot be verified. [Review legacy data locations](production.md#production-data-location) before recreating.
 
 ### Bug fixes

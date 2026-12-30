@@ -5471,8 +5471,10 @@ def update_service(
     """
     Update a managed auxiliary service container. Pulls the latest image and
     optionally changes any setting (env vars, image, port, hostname, host_mode,
-    volumes, privileged, net_admin, routes, command). The container is recreated when the image or
-    any setting changes; settings that are not overridden are preserved. This is
+    volumes, privileged, net_admin, routes, command). The container is recreated
+    when the image or any setting changes, including Docker log limits. If only
+    logging changed and a volume would be lost, the update returns a warning
+    and keeps the container. Settings you omit are preserved. This is
     the preferred way to change a service — you do not need to delete and
     recreate it manually. A protected service cannot be updated until an
     administrator unprotects it in the dashboard.
@@ -5527,6 +5529,8 @@ def update_service(
         runtime_override=runtime,
     )
 
+    if result.get("warning"):
+        return f"WARNING: {result['warning']}"
     if result.get("image_updated"):
         status = "Image updated (new image pulled, container recreated)"
     elif result.get("config_updated"):
@@ -6607,7 +6611,8 @@ def stop_production(name: str, ctx: Context | None = None) -> str:
 def restart_production(name: str, ctx: Context | None = None) -> str:
     """
     Restart a production's Odoo container (brief downtime). A container whose
-    Traefik routing is outdated is recreated instead.
+    Traefik routing is outdated is recreated when safe. If storage or
+    environment checks fail, restart in place and warn about stale routing.
 
     Args:
         name: The production name.
@@ -6620,9 +6625,10 @@ def restart_production(name: str, ctx: Context | None = None) -> str:
             f"Production '{name}' recreated ({result['odoo_container']}) to "
             "apply its current Traefik routing."
         )
-    return f"Production '{name}' restarted ({result['odoo_container']})." + (
-        _still_unhealthy_note(settings, result)
-    )
+    message = f"Production '{name}' restarted ({result['odoo_container']})."
+    if result.get("warning"):
+        message += f" WARNING: {result['warning']}"
+    return message + _still_unhealthy_note(settings, result)
 
 
 @mcp.tool()
@@ -7847,7 +7853,19 @@ def _run_retune_postgres(
             shutil.copy2(path, backup)
         print(f"Backup: {backup}")
 
-    client = get_client() if changed_odoo else None
+    # Verify the entire plan before the first backup or write, including
+    # PostgreSQL. Stage by container ID so a name change cannot redirect it.
+    odoo_containers: list[Any | None] = []
+    if changed_odoo:
+        client = get_client()
+        try:
+            odoo_containers = [
+                production_ops.preflight_prod_odoo_conf(client, settings, team, name)
+                for team, name, *_ in changed_odoo
+            ]
+        except FlowError as exc:
+            print(f"Refusing to apply production resource plan: {exc}")
+            return False
     for _profile, path, candidate, container, existing, _status in changed:
         path.parent.mkdir(parents=True, exist_ok=True)
         if existing is not None:
@@ -7857,23 +7875,22 @@ def _run_retune_postgres(
         print(f"Updated: {path}")
         pg_restart.append(container)
 
-    for team, name, path, candidate, existing in changed_odoo:
-        assert client is not None
+    for (team, name, path, candidate, existing), target in zip(
+        changed_odoo, odoo_containers, strict=True
+    ):
         path.parent.mkdir(parents=True, exist_ok=True)
         if existing is not None:
             _backup(path, private=True)
 
         atomic_write_private_text(str(path), candidate)
         print(f"Updated: {path}")
-        staged_container = production_ops.stage_prod_odoo_conf(
-            client, settings, team, name, str(path)
-        )
-        if staged_container is None:
+        if target is None:
             print(
                 f"No container for production {team.team_id}/{name}; "
                 "updated its generated config on disk only."
             )
         else:
+            staged_container = production_ops.stage_prod_odoo_conf(target, str(path))
             print(f"Staged in container: {staged_container}")
             odoo_restart.append(staged_container)
 

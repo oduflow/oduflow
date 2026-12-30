@@ -8619,7 +8619,9 @@ async function confirmUpdateService() {
     if (data.ok) {
       var res = data.result || {};
       var digest = (res.new_digest || '').substring(0, 19);
-      if (res.image_updated) {
+      if (res.warning) {
+        showToast(res.warning, true);
+      } else if (res.image_updated) {
         showToast('Service "' + name + '" updated — new image pulled (' + digest + ')');
       } else if (res.config_updated) {
         showToast('Service "' + name + '" re-created with the new configuration');
@@ -11833,7 +11835,9 @@ async function prodAction(name, action) {
   // Start/restart re-check a production flagged unhealthy; one that still
   // fails the check keeps the flag, so it is not reported as a success.
   if (data.healthy === false) {
-    showToast('Production "' + name + '": ' + action + ' done, but it is still unhealthy (health check timed out). Check its logs.', true);
+    showToast('Production "' + name + '": ' + action + ' done, but it is still unhealthy (health check timed out). Check its logs.' + (data.warning ? ' ' + data.warning : ''), true);
+  } else if (data.warning) {
+    showToast(data.warning, true);
   } else {
     showToast('Production "' + name + '": ' + action);
   }

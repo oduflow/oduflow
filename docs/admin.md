@@ -92,7 +92,11 @@ Changing either limit under **Storage** overrides the Docker daemon's
 need to retain and finish active agent sessions before restarting Oduflow.
 Use `update_environment`, `reconfigure_production` with `recreate=true`, and
 `update_service` for the application containers. Service updates also check
-for a newer image.
+for a newer image. Inspect service mounts first. When logging is the only
+change, Oduflow skips replacement and warns if the service has anonymous
+volumes. A new image or other configuration changes can still cause those
+volumes to be deleted. Back up the data and migrate it to configured
+volumes before running the update.
 
 A change to log limits alone leaves **Traefik and both PostgreSQL containers**
 in place. To apply the limits to them, schedule downtime and handle one

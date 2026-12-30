@@ -1475,6 +1475,42 @@ class TestUpdateService:
         ] == container_log_config(TEST_SETTINGS)
         container.remove.assert_called_once_with(v=True)
 
+    def test_log_drift_preserves_anonymous_service_volume(
+        self, mock_docker_client, caplog
+    ):
+        container = self._make_container(
+            ["redis:7"],
+            _service_labels(),
+            {
+                "Config": {"Env": []},
+                "HostConfig": {"LogConfig": {}},
+                "Mounts": [
+                    {"Type": "volume", "Name": "a" * 64, "Destination": "/data"}
+                ],
+            },
+        )
+        mock_docker_client.images.pull.return_value.id = container.image.id
+        mock_docker_client.containers.get.return_value = container
+        preset = {
+            "name": "redis",
+            "image": "redis:7",
+            "port": 6379,
+            "hostname": "",
+            "env_vars": {},
+        }
+        with patch.object(
+            service_ops.service_presets, "get_preset", return_value=preset
+        ):
+            result = service_ops.update_service(TEST_SETTINGS, TEST_TEAM, "redis")
+        assert not result["config_updated"]
+        assert (
+            "anonymous volumes" in result["warning"]
+            and result["warning"] in caplog.text
+        )
+        container.stop.assert_not_called()
+        container.remove.assert_not_called()
+        mock_docker_client.containers.run.assert_not_called()
+
     def test_pull_failure_keeps_existing_container(self, mock_docker_client):
         container = self._make_container(
             image_tags=["redis:7"],

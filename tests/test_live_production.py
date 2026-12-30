@@ -38,7 +38,7 @@ from oduflow import (
 from oduflow.docker_ops import env_ops, odoo_ops, system_ops
 from oduflow.docker_ops import production_ops as prod
 from oduflow.docker_ops.client import get_client
-from oduflow.errors import ExternalCommandError
+from oduflow.errors import ExternalCommandError, PrerequisiteNotMetError
 from oduflow.locking import LockManager
 from oduflow.naming import get_db_name, prod_env_name
 from oduflow.settings import BackupSettings
@@ -352,6 +352,18 @@ def test_reconfigure_replaces_only_the_odoo_volume(production_settings, repo):
     old_volume = odoo_volume(previous)
     before = {volume.name for volume in client.volumes.list()}
     assert old_volume in before
+
+    # A previous retune could have staged the current config while an old
+    # process still wrote to the image volume. Leave that volume attached.
+    legacy = f"/var/lib/odoo/filestore/{prod.prod_db_name(team, NAME)}/live-proof"
+    assert previous.exec_run(["mkdir", "-p", os.path.dirname(legacy)]).exit_code == 0
+    assert previous.exec_run(["touch", legacy]).exit_code == 0
+    with pytest.raises(PrerequisiteNotMetError, match="outside the workspace"):
+        prod.reconfigure_production(settings, team, NAME, force_recreate=True)
+    previous.reload()
+    assert previous.status == "running"
+    assert {volume.name for volume in client.volumes.list()} == before
+    assert previous.exec_run(["rm", legacy]).exit_code == 0
 
     settings = replace(settings, docker_log_max_size_mb=20, docker_log_max_files=3)
     prod.reconfigure_production(settings, team, NAME, force_recreate=True)

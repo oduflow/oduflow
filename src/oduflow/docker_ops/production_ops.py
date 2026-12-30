@@ -51,6 +51,7 @@ from oduflow.docker_ops.client import (
     container_log_config,
     get_client,
     get_odoo_uid_gid,
+    run_for_output,
 )
 from oduflow.docker_ops.image_policy import inspected_image_id, resolve_image
 from oduflow.docker_ops.stats import default_env_limits
@@ -166,6 +167,7 @@ _SERVER_MODE_LABEL = "oduflow.server_mode"
 _HTTP_PORT = "8069"
 _GEVENT_PORT = "8072"
 _PROD_DATA_DIR = "/var/lib/odoo/.local/share/Odoo"
+_PROD_CONFIG = "/etc/odoo/odoo.conf"
 # Odoo 16+ bus websocket and the <=15 longpolling endpoint. Both are routed
 # regardless of version: the one a version lacks 404s on either port.
 _BUS_PATH_RULE = "PathPrefix(`/websocket`) || PathPrefix(`/longpolling`)"
@@ -487,20 +489,24 @@ def _check_production_owner(
         )
 
 
+def _installed_text(container: Any, path: str) -> str:
+    with _container_archive_stream(container, path) as archive:
+        member = archive.next()
+        if not member or not member.isfile() or member.size > 1024 * 1024:
+            raise ValueError("Invalid container file")
+        data: bytes = archive.extractfile(member).read()
+        return data.decode()
+
+
 def _installed_data_dir(container: Any) -> str:
     """Read the installed config, including on stopped containers. The host
     copy and the registry can already describe a different configuration.
     """
-    path = "/etc/odoo/odoo.conf"
     env = container_env(container)
-    if env.get("ODOO_RC") != path or "ODOO_DATA_DIR" in env:
+    if env.get("ODOO_RC") != _PROD_CONFIG or "ODOO_DATA_DIR" in env:
         raise ValueError("Unexpected Odoo configuration environment")
-    with _container_archive_stream(container, path) as archive:
-        member = archive.next()
-        if not member or not member.isfile() or member.size > 1024 * 1024:
-            raise ValueError("Invalid production config file")
-        parser = configparser.RawConfigParser()
-        parser.read_string(archive.extractfile(member).read().decode())
+    parser = configparser.RawConfigParser()
+    parser.read_string(_installed_text(container, _PROD_CONFIG))
     options = parser["options"]
     if "data_dir" in options:
         return options["data_dir"]
@@ -511,12 +517,18 @@ def _installed_data_dir(container: Any) -> str:
         raise ValueError("Unexpected XDG data directory")
     home = env.get("HOME")
     if home is None:
-        status, output = execute(
-            container, ["sh", "-c", 'printf %s "$HOME"'], seconds=10, limit=4096
-        )
-        if status:
+        # Docker resolves the image user even when HOME isn't in Config.Env.
+        # Reading passwd also works for an exited or crash-looping container.
+        user = container.attrs["Config"]["User"].split(":", 1)[0]
+        field = 2 if user.isdecimal() else 0
+        homes = [
+            fields[5]
+            for line in _installed_text(container, "/etc/passwd").splitlines()
+            if len(fields := line.split(":")) == 7 and fields[field] == user
+        ]
+        if len(homes) != 1 or not homes[0].startswith("/"):
             raise ValueError("Cannot determine Odoo home")
-        home = output.decode()
+        home = homes[0]
     return f"{home}/.local/share/Odoo"
 
 
@@ -526,6 +538,57 @@ def _production_data_binds(team: TeamSettings, name: str) -> dict[str, str]:
         odoo_filestore_path(prod_db_name(team, name)): prod_filestore_dir(team, name),
         f"{_PROD_DATA_DIR}/sessions": os.path.join(_workspace(team, name), "sessions"),
     }
+
+
+def _has_unbound_data(container: Any) -> bool:
+    """Inspect the writable layer and the underlying volumes, without the
+    workspace binds masking old files. retune may have staged a new config
+    while Odoo still writes to a previous, possibly custom, data_dir.
+    """
+    for change in container.diff() or []:
+        if change["Kind"] != 2 and "filestore" in PurePosixPath(change["Path"]).parts:
+            return True
+
+    # Use the installed image and read-only mounts, also for stopped Odoo.
+    # Don't stream caches or attachment contents through the Docker socket.
+    mounts: list[docker.types.Mount] = []
+    for mount in container.attrs["Mounts"]:
+        if mount["Type"] == "volume":
+            if not mount.get("Name"):
+                raise ValueError("Unidentified volume")
+            mounts.append(
+                docker.types.Mount(
+                    target=f"/scan/{len(mounts)}{mount['Destination']}",
+                    source=mount["Name"],
+                    type="volume",
+                    read_only=True,
+                    no_copy=True,
+                )
+            )
+    if not mounts:
+        return False
+    # Require an explicit result. Missing helper output cannot prove safety.
+    probe = r"""
+        found=$(find /scan ! -type d \( -name filestore -o -name sessions \
+            -o -path '*/filestore/*' -o -path '*/sessions/*' \) -print -quit)
+        if [ -n "$found" ]; then echo data; else echo empty; fi
+    """
+    output = run_for_output(
+        container.client,
+        container.attrs["Image"],
+        [probe],
+        entrypoint=["/bin/sh", "-ec"],
+        mounts=mounts,
+        network_disabled=True,
+        read_only=True,
+        user="0",
+        cap_drop=["ALL"],
+        cap_add=["DAC_OVERRIDE"],
+        security_opt=["no-new-privileges"],
+    )
+    if output.strip() not in (b"empty", b"data"):
+        raise ValueError("Missing storage inspection result")
+    return output.strip() == b"data"
 
 
 def _check_production_storage(container: Any, team: TeamSettings, name: str) -> None:
@@ -546,7 +609,7 @@ def _check_production_storage(container: Any, team: TeamSettings, name: str) -> 
     except Exception:
         # Config parser errors may include a line containing credentials.
         raise unsafe("Check /etc/odoo/odoo.conf, ODOO_RC and HOME.") from None
-    if data_dir != _PROD_DATA_DIR:
+    if os.path.normpath(data_dir) != _PROD_DATA_DIR:
         raise unsafe(f"Expected data_dir = {_PROD_DATA_DIR}. Check odoo.conf and HOME.")
 
     mounts = container.attrs.get("Mounts") or []
@@ -555,19 +618,26 @@ def _check_production_storage(container: Any, team: TeamSettings, name: str) -> 
         matches = [
             mount
             for mount in mounts
-            if mount.get("Destination") == target
-            or str(mount.get("Destination")).startswith(target + "/")
+            if os.path.normpath(mount.get("Destination", "")) == target
+            or os.path.normpath(mount.get("Destination", "")).startswith(target + "/")
         ]
         if len(matches) != 1:
             raise unsafe(f"Missing or overlapping mounts at {target}.")
         mount = matches[0]
         if (
-            mount.get("Destination") != target
+            os.path.normpath(mount.get("Destination", "")) != target
             or mount.get("Type") != "bind"
-            or mount.get("Source") != source
+            or os.path.normpath(mount.get("Source", "")) != os.path.normpath(source)
             or mount.get("RW") is not True
         ):
             raise unsafe(f"Expected a writable workspace bind at {target}.")
+
+    try:
+        misplaced = _has_unbound_data(container)
+    except Exception:
+        raise unsafe("Cannot inspect the old filestore and volumes.") from None
+    if misplaced:
+        raise unsafe("Found data outside the workspace filestore or sessions binds.")
 
 
 def _container_env_refs(container: Any) -> dict[str, str]:
@@ -724,18 +794,18 @@ def _build_prod_odoo_conf(
     return generated
 
 
-def stage_prod_odoo_conf(
-    client: DockerClient,
-    settings: Settings,
-    team: TeamSettings,
-    name: str,
-    generated_path: str,
-) -> str | None:
-    """Copy a generated config into an existing production without restarting."""
+def preflight_prod_odoo_conf(
+    client: DockerClient, settings: Settings, team: TeamSettings, name: str
+) -> Any | None:
+    """Verify every target before changing registry intent or staging files."""
     container = _get_container(client, settings, team, name, require_ownership=True)
-    if container is None:
-        return None
-    _check_production_storage(container, team, name)
+    if container is not None:
+        _check_production_storage(container, team, name)
+    return container
+
+
+def stage_prod_odoo_conf(container: Any, generated_path: str) -> str:
+    """Copy the config into the same container verified during preflight."""
     _copy_file_to_container(
         container, generated_path, "/etc/odoo", mode=_CONTAINER_CONF_MODE
     )
@@ -751,12 +821,18 @@ def reapply_prod_odoo_conf(
     delegates here based on the ``oduflow.prod`` label). Always returns
     True: the bundled odoo-prod.conf guarantees a base conf exists.
     """
-    from oduflow.extra_addons import resolve_extra_addons_path
-
     # Overwriting an unsafe legacy config would hide the original data root
     # from the next reconfigure, even before the container restarts.
     _check_production_owner(container, settings, team, name)
     _check_production_storage(container, team, name)
+    return _apply_checked_conf(settings, team, name, container)
+
+
+def _apply_checked_conf(
+    settings: Settings, team: TeamSettings, name: str, container: Any
+) -> bool:
+    from oduflow.extra_addons import resolve_extra_addons_path
+
     env_name = prod_env_name(name)
     repo_path = get_repo_path(env_name, team.workspaces_dir)
     extra_addons_json = (container.labels or {}).get("oduflow.extra_addons", "")
@@ -1416,9 +1492,7 @@ _LAYOUT_ENV_VARS = (
 def _check_new_production_env_vars(env_vars: dict[str, str]) -> None:
     """Refuse variables that break the container's Python/data layout.
 
-    Applied to variables being set (create, the variables a reconfigure adds
-    or changes). Legacy values are subject to the separate storage check
-    before a container is replaced.
+    Validate the full candidate, including values inherited from the registry.
     """
     layout = [key for key in _LAYOUT_ENV_VARS if key in env_vars]
     if layout:
@@ -1436,12 +1510,34 @@ def _check_new_production_env_vars(env_vars: dict[str, str]) -> None:
     ]
     if site_dirs:
         raise ValueError(
-            "PYTHONPATH must not list a site-packages directory ("
-            + ", ".join(site_dirs)
-            + "): Python searches PYTHONPATH before the standard library, so a "
+            "PYTHONPATH must not list a site-packages directory. "
+            "Python searches PYTHONPATH before the standard library, so a "
             "backport installed there (such as dataclasses) shadows the "
             "stdlib module and Odoo fails to start. The pip --user site is "
             "already on sys.path."
+        )
+
+
+def _resolve_candidate_env(
+    team: TeamSettings, env_vars: dict[str, str]
+) -> dict[str, str]:
+    # Validate stored settings as well as secret-backed PYTHONPATH. Never
+    # include resolved values in validation errors.
+    _check_new_production_env_vars(env_vars)
+    resolved = secret_store.resolve_env_secrets(team, env_vars) or {}
+    if resolved != env_vars:
+        _check_new_production_env_vars(resolved)
+    return resolved
+
+
+def _check_image_data_env(image: Any) -> None:
+    # Docker merges image defaults with our environment. An image-level
+    # ODOO_DATA_DIR takes precedence even over a pinned configuration.
+    env = container_env(image)
+    if "ODOO_DATA_DIR" in env or env.get("ODOO_RC", _PROD_CONFIG) != _PROD_CONFIG:
+        raise PrerequisiteNotMetError(
+            "Production image overrides ODOO_DATA_DIR or ODOO_RC. "
+            "Use an image that reads the managed /etc/odoo/odoo.conf."
         )
 
 
@@ -1696,12 +1792,13 @@ def _container_spec(
             "container is not created with the cluster superuser's credentials."
         )
     odoo_env = {
+        "ODOO_RC": _PROD_CONFIG,
         "HOST": settings.prod_db_container,
         "USER": env_creds["pg_user"],
         "PASSWORD": env_creds["pg_password"],
     }
     user_env = _production_env_vars(record.get("env_vars"))
-    odoo_env.update(secret_store.resolve_env_secrets(team, user_env) or {})
+    odoo_env.update(_resolve_candidate_env(team, user_env))
     odoo_volumes: dict[str, dict[str, str]] = {
         repo_path: {"bind": "/mnt/extra-addons", "mode": "rw"}
     }
@@ -1911,9 +2008,8 @@ def create_production(
     workspace = _workspace(team, name)
 
     env_vars = _production_env_vars(env_vars)
-    _check_new_production_env_vars(env_vars)
     # Fail before creating resources or interrupting the source environment.
-    secret_store.resolve_env_secrets(team, env_vars)
+    _resolve_candidate_env(team, env_vars)
 
     # Bring up (or verify) the production tier before touching anything else.
     ensure_prod_infra(client, settings, force=True)
@@ -1999,6 +2095,7 @@ def create_production(
         # would pick the wrong addon series.
         image_cleanup.note_image_requested(odoo_image)
         image_id = resolve_image(client, odoo_image, team)
+        _check_image_data_env(client.images.get(image_id))
 
         from oduflow import production_mcp
 
@@ -2376,14 +2473,12 @@ def set_production_odoo_conf(
             "restarted": False,
             "message": "Overrides unchanged; the container was left alone.",
         }
+    container = preflight_prod_odoo_conf(get_client(), settings, team, name)
     production_registry.update_production(team, name, {"odoo_conf": conf})
-
-    client = get_client()
-    container = _get_container(client, settings, team, name)
     applied = False
     restarted = False
     if container is not None:
-        reapply_prod_odoo_conf(settings, team, name, container)
+        _apply_checked_conf(settings, team, name, container)
         applied = True
         if restart and container.status == "running":
             from oduflow.wal_monitor import assert_writable
@@ -2553,11 +2648,7 @@ def reconfigure_production(
         env_vars = _production_env_vars(env_vars)
         stored_env = record.get("env_vars") or {}
         if env_vars != stored_env:
-            # Only the variables this call adds or changes: a layout variable
-            # stored before the check existed must not block unrelated edits.
-            _check_new_production_env_vars(
-                {k: v for k, v in env_vars.items() if stored_env.get(k) != v}
-            )
+            _check_new_production_env_vars(env_vars)
             updates["env_vars"] = env_vars
     server_mode = resolve_server_mode(server_mode, None)
     if server_mode is not None and server_mode != server_mode_of(record):
@@ -2581,10 +2672,10 @@ def reconfigure_production(
     # container runs with reveal it; recreating applies the new value.
     secret_drift: list[str] = []
     rotated_secrets: list[str] = []
+    effective_env = _production_env_vars(
+        updates.get("env_vars", record.get("env_vars"))
+    )
     if container is not None:
-        effective_env = _production_env_vars(
-            updates.get("env_vars", record.get("env_vars"))
-        )
         secret_drift = secret_store.drifted_secret_keys(
             team, effective_env, container_env(container)
         )
@@ -2647,15 +2738,13 @@ def reconfigure_production(
             "message": "No settings changed; the container was left alone.",
         }
 
+    _resolve_candidate_env(team, effective_env)
     if container is not None:
         _check_production_storage(container, team, name)
     if settings.backup is not None:
         ensure_prod_infra(client, settings, force=True)
 
     # Resolve before changing registry intent, the checkout or the live container.
-    secret_store.resolve_env_secrets(
-        team, _production_env_vars(updates.get("env_vars", record.get("env_vars")))
-    )
     if "odoo_image" in updates:
         require_postgres_for_odoo(
             client,
@@ -2675,6 +2764,7 @@ def reconfigure_production(
     image_cleanup.note_image_requested(odoo_image_new)
     if "odoo_image" in updates or container is None:
         image_id = resolve_image(client, odoo_image_new, team)
+        _check_image_data_env(client.images.get(image_id))
     else:
         # Keep the exact image already serving this production, even offline.
         image_id = inspected_image_id(container.image)
@@ -2756,6 +2846,9 @@ def reconfigure_production(
                 previous.stop(timeout=30)
                 if was_running:
                     rollback.callback(undo, previous.start)
+                # Close the window for writes between preflight and stop.
+                # A refusal here still restarts the previous container.
+                _check_production_storage(previous, team, name)
                 previous.rename(container_name + "-previous-" + os.path.basename(stage))
                 rollback.callback(undo, previous.rename, container_name)
             if reclone:
@@ -3317,6 +3410,21 @@ def stop_production(
     return {"name": name, "odoo_container": container.name, "status": "stopped"}
 
 
+def _can_reapply_conf(
+    settings: Settings, team: TeamSettings, name: str, container: Any
+) -> bool:
+    """A code rollback can restart the original container without rewriting
+    its config. Ownership conflicts must always abort before changing code.
+    """
+    _check_production_owner(container, settings, team, name)
+    try:
+        _check_production_storage(container, team, name)
+    except PrerequisiteNotMetError as exc:
+        logger.warning("Keeping the installed production config: %s", exc)
+        return False
+    return True
+
+
 def restart_production(
     settings: Settings, team: TeamSettings, name: str
 ) -> dict[str, Any]:
@@ -3330,28 +3438,43 @@ def restart_production(
     if settings.backup is not None:
         ensure_prod_infra(client, settings, force=True)
     container = _require_container(client, settings, team, name)
+    _check_production_owner(container, settings, team, name)
+    warning = ""
     if _has_routing_drift(settings, team, name, container):
-        # Labels are immutable: a restart would keep the outdated routing.
-        # Recreating costs the same downtime the restart would.
-        check_traefik_for_mcp(settings, "restart_production")
-        reconfigure_production(settings, team, name)
-        logger.info(
-            "Production recreated instead of restarted (routing drift)",
-            extra={"env_name": prod_env_name(name)},
-        )
-        return {
-            "name": name,
-            "odoo_container": _odoo_container_name(settings, team, name),
-            "status": "running",
-            "recreated": True,
-        }
-    from oduflow.wal_monitor import assert_writable
-
+        try:
+            _resolve_candidate_env(team, _production_env_vars(record.get("env_vars")))
+            _check_production_storage(container, team, name)
+        except (PrerequisiteNotMetError, ValueError) as exc:
+            warning = f"Routing remains outdated. Restarting the existing container with its installed config. {exc}"
+            logger.warning("%s", warning)
+        else:
+            return _restart_with_new_routing(settings, team, name)
     assert_writable(settings)
     container.restart()
     logger.info("Production restarted", extra={"env_name": prod_env_name(name)})
     result = {"name": name, "odoo_container": container.name, "status": "running"}
+    if warning:
+        result["warning"] = warning
     return _rejudge_unhealthy(client, settings, team, name, record, result)
+
+
+def _restart_with_new_routing(
+    settings: Settings, team: TeamSettings, name: str
+) -> dict[str, Any]:
+    # Labels are immutable: a restart would keep the outdated routing.
+    # Recreating costs the same downtime the restart would.
+    check_traefik_for_mcp(settings, "restart_production")
+    reconfigure_production(settings, team, name)
+    logger.info(
+        "Production recreated instead of restarted (routing drift)",
+        extra={"env_name": prod_env_name(name)},
+    )
+    return {
+        "name": name,
+        "odoo_container": _odoo_container_name(settings, team, name),
+        "status": "running",
+        "recreated": True,
+    }
 
 
 def _has_routing_drift(
@@ -3707,6 +3830,7 @@ def _update_production(
             mcp_routing_refusal("update_production", routing_problems, settings)
         )
 
+    rewrite_conf = _can_reapply_conf(settings, team, name, container)
     ts_start = _now_iso()
     old_head = rev_parse(repo_path)
     old_worktrees = _worktree_heads(team, name)
@@ -3874,7 +3998,8 @@ def _update_production(
         rollback_error = ""
         try:
             _reset_code(repo_path, old_head, old_worktrees)
-            reapply_prod_odoo_conf(settings, team, name, container)
+            if rewrite_conf:
+                _apply_checked_conf(settings, team, name, container)
             from oduflow.wal_monitor import assert_writable
 
             assert_writable(settings)
@@ -4039,6 +4164,7 @@ def rollback_production(
         "to_commit": target,
         "action": "rollback",
     }
+    rewrite_conf = _can_reapply_conf(settings, team, name, container)
     try:
         _reset_code(repo_path, target, matched_worktrees or {})
     except FlowError as exc:
@@ -4054,7 +4180,8 @@ def rollback_production(
             " Extra-addon worktrees were left at their current HEAD (no "
             "recorded worktree state for this commit)."
         )
-    reapply_prod_odoo_conf(settings, team, name, container)
+    if rewrite_conf:
+        _apply_checked_conf(settings, team, name, container)
     from oduflow.wal_monitor import assert_writable
 
     assert_writable(settings)

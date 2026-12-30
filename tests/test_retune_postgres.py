@@ -169,13 +169,23 @@ def test_retune_stages_existing_production_odoo_config(tmp_path, monkeypatch, ca
         "oduflow.prod": "true",
         "oduflow.prod_name": "erp",
     }
-    monkeypatch.setattr(
-        "oduflow.docker_ops.production_ops._check_production_storage", MagicMock()
-    )
     client = MagicMock()
     client.containers.get.return_value = container
     monkeypatch.setattr("oduflow.docker_ops.client.get_client", lambda: client)
 
+    from oduflow.errors import PrerequisiteNotMetError
+
+    check = MagicMock(side_effect=PrerequisiteNotMetError("unsafe storage"))
+    monkeypatch.setattr(
+        "oduflow.docker_ops.production_ops._check_production_storage", check
+    )
+    before = {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
+    assert server._run_retune_postgres(settings, apply=True) is False
+    assert {
+        path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()
+    } == before
+    container.put_archive.assert_not_called()
+    check.side_effect = None
     assert server._run_retune_postgres(settings, apply=True) is True
 
     parser = configparser.RawConfigParser()

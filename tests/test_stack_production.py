@@ -659,22 +659,20 @@ def test_changed_env_with_layout_var_refuses_stack_update(setup):
     assert record["env_vars"] == {"MODE": "production"}
 
 
-def test_stored_layout_var_does_not_block_stack_update(setup):
-    # Recorded before the check existed: re-applying the same env with another
-    # change reaches the container instead of being refused.
+def test_stored_layout_var_blocks_unsafe_stack_replacement(setup):
     settings, team, manifest, _ = setup
-    manifest.spec.production.env = {"PYTHONUSERBASE": "/opt/pyuser"}
+    manifest.spec.production.env = {"HOME": "/srv/odoo"}
     register(setup, owned=True)
     manifest.spec.production.server_mode = "gevent"
     with (
-        patch("oduflow.stack_production.production_ops.get_client"),
+        patch("oduflow.stack_production.production_ops.get_client") as client,
         patch(
-            "oduflow.stack_production.production_ops._get_container",
-            side_effect=_ReachedContainer,
+            "oduflow.stack_production.production_ops._get_container", return_value=None
         ),
+        pytest.raises(ValueError, match="Cannot set HOME"),
     ):
-        with pytest.raises(_ReachedContainer):
-            apply_stack(*setup)
+        apply_stack(*setup)
+    client.return_value.containers.run.assert_not_called()
 
 
 @pytest.mark.parametrize("target_kind", ["production", "environment"])

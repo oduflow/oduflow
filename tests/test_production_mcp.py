@@ -438,6 +438,15 @@ def test_successful_sync_restores_odoo_access(configured, monkeypatch):
         team, "erp", {"mcp": {"status": "sync_failed"}}
     )
     container = MagicMock(status="running")
+    container.labels = {
+        "oduflow.team": "1",
+        "oduflow.prod": "true",
+        "oduflow.managed": "true",
+        "oduflow.prod_name": "erp",
+    }
+    monkeypatch.setattr(
+        "oduflow.docker_ops.production_ops._check_production_storage", MagicMock()
+    )
     monkeypatch.setattr("oduflow.docker_ops.client.get_client", lambda: None)
     monkeypatch.setattr(
         "oduflow.docker_ops.production_ops._get_container", lambda *a: container
@@ -674,6 +683,15 @@ def test_unversioned_image_is_asked_for_its_odoo_version(configured, monkeypatch
 def _synced_container(monkeypatch, manifest):
     """A running container with the managed mount; *manifest* is what it sees."""
     container = MagicMock(status="running")
+    container.labels = {
+        "oduflow.team": "1",
+        "oduflow.prod": "true",
+        "oduflow.managed": "true",
+        "oduflow.prod_name": "erp",
+    }
+    monkeypatch.setattr(
+        "oduflow.docker_ops.production_ops._check_production_storage", MagicMock()
+    )
     container.attrs = {"Mounts": [{"Destination": connector.MOUNT + "/odumcp"}]}
     container.exec_run.return_value = (
         (0, repr(manifest).encode()) if manifest is not None else (1, b"")
@@ -1020,6 +1038,22 @@ def test_sync_refuses_the_recreate_and_retries_after_repair(
     container.exec_run.return_value = (0, repr({"version": "18.0.1.4.0"}).encode())
     connector.synchronize(settings, team, "erp")
     reconfigure.assert_called_once_with(settings, team, "erp", force_recreate=True)
+
+
+def test_storage_preflight_precedes_refresh(configured, monkeypatch):
+    settings, team = configured
+    _managed_checkout(team, "19.0.1.4.2")
+    _, reconfigure = _synced_container(monkeypatch, {"version": "19.0.1.4.2"})
+    prepare = MagicMock()
+    monkeypatch.setattr(connector, "prepare_addon", prepare)
+    monkeypatch.setattr(
+        "oduflow.docker_ops.production_ops._check_production_storage",
+        MagicMock(side_effect=PrerequisiteNotMetError("unsafe storage")),
+    )
+    with pytest.raises(PrerequisiteNotMetError, match="unsafe storage"):
+        connector.synchronize(settings, team, "erp", refresh=True)
+    prepare.assert_not_called()
+    reconfigure.assert_not_called()
 
 
 def test_sync_refresh_is_refused_before_the_checkout_is_replaced(

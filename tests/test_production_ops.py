@@ -1177,14 +1177,13 @@ class TestSetProductionOdooConf:
 
     def test_running_container_gets_conf_and_restart(self, settings, team):
         production_registry.create_production(team, "erp", {})
-        container = MagicMock()
+        container = _production_container(settings, team)
         container.status = "running"
-        container.labels = {settings.team_label: "1"}
         client = MagicMock()
         client.containers.get.return_value = container
         with (
             patch.object(production_ops, "get_client", return_value=client),
-            patch.object(production_ops, "reapply_prod_odoo_conf") as reapply,
+            patch.object(production_ops, "_apply_checked_conf") as reapply,
         ):
             result = production_ops.set_production_odoo_conf(
                 settings, team, "erp", set_options={"workers": "3"}
@@ -1452,7 +1451,7 @@ def _production_container(settings, team):
             "Cmd": ["odoo", "-d", db],
         },
         "Mounts": [
-            {"Type": "volume", "Destination": "/var/lib/odoo"},
+            {"Type": "volume", "Name": "anonymous", "Destination": "/var/lib/odoo"},
             *[
                 {
                     "Type": "bind",
@@ -1467,6 +1466,12 @@ def _production_container(settings, team):
             ],
         ],
     }
+    container.attrs["Image"] = "sha256:123"
+    container.diff.return_value = []
+    container.client.containers.create.return_value.wait.return_value = {
+        "StatusCode": 0
+    }
+    container.client.containers.create.return_value.logs.return_value = b"empty"
     container.get_archive.return_value = _conf_archive("[options]\n")
     return container
 
@@ -1601,12 +1606,89 @@ class TestReconfigureProduction:
         production_ops._check_production_storage(old, team, "erp")
         old.exec_run.assert_not_called()
 
-    def test_runtime_home_when_docker_omits_home(self, settings, team):
+    @pytest.mark.parametrize("user", ["odoo", "101:102"])
+    def test_stopped_container_home_and_normalized_binds(self, settings, team, user):
         old = _production_container(settings, team)
+        old.status = "exited"
         old.attrs["Config"]["Env"].pop()
-        old.exec_run.return_value = (0, b"/var/lib/odoo")
+        old.attrs["Config"]["User"] = user
+        old.attrs["Mounts"][1]["Source"] += "//."
+        files = {
+            "/etc/odoo/odoo.conf": "[options]\n",
+            "/etc/passwd": "odoo:x:101:102::/var/lib//odoo:/bin/sh\n",
+        }
+        old.get_archive.side_effect = lambda path: _conf_archive(files[path])
         production_ops._check_production_storage(old, team, "erp")
-        old.exec_run.assert_called_once()
+        old.exec_run.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "problem", ["volume", "inspection failed", "missing output", "layer"]
+    )
+    def test_staged_config_cannot_hide_previous_filestore(
+        self, settings, team, problem
+    ):
+        _seed_prod_record(team)
+        client = self._client_with_container(settings, team)
+        old = client.containers.get.return_value
+        helper = old.client.containers.create.return_value
+        if problem == "layer":
+            old.diff.return_value = [{"Path": "/srv/filestore/db/aa/file", "Kind": 1}]
+        elif problem == "volume":
+            helper.logs.return_value = b"data"
+        elif problem == "missing output":
+            helper.logs.return_value = b""
+        else:
+            helper.wait.return_value = {"StatusCode": 1}
+        with (
+            _PatchAll(_patch_reconfigure_stack(client)),
+            pytest.raises(PrerequisiteNotMetError, match="filestore"),
+        ):
+            production_ops.reconfigure_production(
+                settings, team, "erp", force_recreate=True
+            )
+        old.stop.assert_not_called()
+        old.remove.assert_not_called()
+        if problem != "layer":
+            mount = old.client.containers.create.call_args.kwargs["mounts"][0]
+            assert mount["ReadOnly"] and mount["Source"] == "anonymous"
+
+    def test_late_write_restores_old_container(self, settings, team):
+        _seed_prod_record(team)
+        client = self._client_with_container(settings, team)
+        old = client.containers.get.return_value
+        old.status = "running"
+        with (
+            _PatchAll(_patch_reconfigure_stack(client)),
+            patch.object(
+                production_ops, "_has_unbound_data", side_effect=[False, True]
+            ),
+            pytest.raises(PrerequisiteNotMetError, match="filestore"),
+        ):
+            production_ops.reconfigure_production(
+                settings, team, "erp", force_recreate=True
+            )
+        old.start.assert_called_once()
+        old.remove.assert_not_called()
+        client.containers.run.assert_not_called()
+
+    def test_unsafe_conf_keeps_registry_retryable(self, settings, team):
+        _seed_prod_record(team)
+        client = self._client_with_container(settings, team)
+        old = client.containers.get.return_value
+        old.get_archive.return_value = _conf_archive(
+            "[options]\ndata_dir = /var/lib/odoo"
+        )
+        with _PatchAll(_patch_reconfigure_stack(client)) as mocks:
+            with pytest.raises(PrerequisiteNotMetError, match="data_dir"):
+                production_ops.set_production_odoo_conf(
+                    settings, team, "erp", set_options={"workers": "2"}
+                )
+            assert not production_registry.get_production(team, "erp").get("odoo_conf")
+            old.get_archive.return_value = _conf_archive("[options]\n")
+            assert production_ops.set_production_odoo_conf(
+                settings, team, "erp", set_options={"workers": "2"}
+            )["applied"]
+            mocks["_copy_file_to_container"].assert_called_once()
 
     def test_image_error_keeps_record_and_running_container(self, settings, team):
         _seed_prod_record(team)
@@ -2484,36 +2566,60 @@ class TestLayoutEnvVars:
         client.containers.run.assert_not_called()
         assert not production_registry.get_production(team, "erp").get("env_vars")
 
-    def test_a_stored_layout_variable_still_recreates(self, settings, team):
-        # Recorded before the check existed: an unrelated change, or the same
-        # set passed again, must not be refused.
-        _seed_prod_record(team, env_vars={"PYTHONUSERBASE": "/opt/pyuser"})
+    @pytest.mark.parametrize("key", ["HOME", "ODOO_RC", "ODOO_DATA_DIR"])
+    @pytest.mark.parametrize("missing", [True, False])
+    def test_candidate_checks_stored_layout_before_repair(
+        self, settings, team, key, missing
+    ):
+        _seed_prod_record(team, env_vars={key: "/var/lib/odoo"})
         client = TestReconfigureProduction()._client_with_container(settings, team)
+        if missing:
+            client.containers.get.side_effect = docker.errors.NotFound("missing")
         with _PatchAll(_patch_reconfigure_stack(client)):
-            result = production_ops.reconfigure_production(
-                settings,
-                team,
-                "erp",
-                domain="new.example.com",
-                env_vars={"PYTHONUSERBASE": "/opt/pyuser"},
+            with pytest.raises(ValueError, match=key):
+                production_ops.reconfigure_production(
+                    settings, team, "erp", force_recreate=True
+                )
+            client.containers.run.assert_not_called()
+            client.containers.get.return_value.stop.assert_not_called()
+            production_ops.reconfigure_production(
+                settings, team, "erp", env_vars={"MODE": "new"}
             )
-        assert result["changed"] == ["domain"]
-        spec = client.containers.run.call_args.kwargs
-        assert spec["environment"]["PYTHONUSERBASE"] == "/opt/pyuser"
+        env = client.containers.run.call_args.kwargs["environment"]
+        assert env["ODOO_RC"] == "/etc/odoo/odoo.conf"
+        assert "HOME" not in env and "ODOO_DATA_DIR" not in env
 
-    def test_a_stored_layout_variable_does_not_block_other_edits(self, settings, team):
-        # Legacy record with HOME: editing an unrelated variable must work
-        # without dropping HOME from the set.
-        _seed_prod_record(team, env_vars={"HOME": "/srv/odoo", "MODE": "x"})
+    def test_restore_refuses_image_data_override(self, settings, team):
+        _seed_prod_record(team)
+        client = MagicMock()
+        client.containers.get.side_effect = docker.errors.NotFound("missing")
+        client.images.get.return_value.attrs = {
+            "Config": {"Env": ["ODOO_DATA_DIR=/tmp"]}
+        }
+        with (
+            _PatchAll(_patch_reconfigure_stack(client)),
+            pytest.raises(PrerequisiteNotMetError, match="ODOO_DATA_DIR"),
+        ):
+            production_ops.reconfigure_production(settings, team, "erp")
+        client.containers.run.assert_not_called()
+
+    def test_resolved_pythonpath_checked_before_stop(self, settings, team):
+        _seed_prod_record(team)
         client = TestReconfigureProduction()._client_with_container(settings, team)
-        with _PatchAll(_patch_reconfigure_stack(client)):
-            result = production_ops.reconfigure_production(
-                settings, team, "erp", env_vars={"HOME": "/srv/odoo", "MODE": "y"}
+        with (
+            _PatchAll(_patch_reconfigure_stack(client)),
+            patch.object(
+                production_ops.secret_store,
+                "resolve_env_secrets",
+                return_value={"PYTHONPATH": "/private/site-packages"},
+            ),
+            pytest.raises(ValueError, match="PYTHONPATH") as exc,
+        ):
+            production_ops.reconfigure_production(
+                settings, team, "erp", env_vars={"PYTHONPATH": "secret:path"}
             )
-        assert result["changed"] == ["env_vars"]
-        spec = client.containers.run.call_args.kwargs
-        assert spec["environment"]["MODE"] == "y"
-        assert spec["environment"]["HOME"] == "/srv/odoo"
+        assert "private" not in str(exc.value)
+        client.containers.get.return_value.stop.assert_not_called()
 
     def test_changing_a_stored_layout_variable_is_refused(self, settings, team):
         _seed_prod_record(team, env_vars={"HOME": "/srv/odoo"})
@@ -2824,8 +2930,8 @@ class TestServerMode:
 
     def test_restart_recreates_container_with_outdated_routing(self, settings, team):
         _seed_prod_record(team)
-        old = MagicMock()
-        old.labels = {f"{self.ROUTER}.rule": "Host(`erp.example.com`)"}
+        old = _production_container(settings, team)
+        old.labels[f"{self.ROUTER}.rule"] = "Host(`erp.example.com`)"
         with (
             patch.object(production_ops, "get_client"),
             patch.object(production_ops, "_require_container", return_value=old),
@@ -2838,11 +2944,32 @@ class TestServerMode:
         old.restart.assert_not_called()
         assert result["recreated"] is True
 
+    def test_legacy_restart_keeps_config_and_warns_about_drift(self, settings, team):
+        _seed_prod_record(team)
+        old = _production_container(settings, team)
+        old.get_archive.return_value = _conf_archive(
+            "[options]\ndata_dir = /var/lib/odoo"
+        )
+        with (
+            patch.object(production_ops, "get_client") as client,
+            patch.object(production_ops, "reconfigure_production") as recreate,
+        ):
+            client.return_value.containers.get.return_value = old
+            result = production_ops.restart_production(settings, team, "erp")
+            assert "Routing remains outdated" in result["warning"]
+            old.labels.pop(settings.managed_label)
+            with pytest.raises(production_ops.ConflictError):
+                production_ops.restart_production(settings, team, "erp")
+        recreate.assert_not_called()
+        old.restart.assert_called_once()
+        old.put_archive.assert_not_called()
+
     def test_restart_keeps_restarting_current_container(self, settings, team):
         _seed_prod_record(team)
         record = production_registry.get_production(team, "erp")
-        current = MagicMock()
+        current = _production_container(settings, team)
         current.labels = {
+            **current.labels,
             "oduflow.server_mode": "workers",
             **production_ops.prod_routing_labels(settings, team, "erp", record),
         }
@@ -2865,8 +2992,9 @@ class TestServerMode:
         _seed_prod_record(team)
         production_registry.update_production(team, "erp", {"unhealthy": True})
         record = production_registry.get_production(team, "erp")
-        current = MagicMock()
+        current = _production_container(settings, team)
         current.labels = {
+            **current.labels,
             "oduflow.server_mode": "workers",
             **production_ops.prod_routing_labels(settings, team, "erp", record),
         }
@@ -2948,8 +3076,9 @@ class TestServerMode:
         _seed_prod_record(team)
         production_registry.update_production(team, "erp", {"unhealthy": True})
         record = production_registry.get_production(team, "erp")
-        current = MagicMock()
+        current = _production_container(settings, team)
         current.labels = {
+            **current.labels,
             "oduflow.server_mode": "workers",
             **production_ops.prod_routing_labels(settings, team, "erp", record),
         }
@@ -2988,8 +3117,9 @@ class TestServerMode:
     def test_deploy_leaves_current_routing_alone(self, settings, team):
         _seed_prod_record(team)
         record = production_registry.get_production(team, "erp")
-        current = MagicMock()
+        current = _production_container(settings, team)
         current.labels = {
+            **current.labels,
             "oduflow.server_mode": "workers",
             **production_ops.prod_routing_labels(settings, team, "erp", record),
         }
@@ -3713,7 +3843,12 @@ class TestDeployCompletesOdumcpTakeover:
         from oduflow.production_mcp import MOUNT
 
         container = MagicMock(status="running")
-        container.labels = {"oduflow.team": "1", "oduflow.prod": "true"}
+        container.labels = {
+            "oduflow.team": "1",
+            "oduflow.prod": "true",
+            "oduflow.managed": "true",
+            "oduflow.prod_name": "erp",
+        }
         container.attrs = {
             "Mounts": [{"Destination": MOUNT + "/odumcp"}] if mounted else []
         }
@@ -3936,17 +4071,17 @@ class TestStdioRoutingGuard:
     _repository_module = TestDeployCompletesOdumcpTakeover._repository_module
     _container = TestDeployCompletesOdumcpTakeover._container
 
-    def _drifted(self):
-        old = MagicMock(status="running")
-        old.labels = {f"{self.ROUTER}.rule": "Host(`erp.example.com`)"}
-        old.attrs = {"Mounts": []}
+    def _drifted(self, settings, team):
+        old = _production_container(settings, team)
+        old.status = "running"
+        old.labels[f"{self.ROUTER}.rule"] = "Host(`erp.example.com`)"
         return old
 
     def test_restart_with_routing_drift_refuses_before_the_recreate(
         self, traefik_settings, team, traefik_mismatch
     ):
         _seed_prod_record(team)
-        old = self._drifted()
+        old = self._drifted(traefik_settings, team)
         with (
             patch.object(production_ops, "get_client"),
             patch.object(production_ops, "_require_container", return_value=old),
@@ -3970,8 +4105,9 @@ class TestStdioRoutingGuard:
     ):
         _seed_prod_record(team)
         record = production_registry.get_production(team, "erp")
-        current = MagicMock()
+        current = _production_container(traefik_settings, team)
         current.labels = {
+            **current.labels,
             "oduflow.server_mode": "workers",
             **production_ops.prod_routing_labels(traefik_settings, team, "erp", record),
         }
@@ -3991,7 +4127,9 @@ class TestStdioRoutingGuard:
         with (
             patch.object(production_ops, "get_client", return_value=MagicMock()),
             patch.object(
-                production_ops, "_require_container", return_value=self._drifted()
+                production_ops,
+                "_require_container",
+                return_value=self._drifted(traefik_settings, team),
             ),
             patch("oduflow.docker_ops.env_ops.pull_environment") as pull,
             patch.object(production_ops, "reconfigure_production") as reconfigure,
@@ -4077,7 +4215,7 @@ class TestStdioRoutingGuard:
         _seed_prod_record(team)
         with patch.object(production_ops, "reconfigure_production") as reconfigure:
             note = production_ops._repair_routing_after_deploy(
-                traefik_settings, team, "erp", self._drifted()
+                traefik_settings, team, "erp", self._drifted(traefik_settings, team)
             )
         reconfigure.assert_not_called()
         assert note.startswith(
@@ -4117,7 +4255,7 @@ class TestStdioRoutingGuard:
 
     def test_guard_is_inert_outside_a_stdio_request(self, traefik_settings, team):
         _seed_prod_record(team)
-        old = self._drifted()
+        old = self._drifted(traefik_settings, team)
         with (
             patch.object(
                 system_ops, "_traefik_stack_mismatches", return_value=_TRAEFIK_PROBLEMS
