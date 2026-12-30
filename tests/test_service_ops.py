@@ -10,6 +10,7 @@ import pytest
 
 import docker
 from oduflow.docker_ops import service_ops, system_ops
+from oduflow.docker_ops.client import container_log_config
 from oduflow.errors import (
     ConflictError,
     FlowError,
@@ -467,6 +468,7 @@ class TestCreateService:
         assert result["image"] == "redis:7"
 
         run_kwargs = mock_docker_client.containers.run.call_args
+        assert run_kwargs.kwargs["log_config"] == container_log_config(TEST_SETTINGS)
         assert run_kwargs[1]["name"] == "oduflow-1-svc-redis"
         assert run_kwargs[1]["image"] == "sha256:registry"
         assert run_kwargs[1]["labels"]["oduflow.service_image"] == "redis:7"
@@ -1415,14 +1417,99 @@ class TestRestartService:
             service_ops.restart_service(TEST_SETTINGS, TEST_TEAM, "redis")
 
 
+def _current_log_config():
+    return {
+        "Type": "json-file",
+        "Config": {"max-size": "100m", "max-file": "5", "compress": "true"},
+    }
+
+
 class TestUpdateService:
     def _make_container(self, image_tags, labels, attrs):
         container = MagicMock()
         container.image.tags = image_tags
         container.image.id = "sha256:old"
         container.labels = {"oduflow.team": "1", **labels}
+        attrs.setdefault("HostConfig", {}).setdefault(
+            "LogConfig", _current_log_config()
+        )
         container.attrs = attrs
         return container
+
+    @pytest.mark.parametrize(
+        "log",
+        [
+            {},
+            {"Type": "json-file", "Config": {}},
+            {"Type": "local", "Config": {"max-size": "100m", "max-file": "5"}},
+            {"Type": "json-file", "Config": {"max-size": "10m", "max-file": "5"}},
+            {"Type": "json-file", "Config": {"max-size": "100m", "max-file": "3"}},
+        ],
+    )
+    def test_log_drift_alone_recreates_service(self, mock_docker_client, log):
+        container = self._make_container(
+            ["redis:7"],
+            _service_labels(),
+            {"Config": {"Env": []}, "HostConfig": {"LogConfig": log}},
+        )
+        mock_docker_client.images.pull.return_value.id = container.image.id
+        mock_docker_client.containers.get.side_effect = [
+            container,
+            docker.errors.NotFound("nf"),
+        ]
+        preset = {
+            "name": "redis",
+            "image": "redis:7",
+            "port": 6379,
+            "hostname": "",
+            "env_vars": {},
+        }
+        with patch.object(
+            service_ops.service_presets, "get_preset", return_value=preset
+        ):
+            result = service_ops.update_service(TEST_SETTINGS, TEST_TEAM, "redis")
+        assert result["image_updated"] is False
+        assert result["config_updated"] is True
+        assert mock_docker_client.containers.run.call_args.kwargs[
+            "log_config"
+        ] == container_log_config(TEST_SETTINGS)
+        container.remove.assert_called_once_with(v=True)
+
+    def test_log_drift_preserves_anonymous_service_volume(
+        self, mock_docker_client, caplog
+    ):
+        container = self._make_container(
+            ["redis:7"],
+            _service_labels(),
+            {
+                "Config": {"Env": []},
+                "HostConfig": {"LogConfig": {}},
+                "Mounts": [
+                    {"Type": "volume", "Name": "a" * 64, "Destination": "/data"}
+                ],
+            },
+        )
+        mock_docker_client.images.pull.return_value.id = container.image.id
+        mock_docker_client.containers.get.return_value = container
+        preset = {
+            "name": "redis",
+            "image": "redis:7",
+            "port": 6379,
+            "hostname": "",
+            "env_vars": {},
+        }
+        with patch.object(
+            service_ops.service_presets, "get_preset", return_value=preset
+        ):
+            result = service_ops.update_service(TEST_SETTINGS, TEST_TEAM, "redis")
+        assert not result["config_updated"]
+        assert (
+            "anonymous volumes" in result["warning"]
+            and result["warning"] in caplog.text
+        )
+        container.stop.assert_not_called()
+        container.remove.assert_not_called()
+        mock_docker_client.containers.run.assert_not_called()
 
     def test_pull_failure_keeps_existing_container(self, mock_docker_client):
         container = self._make_container(
@@ -3206,7 +3293,10 @@ class TestServiceSecrets:
         container.labels = _service_labels("meili")
         container.image.tags = ["getmeili/meilisearch:v1.6"]
         container.image.id = "sha256:same"
-        container.attrs = {"Config": {"Env": ["KEY=same-value"]}}
+        container.attrs = {
+            "Config": {"Env": ["KEY=same-value"]},
+            "HostConfig": {"LogConfig": _current_log_config()},
+        }
         mock_docker_client.containers.get.return_value = container
         new_image = MagicMock()
         new_image.id = "sha256:same"
@@ -3300,7 +3390,10 @@ class TestServiceHostnamesUnderATeamZone:
         container.image.tags = ["redis:7"]
         container.image.id = "sha256:same"
         container.labels = _service_labels()
-        container.attrs = {"Config": {"Env": []}}
+        container.attrs = {
+            "Config": {"Env": []},
+            "HostConfig": {"LogConfig": _current_log_config()},
+        }
         mock_docker_client.containers.get.return_value = container
         new_image = MagicMock()
         new_image.id = "sha256:same"
@@ -3724,7 +3817,10 @@ class TestStagingImageServices:
         container.image.tags = [self.OWN_TAG]
         container.image.id = "sha256:built"
         container.labels = _service_labels("fs")
-        container.attrs = {"Config": {"Env": []}}
+        container.attrs = {
+            "Config": {"Env": []},
+            "HostConfig": {"LogConfig": _current_log_config()},
+        }
         local_image = MagicMock()
         local_image.id = "sha256:built"
         mock_docker_client.images.get.return_value = local_image

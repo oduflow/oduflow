@@ -701,14 +701,21 @@ def synchronize(
         (str(workspace / "extra" / repo), "") for repo in record.get("extra_addons", {})
     ]
     routing_problems = mcp_routing_problems(settings)
-    if routing_problems and _sync_may_recreate(
+    production_ops._check_production_owner(container, settings, team, name)
+    may_recreate = _sync_may_recreate(
         settings, team, name, record, container, extras, refresh=refresh
-    ):
+    )
+    if routing_problems and may_recreate:
         # Refuse before prepare_addon replaces or removes the checkout that
         # the running container mounts.
         raise PrerequisiteNotMetError(
             mcp_routing_refusal("sync_production_mcp", routing_problems, settings)
         )
+    if may_recreate:
+        production_ops._resolve_candidate_env(
+            team, production_ops._production_env_vars(record.get("env_vars"))
+        )
+        production_ops._check_production_storage(container, team, name)
     try:
         prepared = prepare_addon(
             settings,

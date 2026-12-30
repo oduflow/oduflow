@@ -15,6 +15,7 @@ from oduflow.docker_ops import service_presets, volume_ops
 from oduflow.docker_ops.build_ops import STAGING_REPOSITORY_PREFIX
 from oduflow.docker_ops.client import (
     container_env,
+    container_log_config,
     docker_error_detail,
     docker_operation_error,
     get_client,
@@ -497,6 +498,7 @@ def create_service(
         "detach": True,
         "labels": labels,
         "restart_policy": {"Name": "unless-stopped"},
+        "log_config": container_log_config(settings),
     }
 
     # stop_timeout is not a containers.run() argument in docker-py; it is
@@ -1449,8 +1451,17 @@ def update_service(
     # Services created before the implicit ACME mount was introduced are
     # brought forward by an ordinary update, even when the image digest and
     # user-controlled settings are otherwise unchanged.
+    # Inspect also includes options inherited from the Docker daemon. Compare
+    # only the driver and retention limits, so extra options never cause churn.
+    current_log = (container.attrs.get("HostConfig") or {}).get("LogConfig") or {}
+    options = current_log.get("Config") or {}
+    desired_log = container_log_config(settings)
     config_changed = (
         _needs_traefik_acme_mount(settings, container) or candidate_runtime != runtime
+    )
+    log_changed = current_log.get("Type") != desired_log["type"] or any(
+        options.get(key) != desired_log["config"][key]
+        for key in ("max-size", "max-file")
     )
     runtime = candidate_runtime
     persisted_stack_labels = {
@@ -1529,7 +1540,9 @@ def update_service(
     # Validate the complete candidate volume configuration before any
     # destructive action. In particular, a missing/reserved volume override
     # must not stop and remove the currently running service.
-    _resolve_service_volume_binds(settings, team, old_volumes or None, client=client)
+    candidate_binds = _resolve_service_volume_binds(
+        settings, team, old_volumes or None, client=client
+    )
 
     # Resolve secret references once, up front: a dangling reference must fail
     # before the (possibly large) image pull and before the destructive
@@ -1556,6 +1569,27 @@ def update_service(
     new_digest = resolve_image(client, target_image, team)
     image_updated = old_digest != new_digest
 
+    warning = ""
+    if log_changed:
+        # Docker inspect does not distinguish anonymous volumes by name.
+        # Protect every volume the candidate would not mount again.
+        if (
+            not image_updated
+            and not config_changed
+            and any(
+                mount.get("Type") == "volume"
+                and mount.get("Name") not in candidate_binds
+                for mount in container.attrs.get("Mounts") or []
+            )
+        ):
+            warning = (
+                f"Skipped log rotation update for service '{name}': replacement "
+                "could lose data in anonymous volumes. Back up and migrate "
+                "the data to configured volumes before updating."
+            )
+            logger.warning("%s", warning)
+        else:
+            config_changed = True
     needs_recreate = image_updated or config_changed
 
     if not needs_recreate:
@@ -1575,6 +1609,7 @@ def update_service(
             "command": list(command),
             "image_updated": False,
             "config_updated": False,
+            **({"warning": warning} if warning else {}),
             "old_digest": old_digest,
             "new_digest": new_digest,
             "routes": _routes_with_urls(

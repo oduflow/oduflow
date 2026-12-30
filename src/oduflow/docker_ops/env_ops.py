@@ -38,6 +38,7 @@ from oduflow.docker_ops.bounded import execute
 from oduflow.docker_ops.bounded import logs as bounded_logs
 from oduflow.docker_ops.client import (
     chown_recursive,
+    container_log_config,
     get_client,
     get_odoo_uid_gid,
     pull_with_progress,
@@ -3822,6 +3823,7 @@ def _create_environment_impl(
         labels=labels,
         volumes=odoo_volumes,
         restart_policy={"Name": "unless-stopped"},
+        log_config=container_log_config(settings),
         command=f"odoo -d {env_db} --dev=xml",
     )
 
@@ -4211,6 +4213,7 @@ def _agent_container_config(
         # processes env-user.sh kills when an environment is deleted.
         "init": True,
         "restart_policy": {"Name": "unless-stopped"},
+        "log_config": container_log_config(settings),
     }
 
 
@@ -6992,9 +6995,9 @@ def pull_environment(
         if not all_changed and not reinstall_all_deps and not rename_to:
             if extra_mount_switch_needed:
                 # install_dependencies is on because this recreates the
-                # container, and pip --user packages live in the container
-                # filesystem (/var/lib/odoo/.local/lib), not in a volume — a
-                # recreate destroys them. update_environment reinstalls apt +
+                # container. The official image stores pip --user packages
+                # in an anonymous /var/lib/odoo volume that is replaced with
+                # the container. update_environment reinstalls apt +
                 # pip for the main repo and every extra checkout from the new
                 # mount sources, which is exactly the recovery needed here.
                 if tracked:
@@ -8057,6 +8060,7 @@ def update_environment(
             labels=labels,
             volumes=volumes,
             restart_policy={"Name": "unless-stopped"},
+            log_config=container_log_config(settings),
         )
         if command:
             run_kwargs["command"] = command

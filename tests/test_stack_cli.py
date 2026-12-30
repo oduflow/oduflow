@@ -1049,6 +1049,12 @@ def test_stdio_restart_production_with_routing_drift_is_refused(tmp_path, monkey
     settings = _prod_team_settings(settings)
     before = routes.read_bytes()
     container = MagicMock(status="running")
+    container.labels = {
+        settings.managed_label: "true",
+        settings.team_label: "1",
+        "oduflow.prod": "true",
+        "oduflow.prod_name": "shop",
+    }
     outcome = {}
 
     with ExitStack() as stack:
@@ -1058,6 +1064,7 @@ def test_stdio_restart_production_with_routing_drift_is_refused(tmp_path, monkey
         enter(
             patch.object(production_ops, "_require_container", return_value=container)
         )
+        enter(patch.object(production_ops, "_check_production_storage"))
         enter(patch.object(production_ops, "_has_routing_drift", return_value=True))
         reconfigure = enter(patch.object(production_ops, "reconfigure_production"))
 
@@ -1123,6 +1130,12 @@ def test_stdio_sync_production_mcp_reports_the_refusal(tmp_path, monkeypatch):
     settings = _prod_team_settings(settings)
     before = routes.read_bytes()
     container = MagicMock(status="running")
+    container.labels = {
+        settings.managed_label: "true",
+        settings.team_label: "1",
+        "oduflow.prod": "true",
+        "oduflow.prod_name": "shop",
+    }
     container.attrs = {"Mounts": [{"Destination": production_mcp.MOUNT + "/odumcp"}]}
     outcome = {}
 

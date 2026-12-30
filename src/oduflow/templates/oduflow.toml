@@ -84,6 +84,9 @@ image = "pgvector/pgvector:0.8.7-pg16-trixie"
 # data_dir = "/srv/oduflow"       # default: /srv/oduflow or ~/.oduflow/data
 # etc_dir = "/etc/oduflow"        # default: the directory of this file
 overlay_threshold_mb = 50         # filestore size limit for overlay vs copy
+# Docker JSON logs for newly created long-running containers (positive integers).
+docker_log_max_size_mb = 100      # rotate at this size per file
+docker_log_max_files = 5          # includes the active log
 
 # ── Lifecycle ─────────────────────────────────────────
 # Automatic management of idle/stopped environments (0 disables either behavior).

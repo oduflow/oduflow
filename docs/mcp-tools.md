@@ -1958,7 +1958,9 @@ oduflow call create_service '{
 Preflight the configuration, pull the latest image and optionally change any
 setting. The container is recreated when the image or a setting changes;
 settings that are not overridden are preserved. This is the **preferred** way
-to change a service — no manual delete-and-recreate.
+to change a service — no manual delete-and-recreate. Docker log driver or
+limit changes also trigger replacement. When only logging differs, a service
+with anonymous volumes stays in place and the tool returns a warning.
 
 Three parameters are **tri-state**: omitted keeps the current value, a value
 fully replaces it, and an empty value clears it.
@@ -2871,7 +2873,7 @@ Lock: production.
 :   *str · default empty* — Dev environment to **promote**: its database and filestore are copied (Odoo briefly stopped for a consistent copy, then restarted — the environment is not reset), and empty `repo_url` / `branch` / `odoo_image` / `git_user` / `extra_addons` default to the environment's own. **No sanitization** — the data goes *into* production.
 
 `env_vars`
-:   *dict · default none* — User environment variables; values may be `secret:<name>` references. Omit to inherit the source environment's variables; pass `{}` to inherit none. Managed `HOST`/`PORT`/`USER`/`PASSWORD` cannot be overridden. `HOME`, `PYTHONHOME`, `PYTHONUSERBASE`, `PYTHONNOUSERSITE` and a `PYTHONPATH` that lists a `site-packages` directory are refused: they hide the installed pip packages or move data out of the mounts. References survive reconfiguration.
+:   *dict · default none* — User environment variables; values may be `secret:<name>` references. Omit to inherit the source environment's variables; pass `{}` to inherit none. Managed `HOST`/`PORT`/`USER`/`PASSWORD` cannot be overridden. `ODOO_RC`, `ODOO_DATA_DIR`, `HOME`, `PYTHONHOME`, `PYTHONUSERBASE`, `PYTHONNOUSERSITE` and a `PYTHONPATH` that lists a `site-packages` or `dist-packages` directory are refused: they hide the installed pip packages or move data out of the mounts. References survive reconfiguration.
 
 `server_mode`
 :   *str · default `workers`* — How Odoo serves HTTP. `workers` (sync): worker processes on port 8069 serve the pages and Traefik sends only the live bus (`/websocket`, `/longpolling`) to the gevent port 8072. `gevent` (async): Traefik sends **all** traffic to the single gevent process on 8072 — suits many long-lived or I/O-bound requests, but one CPU-heavy request slows everyone. Crons run in both modes. See [Server mode](production.md#server-mode).
@@ -2974,7 +2976,9 @@ Lock: production. **Takes the production offline.**
 ### `restart_production`
 
 Restart a production's Odoo container — brief downtime. A container whose
-Traefik routing is outdated is recreated instead (same downtime). On a
+Traefik routing is outdated is recreated when safe. If storage or
+environment checks fail, the tool restarts the same owned container with
+its installed config and warns that routing remains outdated. On a
 production flagged `unhealthy`, it waits for the health check and clears the
 flag once Odoo answers; the reply warns when it still does not.
 
@@ -3037,7 +3041,7 @@ Lock: production.
 :   *dict · default none* — New **full set** of extra addon repos `{repo_name: branch}`. Pass `{}` to remove all; omit to leave unchanged.
 
 `env_vars`
-:   *dict · default none* — **Full replacement** user environment variables, including `secret:<name>` references. Omit to preserve; `{}` clears them. A changed set may not contain `HOME`, `PYTHONHOME`, `PYTHONUSERBASE`, `PYTHONNOUSERSITE` or a `PYTHONPATH` that lists a `site-packages` directory.
+:   *dict · default none* — **Full replacement** user environment variables, including `secret:<name>` references. Omit to preserve; `{}` clears them. The complete set, including values restored from the registry, must omit `ODOO_RC`, `ODOO_DATA_DIR`, `HOME`, `PYTHONHOME`, `PYTHONUSERBASE`, `PYTHONNOUSERSITE` or a `PYTHONPATH` that lists a `site-packages` or `dist-packages` directory.
 
 `server_mode`
 :   *str · default empty* — `workers` (sync: pages on 8069, bus on 8072) or `gevent` (async: everything on 8072). Re-tunes the `odoo.conf` workers and re-points Traefik. Omit to leave unchanged.

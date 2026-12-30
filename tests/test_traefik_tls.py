@@ -1348,8 +1348,10 @@ class TestEnsureTraefik:
 
     def test_tls_mode_publishes_443_and_acme(self, tmp_path):
         client = self._client_no_container()
-        system_ops._ensure_traefik(client, _traefik_settings(tmp_path, True))
+        settings = _traefik_settings(tmp_path, True)
+        system_ops._ensure_traefik(client, settings)
         kwargs = client.containers.run.call_args[1]
+        assert kwargs["log_config"] == docker_client.container_log_config(settings)
         assert kwargs["ports"] == {"80/tcp": 80, "443/tcp": 443}
         cmd = kwargs["command"]
         assert "--entrypoints.websecure.address=:443" in cmd

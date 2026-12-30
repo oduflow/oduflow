@@ -54,6 +54,13 @@ class TestSettings:
         assert str(legacy) not in message
         assert str(home / ".oduflow" / "conf" / "oduflow.toml") in message
 
+    @pytest.mark.parametrize("key", ["docker_log_max_size_mb", "docker_log_max_files"])
+    @pytest.mark.parametrize("value", [0, -1, True, 1.5, "12"])
+    def test_invalid_docker_log_limits(self, key, value):
+        raw = {"storage": {key: value}, "team": {"1": {"hostname": "localhost"}}}
+        with pytest.raises(ValueError, match=key):
+            Settings.from_raw(raw, "oduflow.toml").validate()
+
     def test_lifecycle_defaults(self):
         s = Settings(teams={"1": TeamSettings(team_id="1")})
         assert s.auto_stop_hours == 48

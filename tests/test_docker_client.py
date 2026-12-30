@@ -7,6 +7,14 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from oduflow.docker_ops import client as docker_client
+from oduflow.settings import Settings
+
+
+def test_single_log_file_disables_daemon_compression():
+    assert docker_client.container_log_config(Settings(docker_log_max_files=1)) == {
+        "type": "json-file",
+        "config": {"max-size": "100m", "max-file": "1", "compress": "false"},
+    }
 
 
 @pytest.fixture(autouse=True)

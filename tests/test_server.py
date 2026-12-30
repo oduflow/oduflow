@@ -2133,6 +2133,12 @@ class TestUpdateServiceTool:
         )
 
     @patch("oduflow.docker_ops.service_ops.update_service")
+    def test_skipped_log_update_warns_instead_of_reporting_success(self, mock_update):
+        mock_update.return_value = {"warning": "Skipped to preserve anonymous volumes."}
+        result = _get_tool_fn("update_service")(name="redis")
+        assert "anonymous volumes" in result and "up-to-date" not in result
+
+    @patch("oduflow.docker_ops.service_ops.update_service")
     def test_update_host_mode_reports_host_docker_internal(self, mock_update):
         mock_update.return_value = {
             "name": "fs",
@@ -3353,6 +3359,19 @@ class TestProductionToolResponses:
         ):
             text = _get_tool_fn(tool)(name="erp")
         assert "WARNING" in text
+        assert "stays marked unhealthy" in text
+
+    def test_restart_reports_stale_routing(self):
+        with patch(
+            "oduflow.docker_ops.production_ops.restart_production",
+            return_value={
+                "odoo_container": "oduflow-erp",
+                "warning": "Routing remains outdated.",
+                "healthy": False,
+            },
+        ):
+            text = _get_tool_fn("restart_production")(name="erp")
+        assert "Routing remains outdated" in text
         assert "stays marked unhealthy" in text
 
     def test_unflagged_restart_reads_as_success(self):

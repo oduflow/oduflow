@@ -70,7 +70,7 @@ commented-out line is uncommented in place.
 |---|---|
 | **Live** | Applied the moment you save — slots, quotas, lifecycle hours, team dashboard passwords, WAL thresholds, backup schedule and more |
 | **Restart** | Saved now, used after Oduflow restarts — auth tokens, new teams, hostnames, ports, agent settings, production and backup enablement, extra routes |
-| **Recreate** | Needs a restart, and existing environments, services and productions keep the old value until each is recreated — routing mode and TLS |
+| **Recreate** | Restart Oduflow, then recreate affected containers for routing, TLS or log changes. New log limits recreate team agents on startup, interrupting chat and CLI sessions. Environments, productions, services, both PostgreSQL containers and Traefik keep their previous limits until recreated. |
 | **Read-only** | Changing the file alone would break the deployment — the PostgreSQL user, password and image, and the data directory |
 
 The console applies live changes on its own and keeps everything else out of
@@ -84,6 +84,42 @@ restart while an operation (a deploy, an environment build) holds a lock.
 Read-only keys need work outside Oduflow first, for example `ALTER ROLE` for
 the database password or moving the data directory. Do that, then change the
 key in **Raw TOML**.
+
+## Applying Docker log limits
+
+Changing either limit under **Storage** overrides the Docker daemon's
+`max-size` and `max-file` for newly created containers. Export any logs you
+need to retain and finish active agent sessions before restarting Oduflow.
+Use `update_environment`, `reconfigure_production` with `recreate=true`, and
+`update_service` for the application containers. Service updates also check
+for a newer image. Inspect service mounts first. When logging is the only
+change, Oduflow skips replacement and warns if the service has anonymous
+volumes. A new image or other configuration changes can still cause those
+volumes to be deleted. Back up the data and migrate it to configured
+volumes before running the update.
+
+A change to log limits alone leaves **Traefik and both PostgreSQL containers**
+in place. To apply the limits to them, schedule downtime and handle one
+container at a time.
+
+1. Verify backups, pause writes and scheduled jobs, and check that no
+   migration, restore or WAL protection is active. Record the current image
+   and mounts with `docker inspect`. Confirm that PostgreSQL uses the expected
+   named data volume (`oduflow-db-data` or `oduflow-prod-db-data`) and that
+   the same PostgreSQL major version and host paths will be used. Only proceed
+   with the production database if production hosting is enabled and there is
+   a registered production. For Traefik, verify HTTP startup in Traefik mode,
+   the dynamic configuration directory and any `oduflow-traefik-acme` volume.
+   Stop here if the data location is uncertain.
+2. Stop the Oduflow server and clients of the affected database. Gracefully
+   stop the selected container (`oduflow-db`, `oduflow-prod-db` or
+   `oduflow-traefik`) and confirm clean shutdown. Remove only that stopped
+   container with `docker rm <container>`. Preserve all volumes and host
+   directories. Avoid `-v`, pruning and system destruction.
+3. Start Oduflow with the same configuration so startup recreates the
+   missing container. Verify the reattached mounts, database readiness, routing and
+   `docker inspect --format '{{json .HostConfig.LogConfig}}' <container>`
+   before resuming clients and writes.
 
 ## Saving safely
 

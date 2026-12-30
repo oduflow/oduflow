@@ -311,6 +311,22 @@ class TestDiff:
         assert secret.to_json()["new"] == "(set)"
         assert "password-new" not in str(secret.to_json())
 
+    def test_docker_log_limits_require_recreation(self):
+        old = cs.parse_text(BASE)
+        new = cs.parse_text(
+            _apply(
+                BASE,
+                {"path": ["storage", "docker_log_max_size_mb"], "value": 20},
+                {"path": ["storage", "docker_log_max_files"], "value": 3},
+            )
+        )
+        running = Settings.from_raw(old, "x")
+        changes = cs.diff_raw(old, new, running)
+        assert [change.apply for change in changes] == [schema.RECREATE] * 2
+        updated = Settings.from_raw(new, "x")
+        assert updated.docker_log_max_size_mb == 20
+        assert updated.docker_log_max_files == 3
+
     def test_restart_if_overrides_live(self):
         text = BASE.replace("auto_stop_hours = 48", "auto_stop_hours = 0")
         old = cs.parse_text(text)

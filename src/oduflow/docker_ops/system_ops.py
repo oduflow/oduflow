@@ -37,6 +37,7 @@ from oduflow.docker_ops import build_ops, image_cleanup, pgvector
 from oduflow.docker_ops.client import (
     chown_recursive,
     container_env,
+    container_log_config,
     find_own_container_for_routing,
     get_client,
     get_odoo_uid_gid,
@@ -1158,6 +1159,7 @@ def _reconcile_traefik(
         command=command,
         labels=system_labels,
         restart_policy={"Name": "unless-stopped"},
+        log_config=container_log_config(settings),
     )
     # Reconnect existing routes before any blocking PostgreSQL work.
     for team in settings.teams.values():
@@ -4855,6 +4857,7 @@ def _ensure_pg_container(
         },
         labels=system_labels,
         restart_policy={"Name": "unless-stopped"},
+        log_config=container_log_config(settings),
     )
     _admit_pg_container(client, settings, db_container, settings.shared_db_container)
     logger.info("Created container %s", settings.shared_db_container)
@@ -5003,6 +5006,7 @@ def _ensure_prod_pg_container(
         },
         labels={**system_labels, "oduflow.prod": "true"},
         restart_policy={"Name": "unless-stopped"},
+        log_config=container_log_config(settings),
     )
     _admit_pg_container(
         client,

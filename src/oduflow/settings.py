@@ -617,6 +617,8 @@ class Settings:
     # Storage
     base_data_dir: str = ""
     overlay_threshold_mb: int = 50
+    docker_log_max_size_mb: int = 100
+    docker_log_max_files: int = 5
     # System cron owns synchronization processes. In Docker mount this host
     # directory and set cron_container to the existing Oduflow container name.
     template_cron_dir: str = "/etc/cron.d"
@@ -899,6 +901,10 @@ class Settings:
         validate_team_ids(self.teams)
         if type(self.port) is not int or not 1 <= self.port <= 65535:
             raise ValueError("[server] port must be an integer from 1 to 65535")
+        for key in ("docker_log_max_size_mb", "docker_log_max_files"):
+            value = getattr(self, key)
+            if type(value) is not int or value < 1:
+                raise ValueError(f"[storage] {key} must be a positive integer")
         for key in ("auto_stop_hours", "auto_delete_hours", "prod_purge_hours"):
             hours = getattr(self, key)
             if type(hours) is not int or hours < 0:
@@ -1513,6 +1519,12 @@ class Settings:
             postgres_image_explicit="image" in database,
             base_data_dir=base_data_dir,
             overlay_threshold_mb=int(storage.get("overlay_threshold_mb", 50)),
+            docker_log_max_size_mb=storage.get(
+                "docker_log_max_size_mb", Settings.docker_log_max_size_mb
+            ),
+            docker_log_max_files=storage.get(
+                "docker_log_max_files", Settings.docker_log_max_files
+            ),
             template_cron_dir=str(
                 raw.get("template_sync", {}).get("cron_dir", "/etc/cron.d")
             ),

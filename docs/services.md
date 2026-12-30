@@ -293,12 +293,16 @@ The `update_service` operation:
 2. Applies any overrides passed in (`env_vars`, `image`, `port`/`routes`, `hostname`, `host_mode`, `command`, `volumes`, `privileged`, `net_admin`) — each override **fully replaces** the current value
 3. Resolves the complete candidate volume configuration before touching the running container; invalid or missing volumes fail without stopping it
 4. Pulls the target image (the override, or the current one)
-5. Decides whether to recreate:
-    - If neither the image digest nor any setting changed → reports "already up-to-date"
-    - If the image digest changed, any setting was overridden, or a legacy Traefik TLS service lacks the implicit ACME mount → stops and renames the old container, then starts its replacement. If startup fails, Oduflow restores the previous name and running state. It removes the previous container after the replacement starts
-6. Updates the saved preset so subsequent `restore_service` calls use the new configuration
+5. Compares the image digest, settings, resolved secrets, implicit ACME mount and Docker log driver and limits. If all match, the existing container stays in place. Otherwise Oduflow stops and renames it, starts its replacement and restores the previous name and running state if startup fails. After a successful start, it removes the previous container.
+6. Updates the saved preset so subsequent `restore_service` calls use the new configuration.
 
-Overrides are optional: calling `update_service` with only `name` pulls the current image and recreates only when its digest changed or the implicit ACME mount is missing.
+Calling `update_service` with only `name` still pulls the image and checks
+for changes, including the `json-file` driver, `max-size` and `max-file`.
+If logging is the only difference and a volume would be left behind,
+Oduflow skips the replacement and returns a warning. This protects
+anonymous volumes created by the image. An image or settings update can
+still remove them. Back up the data and migrate it to configured volumes
+before updating.
 
 ## Service Presets
 

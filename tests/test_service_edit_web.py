@@ -330,7 +330,14 @@ def test_a_full_round_trip_payload_changes_nothing(tmp_path):
     container.image.id = "sha256:same"
     container.attrs = {
         "Config": {"Env": ["PATH=/usr/bin", "MEILI_ENV=production"], "Cmd": None},
-        "HostConfig": {"CapAdd": ["NET_ADMIN"], "Privileged": False},
+        "HostConfig": {
+            "CapAdd": ["NET_ADMIN"],
+            "Privileged": False,
+            "LogConfig": {
+                "Type": "json-file",
+                "Config": {"max-size": "100m", "max-file": "5"},
+            },
+        },
         "Mounts": [],
     }
     docker_client = MagicMock()

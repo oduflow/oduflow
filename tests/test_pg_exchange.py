@@ -17,6 +17,7 @@ import pytest
 
 import docker
 from oduflow.docker_ops import system_ops
+from oduflow.docker_ops.client import container_log_config
 from oduflow.errors import ExternalCommandError, PrerequisiteNotMetError
 from oduflow.settings import Settings, TeamSettings
 
@@ -90,6 +91,9 @@ def test_pg_container_gets_the_exchange_mount(tmp_path, monkeypatch):
     with patch.object(system_ops, "_resolve_conf", return_value=tmp_path / "pg.conf"):
         system_ops._ensure_pg_container(client, settings, {})
 
+    assert client.containers.run.call_args.kwargs["log_config"] == container_log_config(
+        settings
+    )
     volumes = client.containers.run.call_args.kwargs["volumes"]
     assert volumes[str(tmp_path / "pg_exchange")] == {
         "bind": "/exchange",
